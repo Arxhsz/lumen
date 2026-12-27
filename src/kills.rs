@@ -55,31 +55,43 @@ impl List {
         self.games.contains(program) && !NOT_GAMES.contains(&program)
     }
 
-    /// True if the line says one of the phrases.
-    fn says(&self, line: &str) -> bool {
-        self.words.iter().any(|w| match w.strip_prefix('^') {
+    /// The phrase the line announces a kill with, if it does.
+    fn says(&self, line: &str) -> Option<&str> {
+        self.words.iter().map(String::as_str).find(|w| match w.strip_prefix('^') {
             // Whether or not a name follows: games often set it apart.
             Some(first) => line.strip_prefix(first).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)),
-            None => line.contains(w.as_str()),
+            None => line.contains(w),
         })
     }
 
+    /// Being the one who got got: a listed line, or anything done "by" someone.
     fn is_own_death(&self, line: &str) -> bool {
-        self.not.iter().any(|n| line.contains(n.as_str()))
+        line.split(|c: char| !c.is_alphanumeric()).any(|w| w == "by") || self.not.iter().any(|n| line.contains(n.as_str()))
     }
 
-    /// The lines of what was read that announce a kill.
-    pub fn kills(&self, text: &str) -> Vec<String> {
-        let lines: Vec<String> = text.lines().map(|l| l.trim().to_lowercase()).collect();
+    /// The kill phrases announced in what was read off the screen.
+    /// `lettering` is the second look at the white text only, where coloured
+    /// names are missing: "Sam eliminated Alex" shows there as "eliminated", so
+    /// its matches are dropped if the full read has the word after a name.
+    pub fn kills(&self, whole: &str, lettering: &str) -> Vec<String> {
+        let lines = |text: &str| text.lines().map(|l| l.trim().to_lowercase()).collect::<Vec<_>>();
+        let (whole, lettering) = (lines(whole), lines(lettering));
         let mut found = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
-            // "Eliminated" and "by someone" can be read as two lines.
-            let by = lines.get(i + 1).filter(|next| next.starts_with("by "));
-            let whole = by.map_or_else(|| line.clone(), |by| format!("{line} {by}"));
-            if self.says(line) && !self.is_own_death(&whole) {
-                found.push(line.clone());
+        for (read, second) in [(&whole, false), (&lettering, true)] {
+            for (i, line) in read.iter().enumerate() {
+                // "Eliminated" and "by someone" can be read as two lines.
+                let by = read.get(i + 1).filter(|next| next.split_whitespace().next() == Some("by"));
+                let all = by.map_or_else(|| line.clone(), |by| format!("{line} {by}"));
+                let Some(phrase) = self.says(line).filter(|_| !self.is_own_death(&all)) else { continue };
+                let word = phrase.trim_start_matches('^');
+                let someone_elses = second && phrase.starts_with('^') && whole.iter().any(|l| l.find(word).is_some_and(|at| l[..at].chars().filter(|c| c.is_alphabetic()).count() >= 2));
+                if !someone_elses {
+                    found.push(phrase.to_string());
+                }
             }
         }
+        found.sort();
+        found.dedup();
         found
     }
 
@@ -91,7 +103,7 @@ impl List {
         for screen in screens {
             let mut here = HashSet::new();
             for line in screen.lines().map(|l| l.trim().to_lowercase()) {
-                if self.says(&line) || self.is_own_death(&line) || line.split_whitespace().any(|w| w == "by") {
+                if self.says(&line).is_some() || self.is_own_death(&line) {
                     continue;
                 }
                 let words: Vec<&str> = line.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).collect();
@@ -110,14 +122,14 @@ impl List {
     }
 }
 
-/// All the words on a game's screen. Kill messages sit in the middle, over the
+/// The words on a game's screen. Kill messages sit in the middle, over the
 /// busiest part of the picture, so that is read a second time with everything
-/// but the white lettering taken away.
-pub fn read(shot: &Shot) -> String {
-    let whole = shot.read_text_within(shot.width.max(shot.height) + 40).unwrap_or_default();
+/// but the white lettering taken away. Returns both reads.
+pub fn read(shot: &Shot) -> (String, String) {
+    let whole = shot.read_rows().unwrap_or_default();
     let lettering = white_only(part(shot, 0.15, 0.2, 0.85, 0.95));
     let again = lettering.read_text_within(lettering.width.max(lettering.height) + 40).unwrap_or_default();
-    format!("{whole}\n{again}")
+    (whole, again)
 }
 
 /// White pixels as black ink on a white page.
@@ -298,11 +310,21 @@ mod tests {
     fn kills() {
         let list = built_in();
         for yes in ["ELIMINATED\nsomeone", "ELIMINATED someone", "You knocked out Sam", "+100 Elimination", "DOUBLE KILL"] {
-            assert!(!list.kills(yes).is_empty(), "{yes}");
+            assert!(!list.kills(yes, "").is_empty(), "{yes}");
         }
-        for no in ["ELIMINATED BY someone", "ELIMINATED\nby someone", "You were eliminated", "Eliminations 17", "Kill The Player Who Killed You", "players eliminated"] {
-            assert!(list.kills(no).is_empty(), "{no}");
+        for no in ["ELIMINATED BY someone", "ELIMINATED\nby someone", "You were eliminated", "Eliminations 17", "Kill The Player Who Killed You", "players eliminated", "ELIMINATED\nBY"] {
+            assert!(list.kills(no, "").is_empty(), "{no}");
         }
+    }
+
+    #[test]
+    fn second_read() {
+        let mut list = built_in();
+        assert_eq!(list.kills("hud", "ELIMINATED"), ["^eliminated"]);
+        assert!(list.kills("Sam eliminated Alex", "eliminated").is_empty());
+        assert!(list.kills("ELIMINATED BY Sam", "ELIMINATED\nBY").is_empty());
+        list.add("^defeated");
+        assert!(list.kills("Defeated by Sam", "").is_empty());
     }
 
     #[test]

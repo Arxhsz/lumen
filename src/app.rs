@@ -248,6 +248,7 @@ struct State {
     editing: Option<(String, Field)>, // file being named, and the name box
     picking: bool,                    // the mouse is selecting in the name box
     links: Vec<(u64, String)>,        // files shared before, newest first
+    suggestion: Option<String>,       // the page offering your learned words, if any
     ticked: Instant,                  // when the countdown on a live link was last drawn
     tab: usize, // which half of Settings
     binding: Option<usize>, // which clip key is being chosen
@@ -1176,7 +1177,7 @@ impl State {
             }
             areas.push((Action::AutoKill, rect(WIDTH - 80.0, row_at(4) + 15.0, 42.0, 22.0)));
             areas.push((Action::EditWords, rect(WIDTH - 132.0, row_at(5) + 10.0, 94.0, 32.0)));
-            if crate::kills::suggestion().is_some() {
+            if self.suggestion.is_some() {
                 areas.push((Action::ShareWords, rect(WIDTH - 234.0, row_at(5) + 10.0, 94.0, 32.0)));
             }
             areas.extend((0..4).zip(Self::segments(6, 4)).map(|(v, a)| (Action::Sound(v), a)));
@@ -1757,7 +1758,7 @@ impl State {
                 slider(6, &SOUNDS.map(String::from), &[0, 1, 2, 3].map(Action::Sound), self.anim[6])?;
                 toggle(4, Action::AutoKill, self.anim[10])?;
                 button(5, "Edit", Action::EditWords)?;
-                if crate::kills::suggestion().is_some() {
+                if self.suggestion.is_some() {
                     let b = r(WIDTH - 234.0, row_at(5) + 10.0 + rise, 94.0, 32.0);
                     painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(Action::ShareWords)) * shown)?;
                     painter.text("Share", b, &body, true, WHITE, shown)?;
@@ -2096,6 +2097,9 @@ impl State {
                     self.tab = tab;
                     (self.binding, self.opening) = (None, false);
                     self.turned = Instant::now();
+                    if tab == 1 {
+                        self.suggestion = crate::kills::suggestion();
+                    }
                     if tab == 2 && self.signing.is_none() {
                         self.check_account(false);
                     }
@@ -2133,8 +2137,8 @@ impl State {
             Action::CancelEdit => self.editing = None,
             Action::AutoKill => self.settings.auto_kill = !self.settings.auto_kill,
             Action::ShareWords => {
-                if let Some(page) = crate::kills::suggestion() {
-                    hud::play(&page);
+                if let Some(page) = &self.suggestion {
+                    hud::play(page);
                 }
             }
             Action::EditWords => {
@@ -2757,6 +2761,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             editing: None,
             picking: false,
             links: Vec::new(),
+            suggestion: crate::kills::suggestion(),
             ticked: Instant::now(),
             tab: 0,
             binding: None,

@@ -2,7 +2,7 @@
 use windows::core::{Result, GUID, HSTRING, PWSTR};
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
-use windows::Media::Ocr::OcrEngine;
+use windows::Media::Ocr::{OcrEngine, OcrResult};
 use windows::Storage::Streams::DataWriter;
 use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE, HANDLE, HWND};
 use windows::Win32::Graphics::Imaging::*;
@@ -165,6 +165,37 @@ impl Shot {
     /// As `read_text`, but never enlarged past `most` pixels: whole screens
     /// read well as they are, and enlarging them costs much more.
     pub fn read_text_within(&self, most: u32) -> Result<String> {
+        let mut lines = Vec::new();
+        for line in self.recognise(most)?.Lines()? {
+            lines.push(line.Text()?.to_string());
+        }
+        Ok(lines.join("\r\n"))
+    }
+
+    /// The text with words that sit side by side on one row kept together. The
+    /// reader alone splits words of different colours into separate lines.
+    pub fn read_rows(&self) -> Result<String> {
+        let mut words = Vec::new();
+        for line in self.recognise(self.width.max(self.height) + 40)?.Lines()? {
+            for word in line.Words()? {
+                words.push((word.BoundingRect()?, word.Text()?.to_string()));
+            }
+        }
+        words.sort_by(|a, b| a.0.X.total_cmp(&b.0.X));
+        // Each row: where its last word ends, that word's middle, and its text.
+        let mut rows: Vec<(f32, f32, String)> = Vec::new();
+        for (at, word) in words {
+            let (middle, end) = (at.Y + at.Height / 2.0, at.X + at.Width);
+            match rows.iter_mut().find(|r| (r.1 - middle).abs() < at.Height * 0.6 && at.X - r.0 < at.Height * 2.0) {
+                Some(row) => (row.0, row.1, row.2) = (end, middle, format!("{} {word}", row.2)),
+                None => rows.push((end, middle, word)),
+            }
+        }
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        Ok(rows.into_iter().map(|r| r.2).collect::<Vec<_>>().join("\r\n"))
+    }
+
+    fn recognise(&self, most: u32) -> Result<OcrResult> {
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()
             .or_else(|_| OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from("en-US"))?))?;
         let (width, height, pixels) = self.for_reading(OcrEngine::MaxImageDimension()?.min(most))?;
@@ -173,12 +204,7 @@ impl Shot {
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
             &writer.DetachBuffer()?, BitmapPixelFormat::Bgra8, width as i32, height as i32,
         )?;
-        let result = engine.RecognizeAsync(&bitmap)?.get()?;
-        let mut lines = Vec::new();
-        for line in result.Lines()? {
-            lines.push(line.Text()?.to_string());
-        }
-        Ok(lines.join("\r\n"))
+        engine.RecognizeAsync(&bitmap)?.get()
     }
 
     pub fn copy(&self, owner: HWND) -> Result<()> {

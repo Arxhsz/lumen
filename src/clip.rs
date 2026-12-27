@@ -401,10 +401,10 @@ fn reader(kills: std::sync::mpsc::Sender<()>) -> SyncSender<(Shot, String)> {
             if stamp != read {
                 (list, read) = (kills::list(), stamp);
             }
-            let text = kills::read(&picture);
-            let now = list.kills(&text);
-            if let Some(line) = now.iter().find(|line| !before.contains(line)) {
-                log(&format!("kill read on screen: {line}"));
+            let (text, lettering) = kills::read(&picture);
+            let now = list.kills(&text, &lettering);
+            if let Some(phrase) = now.iter().find(|p| !before.contains(p)) {
+                log(&format!("kill read on screen: {phrase}"));
                 let _ = kills.send(());
             }
             before = now;
