@@ -205,6 +205,10 @@ enum Action {
     NameField,
     Link(usize), // a row of the link history
     ClearLinks,
+    CheckUpdate,
+    AutoUpdate,
+    UpdateNow,
+    UpdateLater,
 }
 
 struct State {
@@ -230,7 +234,7 @@ struct State {
     ticked: Instant,                  // when the countdown on a live link was last drawn
     tab: usize, // which half of Settings
     binding: Option<usize>, // which clip key is being chosen
-    anim: [f32; 16],        // where each switch and slider is on its way
+    anim: [f32; 17],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
@@ -245,6 +249,8 @@ struct State {
     lengths: HashMap<String, (u64, Option<u32>)>, // of videos, in seconds, by file size
     query: String,
     typing: bool, // the search box has the keyboard
+    search: Field, // its text, with the caret and selection
+    marking: bool, // the mouse is selecting in it
     typed: Instant,
     index: search::Index,
     worker: Option<(Sender<search::Job>, Receiver<search::Found>)>,
@@ -256,6 +262,10 @@ struct State {
     asking: bool,
     no_model: bool, // object search will not run on this PC
     account: Option<crate::share::Account>,
+    update: Option<String>, // a newer version that is out
+    offer: bool,            // asking whether to install it
+    looking: Option<std::sync::mpsc::Receiver<std::result::Result<Option<String>, ()>>>,
+    looked: &'static str, // what pressing Check found
     signing: Option<Receiver<crate::share::Account>>,
     opening: bool,        // choosing the key that opens Clips
 }
@@ -464,6 +474,9 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::UiSoundsOn => "Copy, delete and switch sounds",
         Action::QuietOn => "No popups while Windows says quiet",
         Action::ClearLinks => "Forget this list",
+        Action::CheckUpdate => "Asks GitHub for a newer version",
+        Action::AutoUpdate => "Installs new versions while you are away",
+        Action::UpdateNow | Action::UpdateLater => return None,
         Action::Link(_) => "Show the file",
         // The sidebar, cards, timeline and search box explain themselves.
         Action::Page(_) | Action::Open(_) | Action::Seek | Action::Search | Action::NameField => return None,
@@ -640,6 +653,40 @@ impl State {
         ]
     }
 
+    /// Brings the search box's editor up to date with what is searched for.
+    fn sync_search(&mut self) {
+        if self.search.text() != self.query {
+            self.search = Field::new(&self.query);
+            self.search.anchor = self.search.cursor;
+        }
+        self.search.limit = 40;
+    }
+
+    /// After a key in the search box: looks again if the words changed.
+    fn search_typed(&mut self) {
+        let text = self.search.text();
+        if text != self.query {
+            self.query = text;
+            self.searched();
+        }
+    }
+
+    /// Which letter of the search the point `x` is nearest to.
+    fn search_at(&self, x: f32) -> usize {
+        let Ok(font) = self.painter.font(13.0 * self.scale, false) else { return 0 };
+        let width = |end: usize| self.painter.width(&self.search.until(end), &font) / self.scale;
+        let box_ = Self::search_box();
+        let slid = (width(self.search.cursor) - (box_.right - box_.left - 70.0)).max(0.0);
+        let want = x - box_.left - 36.0 + slid;
+        (0..=self.search.len()).min_by(|&a, &b| (width(a) - want).abs().total_cmp(&(width(b) - want).abs())).unwrap_or(0)
+    }
+
+    /// The update question: itself, then Later and Update now.
+    fn offering() -> [D2D_RECT_F; 3] {
+        let (x, y) = ((WIDTH - 440.0) / 2.0, (HEIGHT - 170.0) / 2.0);
+        [rect(x, y, 440.0, 170.0), rect(x + 162.0, y + 110.0, 118.0, 36.0), rect(x + 290.0, y + 110.0, 126.0, 36.0)]
+    }
+
     /// Which letter of the name the point `x` is nearest to.
     fn letter_at(&self, x: f32) -> usize {
         let Some((_, field)) = self.editing.as_ref() else { return 0 };
@@ -712,7 +759,7 @@ impl State {
     }
 
     /// The position every switch and slider is heading for.
-    fn goals(&self) -> [f32; 16] {
+    fn goals(&self) -> [f32; 17] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             FPS.iter().position(|&v| v == self.settings.fps).unwrap_or(1) as f32,
@@ -731,6 +778,7 @@ impl State {
             flag(self.settings.objects),
             flag(self.settings.ui_sounds),
             flag(self.settings.quiet),
+            flag(self.settings.auto_update),
         ]
     }
 
@@ -978,6 +1026,15 @@ impl State {
         if self.page == 3 {
             areas.extend((0..4).map(|i| (Action::Tab(i), Self::tab_area(i))));
         }
+        if self.offer {
+            let [_, later, now] = Self::offering();
+            return vec![
+                (Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0)),
+                (Action::Minimise, rect(WIDTH - 92.0, 0.0, 46.0, 40.0)),
+                (Action::UpdateLater, later),
+                (Action::UpdateNow, now),
+            ];
+        }
         if self.editing.is_some() {
             let [_, name, cancel, nickname, file] = Self::editor();
             return vec![
@@ -1031,6 +1088,8 @@ impl State {
             areas.push((Action::SoundsOn, rect(WIDTH - 80.0, row_at(2) + 15.0, 42.0, 22.0)));
             areas.push((Action::UiSoundsOn, rect(WIDTH - 80.0, row_at(6) + 15.0, 42.0, 22.0)));
             areas.push((Action::QuietOn, rect(WIDTH - 80.0, row_at(7) + 15.0, 42.0, 22.0)));
+            areas.push((Action::CheckUpdate, rect(WIDTH - 132.0, row_at(8) + 10.0, 94.0, 32.0)));
+            areas.push((Action::AutoUpdate, rect(WIDTH - 80.0, row_at(9) + 15.0, 42.0, 22.0)));
             areas.push((Action::Tutorial, rect(WIDTH - 132.0, row_at(3) + 10.0, 94.0, 32.0)));
             areas.push((Action::Credits, rect(WIDTH - 132.0, row_at(4) + 10.0, 94.0, 32.0)));
             if self.signing.is_none() && !matches!(self.account, Some(crate::share::Account::In(_))) {
@@ -1134,6 +1193,15 @@ impl State {
             }
         }
         moving |= self.watch();
+        if let Some(found) = self.looking.as_ref().and_then(|news| news.try_recv().ok()) {
+            self.looking = None;
+            match found {
+                Ok(Some(version)) => (self.update, self.offer) = (Some(version), true),
+                Ok(None) => self.looked = "You have the newest version",
+                Err(()) => self.looked = "Could not check just now",
+            }
+            moving = true;
+        }
         if self.page == 3 && self.tab == 3 && self.ticked.elapsed().as_secs() >= 1 {
             self.ticked = Instant::now();
             self.links = crate::share::history();
@@ -1407,17 +1475,29 @@ impl State {
                 painter.fill(at(b), 17.0 * s, 0x000000, 0.9 * shown)?;
                 painter.fill(at(b), 17.0 * s, WHITE, (if self.typing { 0.14 } else { 0.08 + 0.06 * glow(Action::Search) }) * shown)?;
                 painter.text("\u{E721}", r(b.left + 4.0, b.top, 28.0, 34.0), &painter.icons(12.0 * s)?, true, WHITE, 0.6 * shown)?;
-                let (words, strength) = if self.query.is_empty() && !self.typing {
+                let start = b.left + 36.0;
+                let room = b.right - b.left - 70.0;
+                if self.typing {
+                    let font = painter.font(13.0 * s, false)?;
+                    let width = |end: usize| painter.width(&self.search.until(end), &font) / s;
+                    let slid = (width(self.search.cursor) - room).max(0.0);
+                    painter.clip(r(start - 2.0, b.top, room + 4.0, 34.0));
+                    let (from, to) = self.search.selection();
+                    if from != to {
+                        painter.fill(r(start - slid + width(from), b.top + 7.0, width(to) - width(from), 20.0), 3.0 * s, WHITE, 0.3 * shown)?;
+                    }
+                    painter.text(&self.query, r(start - slid, b.top, room + slid + 200.0, 34.0), &font, false, WHITE, shown)?;
+                    painter.fill(r(start - slid + width(self.search.cursor), b.top + 8.0, 1.5, 18.0), 0.0, WHITE, shown)?;
+                    painter.unclip();
+                } else {
                     let hint = match (self.settings.search, self.settings.objects) {
                         (_, true) => "Search words or things",
                         (true, false) => "Search words or names",
                         (false, false) => "Search names",
                     };
-                    (hint.to_string(), 0.45)
-                } else {
-                    (format!("{}{}", self.query, if self.typing { "|" } else { "" }), 1.0)
-                };
-                painter.text(&words, r(b.left + 36.0, b.top, b.right - b.left - 70.0, 34.0), &body, false, WHITE, strength * shown)?;
+                    let (words, strength) = if self.query.is_empty() { (hint, 0.45) } else { (self.query.as_str(), 1.0) };
+                    painter.text(words, r(start, b.top, room, 34.0), &body, false, WHITE, strength * shown)?;
+                }
                 if !self.query.is_empty() {
                     painter.text("\u{E8BB}", r(b.right - 32.0, b.top, 30.0, 34.0), &painter.icons(8.0 * s)?, true, WHITE, 0.7 * shown)?;
                 }
@@ -1504,6 +1584,16 @@ impl State {
                 row(7, "Follow Do Not Disturb", "No popups for it, presentations or full screen games")?;
                 toggle(6, Action::UiSoundsOn, self.anim[14])?;
                 toggle(7, Action::QuietOn, self.anim[15])?;
+                let about = match &self.update {
+                    Some(version) => format!("Version {version} is available"),
+                    None if self.looking.is_some() => "Checking...".into(),
+                    None => self.looked.to_string(),
+                };
+                let about = if about.is_empty() { "See whether there is a newer one".to_string() } else { about };
+                row(8, &format!("Version {}", crate::update::CURRENT), &about)?;
+                button(8, if self.update.is_some() { "Update" } else { "Check" }, Action::CheckUpdate)?;
+                row(9, "Automatic updates", "Installs them while you are away from the PC")?;
+                toggle(9, Action::AutoUpdate, self.anim[16])?;
                 button(3, "Show", Action::Tutorial)?;
                 button(4, "Open", Action::Credits)?;
                 use crate::share::Account;
@@ -1654,6 +1744,22 @@ impl State {
             }
         }
 
+        if let (true, Some(version)) = (self.offer, &self.update) {
+            let [card, later, now] = Self::offering();
+            painter.fill(r(0.0, 40.0, WIDTH, HEIGHT - 40.0), 0.0, 0x000000, 0.62)?;
+            painter.fill(at(rect(card.left - 1.0, card.top - 1.0, card.right - card.left + 2.0, card.bottom - card.top + 2.0)), 17.0 * s, WHITE, 0.12)?;
+            painter.fill(at(card), 16.0 * s, 0x141414, 1.0)?;
+            painter.text("Update available", r(card.left + 24.0, card.top + 20.0, 300.0, 24.0), &painter.font(16.0 * s, true)?, false, WHITE, 1.0)?;
+            let about = format!("Lumen {version} is ready. You have {}.", crate::update::CURRENT);
+            painter.text(&about, r(card.left + 24.0, card.top + 52.0, 400.0, 20.0), &body, false, WHITE, 0.75)?;
+            painter.text("Lumen restarts, and clipping starts again from empty.", r(card.left + 24.0, card.top + 74.0, 400.0, 20.0), &small, false, WHITE, 0.45)?;
+            for (b, label, action, solid) in [(later, "Later", Action::UpdateLater, false), (now, "Update now", Action::UpdateNow, true)] {
+                let alpha = if solid { 1.0 - 0.14 * glow(action) } else { 0.09 + 0.12 * glow(action) };
+                painter.fill(at(b), 18.0 * s, WHITE, alpha)?;
+                painter.text(label, at(b), &body, true, if solid { 0x000000 } else { WHITE }, 1.0)?;
+            }
+        }
+
         // The name of the button under the mouse, once it has rested there.
         let named = self.hover.filter(|_| self.hovered.elapsed().as_secs_f32() > 0.45 && self.armed.is_none());
         let named = named.and_then(|a| Some((tip(a, self.page, self.selecting)?, self.areas().into_iter().find(|x| x.0 == a)?.1)));
@@ -1691,6 +1797,7 @@ impl State {
         // Sidebar.
         painter.glare(18.0 * s, 20.0 * s, 28.0 * s, crate::badge::glint())?;
         painter.text("Lumen", r(52.0, 14.0, 130.0, 40.0), &painter.font(19.0 * s, true)?, false, WHITE, 1.0)?;
+        painter.text(&format!("v{}", crate::update::CURRENT), r(118.0, 19.0, 60.0, 34.0), &small, false, WHITE, 0.45)?;
         painter.fill(r(10.0, 72.0 + self.marker * 46.0, 170.0, 40.0), 8.0 * s, WHITE, 0.11)?;
         painter.fill(r(10.0, 82.0 + self.marker * 46.0, 3.0, 20.0), 1.5 * s, WHITE, 1.0)?;
         for (i, (glyph, label)) in PAGES.iter().enumerate() {
@@ -1740,6 +1847,7 @@ impl State {
             }
             Action::ClearSearch => {
                 self.query.clear();
+                self.sync_search();
                 self.searched();
             }
             Action::BindOpen => {
@@ -1765,6 +1873,32 @@ impl State {
             }
             Action::SoundsOn => self.settings.sounds = !self.settings.sounds,
             Action::Tutorial => crate::start(Some("--tutorial")),
+            Action::UpdateLater => self.offer = false,
+            Action::UpdateNow => {
+                self.offer = false;
+                self.looked = "Downloading...";
+                self.update = None;
+                crate::start(Some("--update-now"));
+            }
+            // With one waiting, the button asks to install it.
+            Action::CheckUpdate if self.update.is_some() => self.offer = true,
+            Action::CheckUpdate => {
+                if self.looking.is_none() {
+                    let (tell, news) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tell.send(crate::update::look().map_err(|e| crate::log(&format!("update check: {}", e.message()))));
+                    });
+                    self.looking = Some(news);
+                }
+            }
+            Action::AutoUpdate => {
+                self.settings.auto_update = !self.settings.auto_update;
+                let _ = self.settings.save();
+                if self.settings.auto_update {
+                    crate::start(Some("--check-update"));
+                }
+                crate::chime::play(crate::chime::Chime::Toggle);
+            }
             Action::GitHub => match self.account {
                 Some(crate::share::Account::Missing) => {
                     hud::play("https://cli.github.com");
@@ -1980,7 +2114,7 @@ impl State {
             self.bubble.held = Some(Held { from: (x, y), grip, moved: false, at: Instant::now() });
             return true;
         }
-        if self.editing.is_some() || self.page >= 3 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
+        if self.offer || self.editing.is_some() || self.page >= 3 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
             return false;
         }
         let at = (x, y + self.scroll);
@@ -2088,6 +2222,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let turns = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                 state.target = (state.target - turns * 110.0).clamp(0.0, state.most_scroll());
             }
+            WM_LBUTTONDOWN if state.editing.is_none() && state.hit(lparam) == Some(Action::Search) => {
+                state.sync_search();
+                let at = state.search_at(state.pointer(lparam).0);
+                state.search.place(at, state.typing && clip::held_modifiers() & 4 != 0);
+                state.typing = true;
+                state.marking = true;
+                state.searched();
+                SetCapture(window);
+                redraw(window);
+            }
             WM_LBUTTONDOWN if state.editing.is_some() && state.hit(lparam) == Some(Action::NameField) => {
                 let x = state.pointer(lparam).0;
                 let at = state.letter_at(x);
@@ -2107,10 +2251,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_CAPTURECHANGED => {
                 state.drag = None;
                 state.picking = false;
+                state.marking = false;
                 state.bubble.held = None;
                 state.seeking = false;
             }
             WM_MOUSEMOVE => {
+                if state.marking {
+                    let at = state.search_at(state.pointer(lparam).0);
+                    state.search.place(at, true);
+                    redraw(window);
+                }
                 if state.picking {
                     let at = state.letter_at(state.pointer(lparam).0);
                     if let Some((_, field)) = state.editing.as_mut() {
@@ -2147,6 +2297,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 redraw(window);
             }
             WM_LBUTTONUP => {
+                if std::mem::take(&mut state.marking) {
+                    let _ = ReleaseCapture();
+                    return Some(LRESULT(0));
+                }
                 // Letting go after selecting in the name box presses nothing.
                 if std::mem::take(&mut state.picking) {
                     let _ = ReleaseCapture();
@@ -2182,20 +2336,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
             }
             WM_CHAR if state.typing && state.editing.is_none() => {
-                match wparam.0 {
-                    8 => {
-                        state.query.pop();
-                        state.searched();
-                    }
-                    13 => state.typing = false,
-                    code => {
-                        if let Some(c) = char::from_u32(code as u32).filter(|c| !c.is_control()) {
-                            if state.query.chars().count() < 40 {
-                                state.query.push(c);
-                                state.searched();
-                            }
-                        }
-                    }
+                state.sync_search();
+                if wparam.0 == 13 {
+                    state.typing = false;
+                } else {
+                    state.search.typed(wparam.0 as u32);
+                    state.search_typed();
                 }
                 redraw(window);
             }
@@ -2206,7 +2352,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 state.searched();
                 redraw(window);
             }
-            WM_KEYDOWN if state.typing && state.editing.is_none() => {}
+            WM_KEYDOWN if state.typing && state.editing.is_none() => {
+                state.sync_search();
+                // Ctrl is 1 and Shift 4 in these.
+                let held = clip::held_modifiers();
+                state.search.key(window, wparam.0 as u32, held & 1 != 0, held & 4 != 0);
+                state.search_typed();
+                redraw(window);
+            }
             WM_KEYUP | WM_SYSKEYUP if state.opening => redraw(window),
             WM_KEYDOWN | WM_SYSKEYDOWN if state.opening => {
                 let vk = wparam.0 as u32;
@@ -2434,7 +2587,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             ticked: Instant::now(),
             tab: 0,
             binding: None,
-            anim: [0.0; 16],
+            anim: [0.0; 17],
             hovered: Instant::now(),
             turned: Instant::now(),
             shine: Instant::now(),
@@ -2448,6 +2601,8 @@ pub fn show(page: Option<usize>) -> Result<()> {
             lengths: HashMap::new(),
             query: String::new(),
             typing: false,
+            search: Field::new(""),
+            marking: false,
             typed: Instant::now() - std::time::Duration::from_secs(9),
             index: Default::default(),
             worker: None,
@@ -2459,6 +2614,10 @@ pub fn show(page: Option<usize>) -> Result<()> {
             asking: false,
             no_model: false,
             account: None,
+            update: crate::update::waiting(),
+            offer: crate::update::waiting().is_some(),
+            looking: None,
+            looked: "",
             signing: None,
             opening: false,
         };

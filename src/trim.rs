@@ -68,6 +68,7 @@ struct Trim {
     to: i64,
     preview: Option<Picture>,
     strip: Vec<Picture>,
+    stripped: i64, // how many of the strip's pictures have been asked for
     dragging: Option<bool>, // true: the start handle
     wanted: Option<i64>,    // a preview still to be read
     note: &'static str,
@@ -373,7 +374,7 @@ impl Trim {
             painter.picture(&p.pixels, p.width, p.height, view, false)?;
         }
 
-        let each = STRIP.2 / self.strip.len().max(1) as f32;
+        let each = STRIP.2 / 8.0;
         for (i, p) in self.strip.iter().enumerate() {
             painter.picture(&p.pixels, p.width, p.height, r(STRIP.0 + i as f32 * each, STRIP.1, each, STRIP.3), true)?;
         }
@@ -754,6 +755,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 if state.follow() {
                     redraw(window);
                 }
+                if state.stripped < 8 && state.wanted.is_none() && !state.playing {
+                    let next = state.frame(state.length * state.stripped / 8, 160);
+                    state.strip.extend(next);
+                    state.stripped += 1;
+                    if state.stripped == 8 {
+                        SetTimer(Some(window), 1, 50, None);
+                    }
+                    redraw(window);
+                }
                 if let Some(time) = state.wanted.take() {
                     state.preview = state.frame(time, 960).or(state.preview.take());
                     redraw(window);
@@ -887,6 +897,25 @@ unsafe extern "system" fn video_procedure(window: HWND, message: u32, wparam: WP
     DefWindowProcW(window, message, wparam, lparam)
 }
 
+/// Waits while the clipper is still writing the file, with a window in its
+/// place if `shown`. False if it never came.
+fn wait_for(path: &str, shown: bool) -> Result<bool> {
+    let file = std::path::Path::new(path);
+    let part = format!("{path}.part.mp4");
+    let started = Instant::now();
+    let done = || file.exists() || !std::path::Path::new(&part).exists() || started.elapsed().as_secs() >= 30;
+    if !done() {
+        if shown {
+            crate::hud::waiting(WIDTH, HEIGHT, done)?;
+        } else {
+            while !done() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+    Ok(file.exists())
+}
+
 /// Shows the window without taking the keyboard away from a game.
 pub fn show(path: &str) -> Result<()> {
     let fresh = crate::clip::pending().is_ok_and(|folder| path.starts_with(&folder));
@@ -896,11 +925,15 @@ pub fn show(path: &str) -> Result<()> {
         let _only = CreateMutexW(None, false, if is_video { w!("LumenVideoEdit") } else { OPEN })?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if fresh {
+                wait_for(path, false)?;
                 keep_whole(path)?;
                 if let Ok(notice) = crate::hud::notice("Clip saved", "It is under Clips in Lumen") {
                     notice.linger(std::time::Duration::from_secs(3));
                 }
             }
+            return Ok(());
+        }
+        if fresh && !wait_for(path, true)? {
             return Ok(());
         }
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
@@ -917,6 +950,7 @@ pub fn show(path: &str) -> Result<()> {
             to: length,
             preview: None,
             strip: Vec::new(),
+            stripped: 0,
             dragging: None,
             wanted: None,
             note: "",
@@ -945,8 +979,8 @@ pub fn show(path: &str) -> Result<()> {
         if fresh {
             state.from = (length - usual).max(0);
         }
-        state.preview = state.frame(state.from, 960);
-        state.strip = (0..8).filter_map(|i| state.frame(length * i / 8, 160)).collect();
+        // A new clip shows the moment the key was pressed, not the oldest one.
+        state.preview = state.frame(if fresh { (length - SECOND / 2).max(0) } else { state.from }, 960);
         STATE.with(|cell| *cell.borrow_mut() = Some(state));
 
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -992,7 +1026,7 @@ pub fn show(path: &str) -> Result<()> {
         });
         DwmExtendFrameIntoClientArea(window, &windows::Win32::UI::Controls::MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 })?;
         SetWindowPos(window, None, 0, 0, width, height, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)?;
-        SetTimer(Some(window), 1, 50, None);
+        SetTimer(Some(window), 1, 15, None);
         let _ = ShowWindow(window, if is_video { SW_SHOW } else { SW_SHOWNOACTIVATE });
         if is_video {
             let _ = SetForegroundWindow(window);

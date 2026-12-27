@@ -10,13 +10,14 @@ pub struct Field {
     text: Vec<char>,
     pub cursor: usize,
     pub anchor: usize, // the other end of the selection
+    pub limit: usize,
 }
 
 impl Field {
     /// Starts with everything selected, so typing replaces it.
     pub fn new(text: &str) -> Field {
         let text: Vec<char> = text.chars().take(LONGEST).collect();
-        Field { cursor: text.len(), anchor: 0, text }
+        Field { cursor: text.len(), anchor: 0, limit: LONGEST, text }
     }
 
     pub fn text(&self) -> String {
@@ -48,7 +49,7 @@ impl Field {
         self.text.drain(from..to);
         let mut at = from;
         for c in with.filter(|c| !c.is_control()) {
-            if self.text.len() >= LONGEST {
+            if self.text.len() >= self.limit {
                 break;
             }
             self.text.insert(at, c);
@@ -153,5 +154,27 @@ fn pasted(window: HWND) -> Option<String> {
         });
         let _ = CloseClipboard();
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selecting() {
+        let window = HWND::default();
+        let mut field = Field::new("red car");
+        field.key(window, 0x41, true, false); // Ctrl+A
+        assert_eq!(field.selection(), (0, 7));
+        field.typed('a' as u32); // typing replaces it
+        assert_eq!(field.text(), "a");
+        let mut field = Field::new("red car");
+        field.place(7, false);
+        field.key(window, 0x25, false, true); // Shift+Left
+        field.key(window, 0x25, true, true); // Ctrl+Shift+Left
+        assert_eq!(field.selection(), (4, 7));
+        field.typed(8);
+        assert_eq!(field.text(), "red ");
     }
 }

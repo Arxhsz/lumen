@@ -673,10 +673,21 @@ fn save(pieces: &VecDeque<Piece>, now: i64, settings: &config::Settings, by_kill
         .collect();
     let (Some(begin), Some(end)) = (parts.first().map(|p| p.2), parts.last().map(|p| p.3)) else { return };
     let clips = settings.clips();
+    let title = if by_kill { "Kill clipped (30 seconds)" } else { "Clipped" };
     std::thread::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
+        // Said the moment the key is pressed; the file follows.
+        let told = (!crate::record::running()).then(|| {
+            crate::chime::play(crate::chime::Chime::Clip);
+            std::thread::spawn(move || {
+                let detail = if ask { "Opening your clip" } else { "It is under Clips in Lumen" };
+                if let Ok(notice) = hud::notice(title, detail) {
+                    notice.linger(Duration::from_secs(3));
+                }
+            })
+        });
         let mut sounds = Vec::new();
         for part in &parts {
             read_sound(&part.1 .0, &mut sounds);
@@ -685,43 +696,39 @@ fn save(pieces: &VecDeque<Piece>, now: i64, settings: &config::Settings, by_kill
         let folder = if ask { pending() } else { Ok(clips.clone()) };
         let saved = folder.and_then(|folder| {
             let path = new_path(&folder, if by_kill { "Kill" } else { "Clip" })?;
-            let extra = (end - begin) - wanted;
-            if ask || extra < 10_000_000 {
-                join(&parts, &sounds, &path)?;
-            } else {
-                // Cut off the start, which only came along with its piece.
-                let whole = format!("{path}.whole.mp4");
-                join(&parts, &sounds, &whole)?;
-                let cut = crate::trim::cut(&whole, &path, extra, i64::MAX, None);
-                let _ = std::fs::remove_file(&whole);
-                cut?;
-            }
-            Ok(path)
-        });
-        // While a video is being recorded, clipping keeps quiet: one at a time.
-        let quiet = crate::record::running();
-        if saved.is_ok() && !quiet {
-            crate::chime::play(crate::chime::Chime::Clip);
-        }
-        match saved {
-            Ok(path) if ask => {
+            // Written under another name, so nothing opens half a file.
+            let part = format!("{path}.part.mp4");
+            if ask {
+                // The window comes up now and waits for the file.
+                let _ = std::fs::write(&part, []);
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).arg("--trim").arg(&path).spawn();
                 }
             }
-            Ok(_) if quiet => {}
-            Ok(_) => {
-                let title = if by_kill { "Kill clipped (30 seconds)" } else { "Clip saved" };
-                if let Ok(notice) = hud::notice(title, "It is under Clips in Lumen") {
-                    notice.linger(Duration::from_secs(3));
-                }
+            let extra = (end - begin) - wanted;
+            let made = if ask || extra < 10_000_000 {
+                join(&parts, &sounds, &part)
+            } else {
+                // Cut off the start, which only came along with its piece.
+                let whole = format!("{path}.whole.mp4");
+                let made = join(&parts, &sounds, &whole).and_then(|()| crate::trim::cut(&whole, &part, extra, i64::MAX, None));
+                let _ = std::fs::remove_file(&whole);
+                made
+            };
+            let made = made.and_then(|()| std::fs::rename(&part, &path).map_err(|_| windows::core::Error::from(E_FAIL)));
+            if made.is_err() {
+                let _ = std::fs::remove_file(&part);
             }
-            Err(error) => {
-                log(&format!("saving a clip: {}", error.message()));
-                if let Ok(notice) = hud::notice("The clip could not be saved", "See listener.log") {
-                    notice.linger(Duration::from_secs(4));
-                }
+            made
+        });
+        if let Err(error) = saved {
+            log(&format!("saving a clip: {}", error.message()));
+            if let Ok(notice) = hud::notice("The clip could not be saved", "See listener.log") {
+                notice.linger(Duration::from_secs(4));
             }
+        }
+        if let Some(told) = told {
+            let _ = told.join();
         }
     });
 }
@@ -731,6 +738,8 @@ fn sweep(folder: &std::path::Path) {
         let path = entry.path();
         if path.is_dir() {
             sweep(&path);
+        } else if path.to_string_lossy().ends_with(".part.mp4") {
+            let _ = std::fs::remove_file(&path);
         } else if path.extension().is_some_and(|e| e == "mp4") {
             if let Err(error) = crate::trim::keep_whole(&path.to_string_lossy()) {
                 log(&format!("keeping a waiting clip: {}", error.message()));

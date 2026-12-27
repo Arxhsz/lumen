@@ -35,6 +35,8 @@ pub struct Settings {
     pub ui_sounds: bool,
     /// Hold popups and sounds for Do Not Disturb, presentations and full screen.
     pub quiet: bool,
+    /// Install new versions without asking.
+    pub auto_update: bool,
 }
 
 fn file() -> Result<String> {
@@ -66,6 +68,7 @@ pub fn load() -> Result<Settings> {
         sounds: true,
         ui_sounds: true,
         quiet: true,
+        auto_update: false,
     };
     for line in std::fs::read_to_string(file()?).unwrap_or_default().lines() {
         match line.split_once('=') {
@@ -103,6 +106,7 @@ pub fn load() -> Result<Settings> {
             Some(("sounds", value)) => settings.sounds = value != "off",
             Some(("ui_sounds", value)) => settings.ui_sounds = value != "off",
             Some(("quiet", value)) => settings.quiet = value != "off",
+            Some(("auto_update", value)) => settings.auto_update = value == "on",
             _ => {}
         }
     }
@@ -120,7 +124,7 @@ impl Settings {
             on(self.clip_auto), on(self.auto_kill)
         );
         let open = self.open_key.map_or_else(String::new, |(vk, mods)| format!("{vk}:{mods}"));
-        let text = format!("{text}open_key={open}\nsearch={}\nsounds={}\nobjects={}\nui_sounds={}\nquiet={}\n", on(self.search), on(self.sounds), on(self.objects), on(self.ui_sounds), on(self.quiet));
+        let text = format!("{text}open_key={open}\nsearch={}\nsounds={}\nobjects={}\nui_sounds={}\nquiet={}\nauto_update={}\n", on(self.search), on(self.sounds), on(self.objects), on(self.ui_sounds), on(self.quiet), on(self.auto_update));
         let path = file()?;
         let written = std::path::Path::new(&path)
             .parent()

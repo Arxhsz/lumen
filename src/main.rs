@@ -31,6 +31,7 @@ mod sound;
 mod toast;
 mod tray;
 mod trim;
+mod update;
 mod window;
 
 use std::process::Command;
@@ -112,6 +113,9 @@ fn listen() -> Result<()> {
         }
         let mut opener = None;
         set_opener(&mut opener);
+        // Look for a new version now and every six hours.
+        start(Some("--check-update"));
+        let mut minutes = 0;
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             if message.message == WM_HOTKEY && message.wParam.0 == OPENER as usize {
@@ -131,6 +135,10 @@ fn listen() -> Result<()> {
                     start(Some("--clip"));
                 }
             } else if message.message == WM_TIMER && message.hwnd.is_invalid() {
+                minutes += 1;
+                if minutes % 360 == 0 {
+                    start(Some("--check-update"));
+                }
                 if share::any_expired() {
                     start(Some("--cleanup"));
                 }
@@ -188,6 +196,8 @@ fn held(key: u32) -> bool {
 /// Uploads one clip. One card in the corner stays up until it is done or has
 /// failed, while the work goes on in the background.
 fn share_file(path: String) -> Result<()> {
+    // An update waits for this to finish.
+    let _busy = chime::Mark::new(w!("LumenSharing"));
     let page = usize::from(path.to_lowercase().ends_with(".mp4"));
     let (tell, news) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || upload(&path, &tell));
@@ -341,6 +351,16 @@ fn main() {
         None if is_setup() => setup::show(false),
         Some("--tutorial") => setup::show(true),
         Some("--listen") => listen(),
+        Some("--check-update") => {
+            update::check();
+            Ok(())
+        }
+        Some("--update-now") => {
+            update::now();
+            Ok(())
+        }
+        // Run by a downloaded installer: no screens, just the new version.
+        Some("--update") => setup::update(std::env::args().nth(2).is_some()),
         // Plays the chimes, so recordings can leave this one process out.
         Some("--chimes") => {
             if let Err(error) = chime::serve(std::env::args().nth(2).and_then(|n| n.parse().ok())) {

@@ -9,7 +9,8 @@ fn do_not_disturb() -> bool {
         .is_ok_and(|mode| mode != ToastNotificationMode::Unrestricted)
 }
 
-fn presenting_or_gaming() -> bool {
+/// A presentation or a full screen game is up.
+pub fn gaming() -> bool {
     let Ok(state) = (unsafe { SHQueryUserNotificationState() }) else { return false };
     state == QUNS_PRESENTATION_MODE || state == QUNS_RUNNING_D3D_FULL_SCREEN
 }
@@ -17,5 +18,5 @@ fn presenting_or_gaming() -> bool {
 /// No notification should appear: Do Not Disturb, a presentation or a full
 /// screen game. Sounds have their own switches.
 pub fn popups() -> bool {
-    crate::config::load().is_ok_and(|s| s.quiet) && (do_not_disturb() || presenting_or_gaming())
+    crate::config::load().is_ok_and(|s| s.quiet) && (do_not_disturb() || gaming())
 }

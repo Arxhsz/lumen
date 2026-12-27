@@ -46,7 +46,8 @@ Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last
 
 <img src="tutorial/trim.png" alt="The clip window" width="480">
 
-- **Let me choose:** a window opens to keep from 5 seconds to 3 minutes.
+- A notification appears as soon as you press the key.
+- **Let me choose:** a window opens at once to keep from 5 seconds to 3 minutes.
 - **Save right away:** your chosen length is saved at once.
 - The switch at the top of the Clips page sets the key to save all 3 minutes without asking.
 - **Auto clip kills (beta, off by default):** reads kill messages on screen in popular shooters and a few other games. It only looks at the picture and never touches the game, so it misses kills that show no matching text. Add games and phrases under *Kill words and games*.
@@ -96,6 +97,12 @@ You can also set a key that opens your clips, under *Settings > Clipping*.
 2. Copy `target/release/lumen.exe` to `LumenSetup.exe` and open it.
 
 The installer offers Install, Update or Reinstall, a start-at-sign-in switch, and Uninstall, which puts the Snipping Tool key back.
+
+## Updates
+
+The version is shown beside the name in the app. Lumen checks the GitHub releases when it starts and twice a day, and asks before updating. **Automatic updates** (Settings, More) installs a new version by itself while you are away from the PC. The download is checked against the SHA-256 published with the release.
+
+To publish a release, tag it `vX.Y.Z`, attach `LumenSetup.exe` and `LumenSetup.exe.sha256`, and mark it latest.
 
 ## Build
 

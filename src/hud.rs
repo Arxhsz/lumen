@@ -314,6 +314,45 @@ pub fn captured(shot: &Shot, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Stands where the clip window is about to be, the moment the key is pressed.
+/// `width` and `height` are that window's.
+pub fn waiting(width: f32, height: f32, done: impl Fn() -> bool) -> Result<()> {
+    let (scale, screen) = unsafe {
+        let screen = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
+        (GetDpiForSystem() as f32 / 96.0, screen)
+    };
+    // A card sits in a corner of what it is given, a gap in.
+    let gap = (16.0 * scale) as i32;
+    let right = (screen.right + (width * scale) as i32) / 2 + gap;
+    let bottom = (screen.bottom + (height * scale) as i32) / 2 + gap;
+    let card = Card::new("Lumen clip wait", RECT { right, bottom, ..screen }, width, height, false, WS_EX_TOPMOST)?;
+    let (s, painter) = (card.scale, &card.painter);
+    let (w, h) = (card.dib.width as f32, card.dib.height as f32);
+    let (bold, body) = (painter.font(16.0 * s, true)?, painter.font(12.0 * s, false)?);
+    let started = Instant::now();
+    let draw = || -> Result<()> {
+        painter.begin(&card.dib, &card.dib.bounds())?;
+        unsafe { painter.target.Clear(None) };
+        painter.fill(rect(0.0, 0.0, w, h), 12.0 * s, CARD, 0.97)?;
+        painter.loader(w / 2.0 - 24.0 * s, h / 2.0 - 56.0 * s, 48.0 * s, started.elapsed().as_secs_f32())?;
+        painter.text("Your clip", rect(0.0, h / 2.0 + 8.0 * s, w, 24.0 * s), &bold, true, 0xFFFFFF, 1.0)?;
+        painter.text("Putting the last 3 minutes together", rect(0.0, h / 2.0 + 34.0 * s, w, 20.0 * s), &body, true, 0xFFFFFF, 0.6)?;
+        painter.end()
+    };
+    while !done() {
+        draw()?;
+        card.present(1.0, 0.0)?;
+        unsafe {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    unsafe { DestroyWindow(card.window) }
+}
+
 /// A small two-line card in the bottom right corner, shown until dropped.
 pub struct Notice {
     card: Card,
@@ -345,7 +384,7 @@ impl Notice {
         let held = self.card.hold(time, |_, _, hover| self.draw(started.elapsed().as_secs_f32(), hover));
         let _ = self.card.leave();
         if matches!(held, Ok(Some(_))) {
-            open_lumen(if self.title.contains("lip") { 2 } else if self.title.contains("Video") { 1 } else { 0 });
+            open_lumen(if self.title.starts_with("Update") { 3 } else if self.title.contains("lip") { 2 } else if self.title.contains("Video") { 1 } else { 0 });
         }
     }
 }
