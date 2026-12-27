@@ -1778,7 +1778,7 @@ impl State {
                 row(2, "Graphs", "The last 24 seconds of each")?;
                 row(3, "Size", "How big the panel is")?;
                 row(4, "How solid", "Lower shows more of the game through it")?;
-                row(5, "Only in games", "Hidden everywhere else once pinned")?;
+                row(5, "Only in games", "Off: shows and counts FPS for any window")?;
                 let pinned = self.pinned;
                 row(6, "Position", if pinned { "Pinned. Move it to drag it somewhere else" } else { "Drag it where you like, then pin it" })?;
                 toggle(0, Action::Stats, self.anim[20])?;

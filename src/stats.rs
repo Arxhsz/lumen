@@ -281,6 +281,16 @@ impl Drop for Gpu {
     }
 }
 
+/// Covering the whole screen is taken for a game, listed or not, unless it is
+/// the desktop, a browser, a video player or Lumen.
+fn full_screen_game(program: &str) -> bool {
+    const NOT: [&str; 12] = [
+        "", "explorer.exe", "lumen.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe",
+        "vlc.exe", "applicationframehost.exe", "searchhost.exe", "lockapp.exe",
+    ];
+    !NOT.contains(&program)
+}
+
 /// Idle and total processor time so far, all cores.
 fn processor() -> (u64, u64) {
     let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
@@ -490,12 +500,13 @@ pub fn run() -> Result<()> {
             free = !spot.pinned;
             SCALE.set(SCALES[settings.stats_size.min(2) as usize] * GetDpiForSystem() as f32 / 96.0);
             let front = GetForegroundWindow();
-            let program = crate::clip::front_program().0;
-            let gaming = games.is_game(&program) || std::env::var_os("LUMEN_ANY_GAME").is_some();
+            let (program, full) = crate::clip::front_program();
+            let gaming = games.is_game(&program) || full && full_screen_game(&program) || std::env::var_os("LUMEN_ANY_GAME").is_some();
             let visible = free || gaming || !settings.stats_in_games;
 
-            // Frames are counted only for a game, or to try the panel out while it is free.
-            let target = (visible && front != window && !front.is_invalid() && (gaming || free)).then_some(front);
+            // Whatever is in front while the panel shows: a game, or with "Only in
+            // games" off, or while it is being placed, any window.
+            let target = (visible && front != window && !front.is_invalid()).then_some(front);
             if frames.as_ref().map(|f| f.window) != target {
                 if target.is_some() && device.is_none() {
                     device = graphics().inspect_err(|e| crate::log(&format!("performance panel graphics: {}", e.message()))).ok();
@@ -561,7 +572,13 @@ pub fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::rates;
+    use super::{full_screen_game, rates};
+
+    #[test]
+    fn what_counts_as_a_game() {
+        assert!(full_screen_game("some-new-game.exe"));
+        assert!(!full_screen_game("chrome.exe") && !full_screen_game("explorer.exe") && !full_screen_game(""));
+    }
 
     #[test]
     fn frame_rates() {

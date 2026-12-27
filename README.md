@@ -131,6 +131,7 @@ Save folders can be on an external drive, a disk image or a network share. Video
 
 *Settings, Overlay* puts FPS, frame time, 1% low, processor, graphics card and memory on screen, each with a small graph. Drag it where you like and pin it; pinned, clicks go through it. Pick what it shows, its size and how solid it is. It is off until you switch it on.
 
+- It reads whichever game is in front: one Lumen knows, or anything full screen. With *Only in games* off, any window.
 - It does not put anything inside the game. FPS counts what reaches your screen, so it tops out at the monitor's refresh rate.
 - It is never in your recordings, and cannot draw over old-style exclusive full screen.
 
