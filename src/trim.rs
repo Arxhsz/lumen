@@ -725,9 +725,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         redraw(window);
                     }
                 }
-                let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
-                let _ = TrackMouseEvent(&mut track);
+                // Only while it is over the window: asked for from outside, the
+                // answer comes back at once, and asking again never ends.
+                if message == WM_MOUSEMOVE {
+                    let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
+                    let _ = TrackMouseEvent(&mut track);
+                }
             }
+            // Something else took the mouse mid-drag, such as switching windows.
+            WM_CAPTURECHANGED => (state.dragging, state.scrub) = (None, None),
             // Read the preview once the mouse has been handled, not for every move.
             WM_TIMER => {
                 if !state.tipped && state.hover.is_some() && state.hovered.elapsed().as_millis() > 450 {

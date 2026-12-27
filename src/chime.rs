@@ -27,7 +27,7 @@ pub enum Chime {
 }
 
 const COUNT: usize = 9;
-const RATE: u32 = 22_050;
+const RATE: u32 = 48_000;
 const CLASS: PCWSTR = w!("LumenChimes");
 const PLAY: u32 = WM_APP + 1;
 const IDLE: Duration = Duration::from_secs(120);
@@ -59,56 +59,64 @@ fn marked(name: PCWSTR) -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name).map(|m| CloseHandle(m)).is_ok() }
 }
 
-/// Each sound: its notes (pitch, and when it is struck), how long a note rings
-/// and how loud. Low, unhurried and never the same note twice, so none of them
-/// sounds like a beeper.
+/// Each sound: its notes (pitch, and when it starts), how long a note rings and
+/// how loud. High, quiet and quick to fade, so they read as glass and not as a
+/// beeper.
 fn notes(chime: usize) -> (&'static [(f32, f32)], f32, f32) {
     match chime {
-        0 => (&[(523.3, 0.0), (659.3, 0.05)], 0.24, 0.11),                                 // Shot
-        1 => (&[(392.0, 0.0), (493.9, 0.07), (587.3, 0.14)], 0.38, 0.11),                  // Clip
-        2 => (&[(329.6, 0.0), (493.9, 0.08)], 0.22, 0.12),                                 // Start
-        3 => (&[(493.9, 0.0), (329.6, 0.09)], 0.30, 0.12),                                 // Stop
-        4 => (&[(440.0, 0.0), (587.3, 0.045)], 0.16, 0.08),                                // Copy
-        5 => (&[(293.7, 0.0), (220.0, 0.08)], 0.24, 0.11),                                 // Delete
-        6 => (&[(392.0, 0.0), (493.9, 0.08), (587.3, 0.16), (784.0, 0.24)], 0.42, 0.09),   // Shared
-        7 => (&[(233.1, 0.0), (196.0, 0.14)], 0.34, 0.13),                                 // Error
-        _ => (&[(392.0, 0.0)], 0.09, 0.07),                                                // Toggle
+        0 => (&[(1046.5, 0.0), (1568.0, 0.038)], 0.20, 0.095),                                // Shot
+        1 => (&[(784.0, 0.0), (1174.7, 0.055), (1568.0, 0.11)], 0.32, 0.090),                 // Clip
+        2 => (&[(659.3, 0.0), (987.8, 0.06)], 0.20, 0.100),                                   // Start
+        3 => (&[(987.8, 0.0), (659.3, 0.065)], 0.24, 0.100),                                  // Stop
+        4 => (&[(1318.5, 0.0), (1760.0, 0.028)], 0.11, 0.065),                                // Copy
+        5 => (&[(587.3, 0.0), (440.0, 0.055)], 0.18, 0.095),                                  // Delete
+        6 => (&[(784.0, 0.0), (987.8, 0.06), (1174.7, 0.12), (1568.0, 0.18)], 0.36, 0.075),   // Shared
+        7 => (&[(415.3, 0.0), (349.2, 0.10)], 0.28, 0.110),                                   // Error
+        _ => (&[(1568.0, 0.0)], 0.055, 0.065),                                                // Toggle
     }
 }
 
-/// Soft mallet strikes, as a WAV file in memory.
+/// The sound as a stereo WAV file in memory.
 fn wave((notes, ring, loudness): (&[(f32, f32)], f32, f32)) -> Vec<u8> {
-    let length = notes.iter().fold(0.0f32, |end, note| end.max(note.1)) + ring;
-    let samples: Vec<i16> = (0..(length * RATE as f32) as usize)
+    // Two faint reflections, at other times in each ear, give it some room.
+    const ECHOES: [[(f32, f32); 2]; 2] = [[(0.023, 0.20), (0.061, 0.08)], [(0.031, 0.18), (0.079, 0.07)]];
+    let length = notes.iter().fold(0.0f32, |end, note| end.max(note.1)) + ring + 0.08;
+    let dry: Vec<f32> = (0..(length * RATE as f32) as usize)
         .map(|n| {
             let now = n as f32 / RATE as f32;
-            let value: f32 = notes
+            notes
                 .iter()
-                .filter(|&&(_, struck)| now >= struck && now < struck + ring)
-                .map(|&(pitch, struck)| {
-                    let t = now - struck;
-                    // A rounded start, and down to nothing by the end: no clicks.
-                    let edge = (t / 0.012).min(1.0) * ((ring - t) / (ring * 0.3)).min(1.0);
-                    let body = (-t * 4.0 / ring).exp();
-                    let wave = |times: f32| (t * pitch * times * std::f32::consts::TAU).sin();
-                    // The upper tones die away first, as on a wooden bar.
-                    edge * body * (wave(1.0) + 0.22 * body * wave(2.0) + 0.1 * body * body * body * wave(4.0))
+                .filter(|&&(_, start)| now >= start && now < start + ring)
+                .map(|&(pitch, start)| {
+                    let t = now - start;
+                    // A smooth swell in, and down to nothing by the end: no clicks.
+                    let rise = (t / 0.007).min(1.0);
+                    let edge = rise * rise * (3.0 - 2.0 * rise) * ((ring - t) / (ring * 0.35)).min(1.0);
+                    let body = (-t * 5.5 / ring).exp();
+                    let tone = |times: f32| (t * pitch * times * std::f32::consts::TAU).sin();
+                    // A twin a hair sharp adds warmth; the sheen on top dies first.
+                    edge * body * (0.8 * tone(1.0) + 0.2 * tone(1.004) + 0.09 * body * body * tone(2.0))
                 })
-                .sum();
-            (value * loudness * i16::MAX as f32) as i16
+                .sum::<f32>()
+                * loudness
         })
         .collect();
-    let data = samples.len() as u32 * 2;
+    let data = dry.len() as u32 * 4;
     let mut out = Vec::with_capacity(44 + data as usize);
     out.extend(b"RIFF");
     out.extend((36 + data).to_le_bytes());
     out.extend(b"WAVEfmt ");
-    for part in [&16u32.to_le_bytes()[..], &1u16.to_le_bytes(), &1u16.to_le_bytes(), &RATE.to_le_bytes(), &(RATE * 2).to_le_bytes(), &2u16.to_le_bytes(), &16u16.to_le_bytes()] {
+    for part in [&16u32.to_le_bytes()[..], &1u16.to_le_bytes(), &2u16.to_le_bytes(), &RATE.to_le_bytes(), &(RATE * 4).to_le_bytes(), &4u16.to_le_bytes(), &16u16.to_le_bytes()] {
         out.extend(part);
     }
     out.extend(b"data");
     out.extend(data.to_le_bytes());
-    out.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    for n in 0..dry.len() {
+        for ear in ECHOES {
+            let room: f32 = ear.iter().filter_map(|&(late, level)| n.checked_sub((late * RATE as f32) as usize).map(|at| dry[at] * level)).sum();
+            out.extend((((dry[n] + room).clamp(-1.0, 1.0) * i16::MAX as f32) as i16).to_le_bytes());
+        }
+    }
     out
 }
 
