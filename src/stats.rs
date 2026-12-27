@@ -596,6 +596,7 @@ pub fn run() -> Result<()> {
             first = false;
         }
         drop(frames);
+        drop(presents);
         let _ = DestroyWindow(window);
         let _ = CloseHandle(stop);
         let _ = CloseHandle(running);
