@@ -70,13 +70,13 @@ Everyone shares through their **own** GitHub account. Set it up once:
 2. In Lumen, open *Settings > More* and press **Sign in** beside GitHub.
 3. Press share. A card shows the progress until the link is ready. Lumen asks before creating a public `lumen-share` repository on your account, then gives you the link. The first time takes a minute or two.
 
-*Settings > Links* lists what you shared and when. It keeps file names and times only, never the links. A long error on the share card has a **Show more** button.
+*Settings > Links* lists your last nine shares and when you made them. It keeps file names and times only, never the links. A long error on the share card has a **Show more** button.
 
 Others can see when you share and how big the file is, not what it is. Videos up to 400 MB go up as they are; bigger ones are made smaller first. Expired links are refused on time, and the files are removed while Lumen is running. After **Stop all links**, a link can keep loading for about 5 minutes because of GitHub's cache. GitHub is not a file host, so keep sharing modest.
 
 ## Quiet
 
-While Windows is in Do Not Disturb, presenting, or running a full screen game, Lumen shows no popups. Screenshots are still saved and copied. Turn this off with *Follow Do Not Disturb* under *Settings > More*, where the interface sounds have their own switch too.
+While Windows is in Do Not Disturb, presenting, or running a full screen game, Lumen shows no popups, apart from the progress card of a share you started. Screenshots are still saved and copied. Turn this off with *Follow Do Not Disturb* under *Settings > More*, where the interface sounds have their own switch too.
 
 ## Keys
 

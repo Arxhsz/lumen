@@ -1260,7 +1260,15 @@ impl State {
                         b if b < 1_048_576 => format!("{} KB", b.div_ceil(1024)),
                         b => format!("{:.1} MB", b as f64 / 1_048_576.0),
                     };
-                    let name = if item.nickname.is_empty() { age(item.modified) } else { item.nickname.clone() };
+                    // The nickname, or a file name someone chose; else how old it is.
+                    let stem = item.name.rsplit_once('.').map_or(item.name.as_str(), |n| n.0);
+                    let name = if !item.nickname.is_empty() {
+                        item.nickname.clone()
+                    } else if stem.starts_with("Screenshot ") {
+                        age(item.modified)
+                    } else {
+                        stem.chars().take(16).collect()
+                    };
                     let about = format!("{name}  \u{00B7}  {size}");
                     painter.text(&about, r(a.left + 12.0, a.top + 124.0, a.right - a.left - 20.0, 22.0), &body, false, WHITE, 0.85 * shown)?;
                 } else {
@@ -1943,6 +1951,10 @@ impl State {
             | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn) {
             let _ = self.settings.save();
         }
+        if matches!(action, Action::Instant(_) | Action::Countdown | Action::OpenWindow | Action::UiSoundsOn | Action::QuietOn | Action::AutoKill
+            | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn) {
+            crate::chime::play(crate::chime::Chime::Toggle);
+        }
         false
     }
 
@@ -1968,7 +1980,7 @@ impl State {
             self.bubble.held = Some(Held { from: (x, y), grip, moved: false, at: Instant::now() });
             return true;
         }
-        if self.page >= 3 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
+        if self.editing.is_some() || self.page >= 3 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
             return false;
         }
         let at = (x, y + self.scroll);
@@ -2188,13 +2200,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 redraw(window);
             }
             // Esc clears the search before it closes anything.
-            WM_KEYDOWN if state.typing && wparam.0 == VK_ESCAPE.0 as usize => {
+            WM_KEYDOWN if state.typing && state.editing.is_none() && wparam.0 == VK_ESCAPE.0 as usize => {
                 state.typing = false;
                 state.query.clear();
                 state.searched();
                 redraw(window);
             }
-            WM_KEYDOWN if state.typing => {}
+            WM_KEYDOWN if state.typing && state.editing.is_none() => {}
             WM_KEYUP | WM_SYSKEYUP if state.opening => redraw(window),
             WM_KEYDOWN | WM_SYSKEYDOWN if state.opening => {
                 let vk = wparam.0 as u32;

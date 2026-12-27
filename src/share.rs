@@ -275,7 +275,7 @@ pub fn history() -> Vec<(u64, String)> {
 
 pub fn note(path: &str) {
     let mut all = history();
-    all.truncate(99);
+    all.truncate(8); // the Links page holds nine
     all.reverse();
     all.push((now(), path.to_string()));
     let text: String = all.iter().map(|(time, file)| format!("{time}\t{file}\n")).collect();

@@ -156,7 +156,7 @@ pub fn play(chime: Chime) -> bool {
         Chime::Shot | Chime::Clip | Chime::Start | Chime::Stop => s.sounds,
         _ => s.ui_sounds,
     });
-    if !wanted || marked(HEARING_ALL) || crate::quiet::sounds() {
+    if !wanted || marked(HEARING_ALL) {
         return false;
     }
     match window() {
@@ -170,6 +170,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 }
 
 /// The helper process itself.
+/// Ends the helper that plays them, as Lumen quits.
+pub fn stop() {
+    if let Some(helper) = window() {
+        unsafe {
+            let _ = PostMessageW(Some(helper), WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 pub fn serve(first: Option<usize>) -> Result<()> {
     let Some(_only) = crate::Single::new(w!("LumenChimeHelper")) else {
         // Another got there first: hand it the sound.
