@@ -16,3 +16,11 @@ Needs Rust and the Visual Studio C++ build tools.
 Run `target\release\sniptext.exe` under a file name containing "setup" (for example `LumenSetup.exe`) to install.
 
 Made by Arxhsz.
+
+## Sound
+
+Videos carry what the PC plays and the microphone, mixed. Choose Off, PC, Mic or Both in Settings.
+
+## Sharing
+
+The share button on a screenshot or video encrypts it on this PC (AES-256-GCM, new key each time) and uploads it to the public `lumen-share` repository of the account `gh` is signed in to. The key is only in the link. Links last 1 hour, 1 day or 7 days; expired ones are removed while Lumen is running. The page that opens them is in `share-page/`.

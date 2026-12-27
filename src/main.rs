@@ -16,6 +16,8 @@ mod image;
 mod overlay;
 mod record;
 mod setup;
+mod share;
+mod sound;
 mod toast;
 mod tray;
 mod window;
@@ -26,7 +28,7 @@ use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_SNAPSHOT};
-use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MessageBoxW, MB_ICONERROR, MSG, WM_HOTKEY};
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, SetTimer, WM_TIMER, GetMessageW, MessageBoxW, MB_ICONERROR, MSG, WM_HOTKEY};
 
 /// A named lock. `None` means another process already holds it.
 struct Single(HANDLE);
@@ -82,6 +84,11 @@ fn listen() -> Result<()> {
             return Ok(());
         }
         let _tray = tray::Tray::new()?;
+        // Look for expired shares now and every ten minutes.
+        SetTimer(None, 0, 600_000, None);
+        if share::any_expired() {
+            start(Some("--cleanup"));
+        }
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             if message.message == WM_HOTKEY {
@@ -92,6 +99,10 @@ fn listen() -> Result<()> {
                         // A tap takes a screenshot, holding the key records.
                         start(held(*key).then_some("--record"));
                     }
+                }
+            } else if message.message == WM_TIMER && message.hwnd.is_invalid() {
+                if share::any_expired() {
+                    start(Some("--cleanup"));
                 }
             } else {
                 DispatchMessageW(&message);
@@ -113,9 +124,42 @@ fn held(key: u32) -> bool {
     true
 }
 
+/// Uploads one clip, with a card in the corner saying how it is going.
+fn share_file(path: String) -> Result<()> {
+    let hours = config::load()?.share_hours;
+    let waiting = hud::notice("Encrypting and uploading...", "This can take a while for videos")?;
+    let link = share::share(&path, hours);
+    drop(waiting);
+    let link = link?;
+    let holder = hud::notice("Link copied", &format!("Anyone with it can view for {}", lasts(hours)))?;
+    image::copy_text(holder.window(), &link)?;
+    holder.linger(std::time::Duration::from_secs(5));
+    Ok(())
+}
+
+fn lasts(hours: u32) -> String {
+    match hours {
+        1 => "1 hour".into(),
+        24 => "1 day".into(),
+        168 => "7 days".into(),
+        n => format!("{n} hours"),
+    }
+}
+
+fn unshare() -> Result<()> {
+    let removed = share::remove(true)?;
+    let detail = match removed {
+        0 => "Nothing was being shared".to_string(),
+        1 => "1 link stopped working".to_string(),
+        n => format!("{n} links stopped working"),
+    };
+    hud::notice("Sharing stopped", &detail)?.linger(std::time::Duration::from_secs(4));
+    Ok(())
+}
+
 fn record() -> Result<()> {
     match record::run()? {
-        Some((screen, path)) => hud::saved(screen, &path),
+        Some((screen, path, mic_missing)) => hud::saved(screen, &path, mic_missing),
         None => Ok(()),
     }
 }
@@ -185,6 +229,9 @@ fn main() {
         Some("--text") => snip(true),
         Some("--record") => record(),
         Some("--app") => app::show(),
+        Some("--share") => std::env::args().nth(2).map_or(Ok(()), share_file),
+        Some("--unshare") => unshare(),
+        Some("--cleanup") => share::remove(false).map(|_| ()),
         Some("--open") => std::env::args().nth(2).map_or(Ok(()), open),
         _ => snip(false),
     });

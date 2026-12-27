@@ -13,6 +13,9 @@ pub struct Settings {
     pub mbps: u32,
     /// HEVC (smaller files) instead of H.264 (fastest, plays anywhere).
     pub hevc: bool,
+    /// What recordings hear: 1 is the PC, 2 the microphone, 3 both.
+    pub sound: u32,
+    pub share_hours: u32,
 }
 
 fn file() -> Result<String> {
@@ -32,6 +35,8 @@ pub fn load() -> Result<Settings> {
         fps: 30,
         mbps: 0,
         hevc: false,
+        sound: 3,
+        share_hours: 24,
     };
     for line in std::fs::read_to_string(file()?).unwrap_or_default().lines() {
         match line.split_once('=') {
@@ -42,6 +47,8 @@ pub fn load() -> Result<Settings> {
             Some(("fps", value)) => settings.fps = value.parse().unwrap_or(30).clamp(15, 60),
             Some(("mbps", value)) => settings.mbps = value.parse().unwrap_or(0).min(100),
             Some(("codec", value)) => settings.hevc = value == "hevc",
+            Some(("sound", value)) => settings.sound = value.parse().unwrap_or(3).min(3),
+            Some(("share_hours", value)) => settings.share_hours = value.parse().unwrap_or(24).clamp(1, 168),
             _ => {}
         }
     }
@@ -52,8 +59,8 @@ impl Settings {
     pub fn save(&self) -> Result<()> {
         let on = |flag: bool| if flag { "on" } else { "off" };
         let text = format!(
-            "videos={}\npictures={}\ncountdown={}\nopen_window={}\nfps={}\nmbps={}\ncodec={}\n",
-            self.videos, self.pictures, on(self.countdown), on(self.open_window), self.fps, self.mbps, if self.hevc { "hevc" } else { "h264" }
+            "videos={}\npictures={}\ncountdown={}\nopen_window={}\nfps={}\nmbps={}\ncodec={}\nsound={}\nshare_hours={}\n",
+            self.videos, self.pictures, on(self.countdown), on(self.open_window), self.fps, self.mbps, if self.hevc { "hevc" } else { "h264" }, self.sound, self.share_hours
         );
         let path = file()?;
         let written = std::path::Path::new(&path)

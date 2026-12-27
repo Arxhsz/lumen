@@ -13,12 +13,14 @@ use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WIDTH: f32 = 920.0;
-const HEIGHT: f32 = 620.0;
+const HEIGHT: f32 = 680.0;
 const SIDE: f32 = 220.0; // where the content starts
 const TOP: f32 = 116.0; // where the scrolling part starts
 const INNER: f32 = WIDTH - SIDE - 20.0;
@@ -29,11 +31,13 @@ const FPS: [u32; 3] = [15, 30, 60];
 const RATES: [u32; 5] = [0, 4, 8, 16, 32];
 const CODECS: [(&str, bool); 2] = [("H.264", false), ("HEVC", true)];
 const SEGMENT: f32 = 48.0;
-const ROW_HEIGHT: f32 = 56.0;
+const ROW_HEIGHT: f32 = 52.0;
+const SOUNDS: [&str; 4] = ["Off", "PC", "Mic", "Both"];
+const LASTS: [(&str, u32); 3] = [("1 h", 1), ("1 day", 24), ("7 days", 168)];
 
 /// Top of settings row `i`.
 fn row_at(i: usize) -> f32 {
-    100.0 + i as f32 * 62.0
+    98.0 + i as f32 * 57.0
 }
 
 struct Item {
@@ -41,6 +45,16 @@ struct Item {
     name: String,
     bytes: u64,
     modified: SystemTime,
+}
+
+/// The mouse held down on the list. Positions are in unscaled units, with y
+/// counted from the top of the whole list so scrolling does not move them.
+struct Drag {
+    from: (f32, f32),
+    to: (f32, f32),
+    pointer: f32, // where the mouse is in the window, for scrolling at the edges
+    moved: bool,
+    before: HashSet<String>, // what was already selected
 }
 
 struct Thumb {
@@ -69,6 +83,11 @@ enum Action {
     Select,
     SelectAll,
     DeleteSelected,
+    Profile,
+    Sound(u32),
+    Lasts(u32),
+    StopSharing,
+    Share(usize),
 }
 
 struct State {
@@ -85,11 +104,15 @@ struct State {
     selecting: bool,
     chosen: HashSet<String>,
     sure: Option<Instant>, // "delete selected" clicked once
-    anim: [f32; 6],        // where each switch and slider is on its way
+    drag: Option<Drag>,
+    sharing: Option<(usize, Instant)>, // share clicked once
+    anim: [f32; 8],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
 }
+
+const PROFILE: &str = "https://github.com/Arxhsz";
 
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
 
@@ -202,11 +225,14 @@ impl State {
             self.settings = settings;
         }
         self.armed = None;
+        self.sharing = None;
         self.items = match self.page {
             0 => find(&self.settings.pictures, "png"),
             1 => find(&self.settings.videos, "mp4"),
             _ => Vec::new(),
         };
+        let items = &self.items;
+        self.chosen.retain(|path| items.iter().any(|item| item.path == *path));
         self.target = self.target.clamp(0.0, self.most_scroll());
     }
 
@@ -248,6 +274,13 @@ impl State {
         rect(b.left - width - 6.0, b.top, width, b.bottom - b.top)
     }
 
+    /// Left of the delete button.
+    fn share_button(&self, area: D2D_RECT_F) -> D2D_RECT_F {
+        let b = self.delete_button(area);
+        let width = b.right - b.left;
+        rect(b.left - width - 6.0, b.top, width, b.bottom - b.top)
+    }
+
     /// The choices of a segmented control, right aligned in its row.
     fn segments(row: usize, count: usize) -> impl Iterator<Item = D2D_RECT_F> {
         let start = WIDTH - 38.0 - count as f32 * SEGMENT;
@@ -256,7 +289,7 @@ impl State {
     }
 
     /// The position every switch and slider is heading for.
-    fn goals(&self) -> [f32; 6] {
+    fn goals(&self) -> [f32; 8] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             FPS.iter().position(|&v| v == self.settings.fps).unwrap_or(1) as f32,
@@ -265,6 +298,8 @@ impl State {
             flag(self.settings.countdown),
             flag(self.settings.open_window),
             flag(starts_at_sign_in()),
+            self.settings.sound as f32,
+            LASTS.iter().position(|l| l.1 == self.settings.share_hours).unwrap_or(1) as f32,
         ]
     }
 
@@ -274,6 +309,7 @@ impl State {
             (Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0)),
             (Action::Minimise, rect(WIDTH - 92.0, 0.0, 46.0, 40.0)),
         ];
+        areas.push((Action::Profile, rect(16.0, HEIGHT - 42.0, 150.0, 30.0)));
         for i in 0..PAGES.len() {
             areas.push((Action::Page(i), rect(12.0, 52.0 + i as f32 * 46.0, 186.0, 40.0)));
         }
@@ -290,6 +326,7 @@ impl State {
                 if !self.selecting {
                     areas.push((Action::Reveal(i), self.reveal_button(area)));
                     areas.push((Action::Delete(i), self.delete_button(area)));
+                    areas.push((Action::Share(i), self.share_button(area)));
                 }
                 areas.push((Action::Open(i), area));
             }
@@ -301,8 +338,12 @@ impl State {
             areas.extend(RATES.iter().zip(Self::segments(3, 5)).map(|(&v, a)| (Action::Rate(v), a)));
             areas.extend(CODECS.iter().zip(Self::segments(4, 2)).map(|(&(_, v), a)| (Action::Codec(v), a)));
             for (i, action) in [Action::Countdown, Action::OpenWindow, Action::Startup].into_iter().enumerate() {
-                areas.push((action, rect(WIDTH - 80.0, row_at(5 + i) + 17.0, 42.0, 22.0)));
+                areas.push((action, rect(WIDTH - 80.0, row_at(6 + i) + 15.0, 42.0, 22.0)));
             }
+            areas.extend((0..4).zip(Self::segments(5, 4)).map(|(v, a)| (Action::Sound(v), a)));
+            let stop_room = 3.0 * SEGMENT + 110.0;
+            areas.push((Action::StopSharing, rect(WIDTH - 38.0 - stop_room, row_at(9) + 12.0, 96.0, 28.0)));
+            areas.extend(LASTS.iter().zip(Self::segments(9, 3)).map(|(&(_, v), a)| (Action::Lasts(v), a)));
         }
         areas
     }
@@ -313,7 +354,7 @@ impl State {
         self.areas()
             .into_iter()
             .find(|(action, a)| {
-                let hidden = matches!(action, Action::Open(_) | Action::Reveal(_) | Action::Delete(_)) && y < TOP;
+                let hidden = matches!(action, Action::Open(_) | Action::Reveal(_) | Action::Delete(_) | Action::Share(_)) && y < TOP;
                 !hidden && x >= a.left && x < a.right && y >= a.top && y < a.bottom
             })
             .map(|(action, _)| action)
@@ -345,6 +386,20 @@ impl State {
             let gap = goal - *value;
             if gap != 0.0 {
                 *value = if gap.abs() > 0.01 { *value + gap * 0.28 } else { goal };
+                moving = true;
+            }
+        }
+        if self.sharing.is_some_and(|(_, at)| at.elapsed().as_secs() >= 4) {
+            self.sharing = None;
+            moving = true;
+        }
+        // Dragging past the top or bottom scrolls the list.
+        if let Some((x, y)) = self.drag.as_ref().filter(|d| d.moved).map(|d| (d.to.0, d.pointer)) {
+            let speed = if y > HEIGHT - 30.0 { 12.0 } else if y < TOP + 16.0 { -12.0 } else { 0.0 };
+            if speed != 0.0 {
+                self.target = (self.scroll + speed).clamp(0.0, self.most_scroll());
+                self.scroll = self.target;
+                self.drag_to(x, y);
                 moving = true;
             }
         }
@@ -393,7 +448,7 @@ impl State {
             for (i, area) in self.visible() {
                 let item = &self.items[i];
                 let armed = self.armed.is_some_and(|(n, _)| n == i);
-                let over = glow(Action::Open(i)).max(glow(Action::Reveal(i))).max(glow(Action::Delete(i)));
+                let over = glow(Action::Open(i)).max(glow(Action::Reveal(i))).max(glow(Action::Delete(i))).max(glow(Action::Share(i)));
                 let a = rect(area.left, area.top + rise, area.right - area.left, area.bottom - area.top);
                 painter.fill(at(a), RADIUS * s, WHITE, (0.055 + 0.07 * over) * shown)?;
                 let picture = if self.page == 0 {
@@ -437,6 +492,25 @@ impl State {
                     painter.fill(at(b), 8.0 * s, WHITE, (0.08 + 0.18 * glow(Action::Reveal(i))) * visibility)?;
                     painter.text("\u{E838}", at(b), &icons, true, WHITE, visibility)?;
                 }
+                // Share asks too: the second click uploads.
+                let asking = self.sharing.is_some_and(|(n, _)| n == i);
+                let seen = if asking { 1.0 } else { visibility };
+                if seen > 0.01 {
+                    let b = self.share_button(a);
+                    painter.fill(at(b), 8.0 * s, 0x000000, 0.65 * seen)?;
+                    let lit = if asking { 1.0 } else { 0.08 + 0.18 * glow(Action::Share(i)) };
+                    painter.fill(at(b), 8.0 * s, WHITE, lit * seen)?;
+                    painter.text("\u{E72D}", at(b), &icons, true, if asking { 0x000000 } else { WHITE }, seen)?;
+                    if asking {
+                        let note = if self.page == 0 {
+                            rect(a.left + 8.0, b.bottom + 6.0, a.right - a.left - 16.0, 30.0)
+                        } else {
+                            rect(b.left - 216.0, b.top, 210.0, b.bottom - b.top)
+                        };
+                        painter.fill(at(note), 8.0 * s, 0x000000, 0.9)?;
+                        painter.text("Click again to make a link", at(note), &small, true, WHITE, 1.0)?;
+                    }
+                }
                 // Delete turns solid white after one click; the second click does it.
                 let visibility = if armed { 1.0 } else { visibility };
                 if visibility > 0.01 {
@@ -450,6 +524,14 @@ impl State {
                         painter.fill(at(note), 8.0 * s, 0x000000, 0.85)?;
                         painter.text("Click again to delete", at(note), &small, true, WHITE, 1.0)?;
                     }
+                }
+            }
+            if let Some(drag) = self.drag.as_ref().filter(|d| d.moved) {
+                let (x, y) = (drag.from.0.min(drag.to.0), drag.from.1.min(drag.to.1) - self.scroll);
+                let (w, h) = ((drag.from.0 - drag.to.0).abs(), (drag.from.1 - drag.to.1).abs());
+                painter.fill(r(x, y, w, h), 4.0 * s, WHITE, 0.14)?;
+                for edge in [r(x, y, w, 1.0), r(x, y + h - 1.0, w, 1.0), r(x, y, 1.0, h), r(x + w - 1.0, y, 1.0, h)] {
+                    painter.fill(edge, 0.0, WHITE, 0.7)?;
                 }
             }
             if self.items.is_empty() {
@@ -491,9 +573,11 @@ impl State {
             row(2, "Frames per second", "Higher is smoother and makes bigger files")?;
             row(3, "Video bitrate (Mbps)", "Higher is sharper")?;
             row(4, "Video codec", "H.264 is fastest and plays anywhere. HEVC makes smaller files")?;
-            row(5, "Countdown before recording", "A short 3, 2, 1 in the corner")?;
-            row(6, "Open the window right away", "Off: a notification you can click")?;
-            row(7, "Start when I sign in", "Keeps the screenshot keys ready")?;
+            row(5, "Sound in videos", "What the PC plays, your microphone, or both")?;
+            row(9, "Share links last", "After that the link stops working")?;
+            row(6, "Countdown before recording", "A short 3, 2, 1 in the corner")?;
+            row(7, "Open the window right away", "Off: a notification you can click")?;
+            row(8, "Start when I sign in", "Keeps the screenshot keys ready")?;
             for (i, action) in [Action::ChangeVideos, Action::ChangePictures].into_iter().enumerate() {
                 let b = r(WIDTH - 130.0, row_at(i) + 12.0 + rise, 94.0, 32.0);
                 painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(action)) * shown)?;
@@ -517,9 +601,14 @@ impl State {
             slider(2, &FPS.map(|v| v.to_string()), &FPS.map(Action::Fps), self.anim[0])?;
             slider(3, &rates, &RATES.map(Action::Rate), self.anim[1])?;
             slider(4, &CODECS.map(|c| c.0.to_string()), &CODECS.map(|c| Action::Codec(c.1)), self.anim[2])?;
+            slider(5, &SOUNDS.map(String::from), &[0, 1, 2, 3].map(Action::Sound), self.anim[6])?;
+            slider(9, &LASTS.map(|l| l.0.to_string()), &LASTS.map(|l| Action::Lasts(l.1)), self.anim[7])?;
+            let stop = r(WIDTH - 38.0 - 3.0 * SEGMENT - 110.0, row_at(9) + 12.0 + rise, 96.0, 28.0);
+            painter.fill(stop, 14.0 * s, WHITE, (0.08 + 0.1 * glow(Action::StopSharing)) * shown)?;
+            painter.text("Stop all links", stop, &small, true, WHITE, shown)?;
             for (i, action) in [Action::Countdown, Action::OpenWindow, Action::Startup].into_iter().enumerate() {
                 let on = self.anim[3 + i];
-                let y = row_at(5 + i) + 17.0 + rise;
+                let y = row_at(6 + i) + 15.0 + rise;
                 let track = r(WIDTH - 80.0, y, 42.0, 22.0);
                 painter.fill(track, 11.0 * s, WHITE, (0.16 + 0.08 * glow(action) + 0.84 * on) * shown)?;
                 let ink = if on > 0.5 { 0x000000 } else { WHITE };
@@ -538,7 +627,9 @@ impl State {
             painter.text(glyph, r(24.0, y, 28.0, 40.0), &icons, true, WHITE, 0.95)?;
             painter.text(label, r(60.0, y, 130.0, 40.0), &body, false, WHITE, if self.page == i { 1.0 } else { 0.72 })?;
         }
-        painter.text("Made by Arxhsz", r(24.0, HEIGHT - 36.0, 160.0, 20.0), &small, false, WHITE, 0.45)?;
+        let over = glow(Action::Profile);
+        painter.fill(r(16.0, HEIGHT - 42.0, 150.0, 30.0), 15.0 * s, WHITE, 0.06 + 0.1 * over)?;
+        painter.text("Made by Arxhsz", r(16.0, HEIGHT - 42.0, 150.0, 30.0), &small, true, WHITE, 0.65 + 0.35 * over)?;
         painter.text(PAGES[self.page].1, r(SIDE, 52.0 + rise, 400.0, 34.0), &heading, false, WHITE, shown)?;
         for (action, glyph, x) in [(Action::Minimise, "\u{E921}", WIDTH - 92.0), (Action::Close, "\u{E8BB}", WIDTH - 46.0)] {
             let over = glow(action);
@@ -560,7 +651,20 @@ impl State {
         if !matches!(action, Action::DeleteSelected) {
             self.sure = None;
         }
+        if !matches!(action, Action::Share(_)) {
+            self.sharing = None;
+        }
         match action {
+            Action::Share(i) => {
+                if self.sharing.take().is_some_and(|(n, _)| n == i) {
+                    if let (Some(item), Ok(exe)) = (self.items.get(i), std::env::current_exe()) {
+                        let _ = std::process::Command::new(exe).arg("--share").arg(&item.path).spawn();
+                    }
+                } else {
+                    self.sharing = Some((i, Instant::now()));
+                }
+            }
+            Action::Profile => hud::play(PROFILE),
             Action::Select => {
                 self.selecting = !self.selecting;
                 self.chosen.clear();
@@ -576,6 +680,9 @@ impl State {
             // The second click does the deleting, in the caller.
             Action::DeleteSelected => self.sure = (!self.chosen.is_empty()).then(Instant::now),
             Action::Codec(hevc) => self.settings.hevc = hevc,
+            Action::Sound(value) => self.settings.sound = value,
+            Action::Lasts(hours) => self.settings.share_hours = hours,
+            Action::StopSharing => crate::start(Some("--unshare")),
             // The second click is handled by the caller, which does the deleting.
             Action::Delete(i) => self.armed = Some((i, Instant::now())),
             Action::Close => return true,
@@ -626,10 +733,56 @@ impl State {
             }
             Action::Page(_) | Action::ChangeVideos | Action::ChangePictures => {}
         }
-        if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Countdown | Action::OpenWindow) {
+        if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Lasts(_) | Action::Countdown | Action::OpenWindow) {
             let _ = self.settings.save();
         }
         false
+    }
+
+    fn pointer(&self, lparam: LPARAM) -> (f32, f32) {
+        let x = (lparam.0 & 0xFFFF) as i16 as f32 / self.scale;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.scale;
+        (x, y)
+    }
+
+    /// Starts watching for a drag if the press was on the list.
+    fn press(&mut self, lparam: LPARAM) -> bool {
+        let (x, y) = self.pointer(lparam);
+        if self.page >= 2 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
+            return false;
+        }
+        let at = (x, y + self.scroll);
+        let before = if self.selecting { self.chosen.clone() } else { HashSet::new() };
+        self.drag = Some(Drag { from: at, to: at, pointer: y, moved: false, before });
+        true
+    }
+
+    fn drag_to(&mut self, x: f32, y: f32) {
+        let scroll = self.scroll;
+        let Some(drag) = self.drag.as_mut() else { return };
+        drag.pointer = y;
+        drag.to = (x, y + scroll);
+        if !drag.moved && (drag.to.0 - drag.from.0).abs() < 5.0 && (drag.to.1 - drag.from.1).abs() < 5.0 {
+            return;
+        }
+        drag.moved = true;
+        let (left, right) = (drag.from.0.min(drag.to.0), drag.from.0.max(drag.to.0));
+        let (top, bottom) = (drag.from.1.min(drag.to.1), drag.from.1.max(drag.to.1));
+        let mut chosen = drag.before.clone();
+        for i in 0..self.items.len() {
+            let a = self.place(i);
+            if a.left < right && a.right > left && a.top + scroll < bottom && a.bottom + scroll > top {
+                chosen.insert(self.items[i].path.clone());
+            }
+        }
+        if let Some(drag) = &self.drag {
+            if drag.moved {
+                self.selecting = true;
+                self.chosen = chosen;
+                self.sure = None;
+                self.armed = None;
+            }
+        }
     }
 
     fn hover_on(&mut self, now: Option<Action>) {
@@ -695,7 +848,18 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let turns = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                 state.target = (state.target - turns * 110.0).clamp(0.0, state.most_scroll());
             }
+            WM_LBUTTONDOWN => {
+                if state.press(lparam) {
+                    SetCapture(window);
+                }
+            }
+            WM_CAPTURECHANGED => state.drag = None,
             WM_MOUSEMOVE => {
+                if state.drag.is_some() {
+                    let (x, y) = state.pointer(lparam);
+                    state.drag_to(x, y);
+                    redraw(window);
+                }
                 state.hover_on(state.hit(lparam));
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -710,7 +874,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 redraw(window);
             }
             WM_LBUTTONUP => {
-                if let Some(action) = state.hit(lparam) {
+                // Letting go after a drag only finishes the drag.
+                let dragged = state.drag.take().is_some_and(|d| d.moved);
+                let _ = ReleaseCapture();
+                redraw(window);
+                if let Some(action) = state.hit(lparam).filter(|_| !dragged) {
                     let second = match action {
                         Action::Delete(i) if state.armed.is_some_and(|(n, _)| n == i) => state.items.get(i),
                         _ => None,
@@ -776,7 +944,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 pub fn show() -> Result<()> {
     unsafe {
         // One window is enough: bring the open one forward.
-        if let Ok(open) = FindWindowW(w!("SnipTextApp"), w!("Lumen")) {
+        if let (Ok(open), None) = (FindWindowW(w!("SnipTextApp"), w!("Lumen")), std::env::var_os("LUMEN_SETTINGS")) {
             let _ = ShowWindow(open, SW_RESTORE);
             let _ = SetForegroundWindow(open);
             return Ok(());
@@ -809,7 +977,9 @@ pub fn show() -> Result<()> {
             selecting: false,
             chosen: HashSet::new(),
             sure: None,
-            anim: [0.0; 6],
+            drag: None,
+            sharing: None,
+            anim: [0.0; 8],
             hovered: Instant::now(),
             turned: Instant::now(),
         };

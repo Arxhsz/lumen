@@ -186,6 +186,52 @@ pub fn captured(shot: &Shot, path: &str) -> Result<bool> {
     card.stay(Duration::from_secs(6), draw, |x, y| x >= 0.0 && y >= 0.0 && x < width && y < height)
 }
 
+/// A small two-line card in the bottom right corner, shown until dropped.
+pub struct Notice(Card);
+
+impl Notice {
+    pub fn window(&self) -> HWND {
+        self.0.window
+    }
+
+    /// Stays for a while, then slides away.
+    pub fn linger(self, time: Duration) {
+        std::thread::sleep(time);
+        for step in (0..10).rev() {
+            let _ = self.0.present(step as f32 / 10.0, 18.0);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0.window);
+        }
+    }
+}
+
+pub fn notice(title: &str, detail: &str) -> Result<Notice> {
+    let mut work = RECT::default();
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut work as *mut RECT).cast()), Default::default())? };
+    let card = Card::new("Lumen notice", work, 340.0, 66.0, false, WINDOW_EX_STYLE(0))?;
+    let (s, painter) = (card.scale, &card.painter);
+    let (width, height) = (card.dib.width as f32, card.dib.height as f32);
+    painter.begin(&card.dib, &card.dib.bounds())?;
+    unsafe { painter.target.Clear(None) };
+    painter.fill(rect(0.0, 0.0, width, height), 14.0 * s, 0x0C0C0C, 0.97)?;
+    painter.logo(18.0 * s, 23.0 * s, 20.0 * s)?;
+    painter.text(title, rect(52.0 * s, 12.0 * s, width - 60.0 * s, 22.0 * s), &painter.font(13.5 * s, true)?, false, 0xFFFFFF, 1.0)?;
+    painter.text(detail, rect(52.0 * s, 35.0 * s, width - 60.0 * s, 18.0 * s), &painter.font(11.5 * s, false)?, false, 0xFFFFFF, 0.6)?;
+    painter.end()?;
+    for step in 0..=10 {
+        card.present(step as f32 / 10.0, 18.0)?;
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    Ok(Notice(card))
+}
+
 /// The part of that screen the taskbar leaves free.
 fn work_area(screen: RECT) -> RECT {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -207,7 +253,7 @@ pub fn reveal(path: &str) {
 
 /// "Video saved" with where it went. It stays while the mouse is on it; a click
 /// plays the video, the folder button shows the file.
-pub fn saved(screen: RECT, path: &str) -> Result<()> {
+pub fn saved(screen: RECT, path: &str, mic_missing: bool) -> Result<()> {
     const WAIT: Duration = Duration::from_secs(5);
     // Clear of the taskbar.
     let screen = work_area(screen);
@@ -225,7 +271,7 @@ pub fn saved(screen: RECT, path: &str) -> Result<()> {
         let ink = if hover { 0x000000 } else { 0xFFFFFF };
         painter.text("\u{E768}", rect(14.0 * s, 16.0 * s, 40.0 * s, 40.0 * s), &painter.icons(15.0 * s)?, true, ink, 1.0)?;
         let room = width - 130.0 * s;
-        let title = if hover { "Click to play" } else { "Video saved" };
+        let title = if hover { "Click to play" } else if mic_missing { "Video saved (no microphone)" } else { "Video saved" };
         painter.text(title, rect(66.0 * s, 9.0 * s, room, 20.0 * s), &painter.font(13.5 * s, true)?, false, 0xFFFFFF, 1.0)?;
         painter.text(name, rect(66.0 * s, 29.0 * s, room, 17.0 * s), &painter.font(11.0 * s, false)?, false, 0xFFFFFF, 0.75)?;
         // Long folders lose their front, which matters least.

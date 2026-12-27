@@ -1,5 +1,6 @@
 //! Records an area of the screen to an MP4, using the video encoder built into Windows.
 use crate::draw::{rect, Dib, Painter};
+use crate::sound::Sound;
 use crate::{config, gpu, hud};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SNAPSHOT};
 use windows::Win32::UI::Input::{
@@ -53,6 +54,7 @@ fn new_path(videos: &str) -> Result<String> {
 pub struct Video {
     writer: IMFSinkWriter,
     stream: u32,
+    audio: Option<u32>,
     width: usize,
     height: usize,
 }
@@ -96,6 +98,7 @@ fn strip_to_nv12(bgra: &[u8], width: usize, luma: &mut [u8], chroma: &mut [u8]) 
 pub trait Recorder {
     /// Adds what is on screen now. False if this moment had to be skipped.
     fn add(&mut self, time: i64, duration: i64) -> Result<bool>;
+    fn hear(&mut self, pcm: Vec<i16>, time: i64, duration: i64) -> Result<()>;
     fn finish(self: Box<Self>) -> Result<()>;
     fn about(&self) -> String;
 }
@@ -104,17 +107,17 @@ pub trait Recorder {
 struct Cpu {
     frame: Dib,
     at: (i32, i32),
-    frames: SyncSender<Frame>,
+    frames: SyncSender<Packet>,
     spare: Receiver<Vec<u8>>,
     encoder: std::thread::JoinHandle<Result<()>>,
 }
 
 impl Cpu {
-    fn new(path: &str, screen: RECT, width: u32, height: u32, fps: u32, mbps: u32, hevc: bool) -> Result<Cpu> {
-        let (frames, frames_in) = sync_channel::<Frame>(3);
+    fn new(path: &str, screen: RECT, width: u32, height: u32, fps: u32, mbps: u32, hevc: bool, sound: bool) -> Result<Cpu> {
+        let (frames, frames_in) = sync_channel::<Packet>(3);
         let (spare_out, spare) = channel();
         let path = path.to_string();
-        let encoder = std::thread::spawn(move || encode(path, width, height, fps, mbps, hevc, frames_in, spare_out));
+        let encoder = std::thread::spawn(move || encode(path, width, height, fps, mbps, hevc, sound, frames_in, spare_out));
         Ok(Cpu { frame: Dib::new(width as i32, height as i32)?, at: (screen.left, screen.top), frames, spare, encoder })
     }
 }
@@ -126,7 +129,11 @@ impl Recorder for Cpu {
         pixels.clear();
         pixels.extend_from_slice(self.frame.pixels());
         // Only fails if the encoder stopped; finish() reports why.
-        self.frames.send(Frame { pixels, time, duration }).map(|()| true).map_err(|_| E_FAIL.into())
+        self.frames.send(Packet::Picture(Frame { pixels, time, duration })).map(|()| true).map_err(|_| E_FAIL.into())
+    }
+
+    fn hear(&mut self, pcm: Vec<i16>, time: i64, duration: i64) -> Result<()> {
+        self.frames.send(Packet::Sound(pcm, time, duration)).map_err(|_| E_FAIL.into())
     }
 
     fn finish(self: Box<Self>) -> Result<()> {
@@ -139,6 +146,12 @@ impl Recorder for Cpu {
     }
 }
 
+/// What goes to the encoding thread.
+enum Packet {
+    Picture(Frame),
+    Sound(Vec<i16>, i64, i64),
+}
+
 struct Frame {
     pixels: Vec<u8>,
     time: i64,
@@ -148,15 +161,20 @@ struct Frame {
 /// Converts and encodes on its own thread, so grabbing never waits for it.
 /// Used pixel buffers go back through `spare`.
 fn encode(
-    path: String, width: u32, height: u32, fps: u32, mbps: u32, hevc: bool,
-    frames: Receiver<Frame>, spare: Sender<Vec<u8>>,
+    path: String, width: u32, height: u32, fps: u32, mbps: u32, hevc: bool, sound: bool,
+    frames: Receiver<Packet>, spare: Sender<Vec<u8>>,
 ) -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let video = Video::create(&path, width, height, fps, mbps, hevc, None)?.0;
-        for frame in frames {
-            video.add(&frame.pixels, frame.time, frame.duration)?;
-            let _ = spare.send(frame.pixels);
+        let video = Video::create(&path, width, height, fps, mbps, hevc, sound, None)?.0;
+        for packet in frames {
+            match packet {
+                Packet::Picture(frame) => {
+                    video.add(&frame.pixels, frame.time, frame.duration)?;
+                    let _ = spare.send(frame.pixels);
+                }
+                Packet::Sound(pcm, time, duration) => video.hear(&pcm, time, duration)?,
+            }
         }
         video.finish()
     }
@@ -165,21 +183,22 @@ fn encode(
 impl Video {
     /// Falls back to H.264 if this computer cannot make HEVC.
     pub fn create(
-        path: &str, width: u32, height: u32, fps: u32, mbps: u32, hevc: bool, card: Option<&IMFDXGIDeviceManager>,
+        path: &str, width: u32, height: u32, fps: u32, mbps: u32, hevc: bool, sound: bool,
+        card: Option<&IMFDXGIDeviceManager>,
     ) -> Result<(Video, IMFMediaType)> {
         if hevc {
-            if let Ok(made) = Self::open(path, width, height, fps, mbps, &MFVideoFormat_HEVC, card) {
+            if let Ok(made) = Self::open(path, width, height, fps, mbps, &MFVideoFormat_HEVC, sound, card) {
                 return Ok(made);
             }
         }
-        Self::open(path, width, height, fps, mbps, &MFVideoFormat_H264, card)
+        Self::open(path, width, height, fps, mbps, &MFVideoFormat_H264, sound, card)
     }
 
     /// With a graphics device the input is the screen's own BGRA textures;
     /// without one it is NV12 in memory. Also returns the input type.
     fn open(
         path: &str, width: u32, height: u32, fps: u32, mbps: u32, codec: &windows::core::GUID,
-        card: Option<&IMFDXGIDeviceManager>,
+        sound: bool, card: Option<&IMFDXGIDeviceManager>,
     ) -> Result<(Video, IMFMediaType)> {
         unsafe {
             let mut options = None;
@@ -223,13 +242,51 @@ impl Video {
                 input
             };
             writer.SetInputMediaType(stream, &input, None)?;
+            // AAC sound at 160 kbps from 48 kHz stereo samples.
+            let audio = if sound {
+                let track = |format: &windows::core::GUID, bytes: u32| -> Result<IMFMediaType> {
+                    let media = MFCreateMediaType()?;
+                    media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                    media.SetGUID(&MF_MT_SUBTYPE, format)?;
+                    media.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, crate::sound::RATE)?;
+                    media.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+                    media.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    media.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes)?;
+                    Ok(media)
+                };
+                let audio = writer.AddStream(&track(&MFAudioFormat_AAC, 20_000)?)?;
+                let samples = track(&MFAudioFormat_PCM, crate::sound::RATE * 4)?;
+                samples.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+                writer.SetInputMediaType(audio, &samples, None)?;
+                Some(audio)
+            } else {
+                None
+            };
             writer.BeginWriting()?;
-            Ok((Video { writer, stream, width: width as usize, height: height as usize }, input))
+            Ok((Video { writer, stream, audio, width: width as usize, height: height as usize }, input))
         }
     }
 
     pub fn write(&self, sample: &IMFSample) -> Result<()> {
         unsafe { self.writer.WriteSample(self.stream, sample) }
+    }
+
+    pub fn hear(&self, pcm: &[i16], time: i64, duration: i64) -> Result<()> {
+        let Some(audio) = self.audio else { return Ok(()) };
+        unsafe {
+            let length = std::mem::size_of_val(pcm);
+            let buffer = MFCreateMemoryBuffer(length as u32)?;
+            let mut data = std::ptr::null_mut();
+            buffer.Lock(&mut data, None, None)?;
+            std::ptr::copy_nonoverlapping(pcm.as_ptr().cast(), data, length);
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(length as u32)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(time)?;
+            sample.SetSampleDuration(duration)?;
+            self.writer.WriteSample(audio, &sample)
+        }
     }
 
     pub fn finish(&self) -> Result<()> {
@@ -377,7 +434,7 @@ fn draw_badge(window: HWND, painter: &Painter, dib: &Dib, seconds: f32, scale: f
 
 /// Records the whole screen until the badge is clicked or a screenshot key is
 /// pressed. `None` if a recording is already running.
-pub fn run() -> Result<Option<(RECT, String)>> {
+pub fn run() -> Result<Option<(RECT, String, bool)>> {
     let settings = config::load()?;
     let screen = screen_under_pointer();
     // The encoder needs even sizes and has an upper limit.
@@ -409,11 +466,14 @@ pub fn run() -> Result<Option<(RECT, String)>> {
         let scale = GetDpiForSystem() as f32 / 96.0;
         let (badge_w, badge_h) = ((92.0 * scale) as i32, (32.0 * scale) as i32);
         let gap = (14.0 * scale) as i32;
+        let mut sound = Sound::open(settings.sound & 1 != 0, settings.sound & 2 != 0);
+        let heard = sound.as_ref().is_some_and(Sound::working);
+        let mic_missing = sound.as_ref().is_some_and(|s| s.mic_missing);
         // The graphics card does the work; the processor only if that is not possible.
         let monitor = MonitorFromRect(&screen, MONITOR_DEFAULTTOPRIMARY);
-        let mut recorder: Box<dyn Recorder> = match gpu::Gpu::new(monitor, &path, width, height, settings.fps, settings.mbps, settings.hevc) {
+        let mut recorder: Box<dyn Recorder> = match gpu::Gpu::new(monitor, &path, width, height, settings.fps, settings.mbps, settings.hevc, heard) {
             Ok(card) => Box::new(card),
-            Err(_) => Box::new(Cpu::new(&path, screen, width, height, settings.fps, settings.mbps, settings.hevc)?),
+            Err(_) => Box::new(Cpu::new(&path, screen, width, height, settings.fps, settings.mbps, settings.hevc, heard)?),
         };
         let dot = badge(class.lpszClassName, screen.right - badge_w - gap, screen.top + gap, badge_w, badge_h)?;
         watch_keys(dot);
@@ -452,6 +512,14 @@ pub fn run() -> Result<Option<(RECT, String)>> {
                 Ok(false) => {}
                 Err(error) => break Err(error),
             }
+            // Sound follows a little behind, so the devices have had time to deliver it.
+            if let Some(sound) = sound.as_mut().filter(|s| s.working()) {
+                if let Some((pcm, time, length)) = sound.mix((elapsed.as_nanos() / 100) as i64 - 1_500_000) {
+                    if let Err(error) = recorder.hear(pcm, time, length) {
+                        break Err(error);
+                    }
+                }
+            }
             due += std::time::Duration::from_secs_f64(1.0 / fps as f64);
             let now = started.elapsed();
             due = due.max(now); // never rush to catch up
@@ -465,15 +533,22 @@ pub fn run() -> Result<Option<(RECT, String)>> {
         let _ = CloseHandle(timer);
         if let Ok(exe) = std::env::current_exe() {
             let line = format!(
-                "{width}x{height}: asked {fps} fps, got {:.1} ({})\n",
+                "{width}x{height}: asked {fps} fps, got {:.1} ({}), sound devices: {}, mic missing: {mic_missing}\n",
                 frames as f32 / started.elapsed().as_secs_f32(),
                 recorder.about(),
+                sound.as_ref().map_or(0, Sound::devices),
             );
             let _ = std::fs::write(exe.with_file_name("record.log"), line);
+        }
+        if let Some(sound) = sound.as_mut().filter(|s| s.working()) {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            if let Some((pcm, time, length)) = sound.mix((started.elapsed().as_nanos() / 100) as i64 - 600_000) {
+                let _ = recorder.hear(pcm, time, length);
+            }
         }
         let finished = recorder.finish();
         let _ = MFShutdown();
         let _ = CloseHandle(stop);
-        result.and(finished).map(|()| Some((screen, path)))
+        result.and(finished).map(|()| Some((screen, path, mic_missing)))
     }
 }

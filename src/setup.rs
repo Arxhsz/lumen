@@ -169,6 +169,10 @@ fn uninstall() -> Result<()> {
     }
     let folder = install_folder()?;
     restore_snipping(&folder);
+    // Shared links stop working too; if GitHub cannot be reached they expire on their own page.
+    if crate::share::remove(true).is_ok() {
+        let _ = std::fs::remove_file(folder.join("shares.txt"));
+    }
     let _ = std::fs::remove_file(folder.join("listener.log"));
     let _ = std::fs::remove_file(folder.join("settings.txt"));
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -194,11 +198,12 @@ struct State {
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
 
 /// 0 = main button, 1 = uninstall link, 2 = close.
-fn areas(scale: f32) -> [D2D_RECT_F; 3] {
+fn areas(scale: f32) -> [D2D_RECT_F; 4] {
     [
         rect(40.0 * scale, 400.0 * scale, 360.0 * scale, 42.0 * scale),
         rect(150.0 * scale, 454.0 * scale, 140.0 * scale, 26.0 * scale),
         rect((WIDTH - 46.0) * scale, 0.0, 46.0 * scale, 40.0 * scale),
+        rect(150.0 * scale, 230.0 * scale, 140.0 * scale, 22.0 * scale), // Made by
     ]
 }
 
@@ -209,7 +214,7 @@ impl State {
         let dib = Dib::new(client.right, client.bottom)?;
         let (s, painter) = (self.scale, &self.painter);
         let line = |y: f32, h: f32| rect(0.0, y * s, client.right as f32, h * s);
-        let [main, link, close] = areas(s);
+        let [main, link, close, _] = areas(s);
         painter.begin(&dib, &dib.bounds())?;
         painter.fill(rect(0.0, 0.0, client.right as f32, client.bottom as f32), 0.0, 0x000000, 0.66)?;
         if self.hover == Some(2) {
@@ -260,7 +265,7 @@ impl State {
             painter.text(text, rect(92.0 * s, y, 300.0 * s, 30.0 * s), &font, false, 0xFFFFFF, 0.92)?;
         }
 
-        painter.text("Made by Arxhsz", line(232.0, 16.0), &painter.font(11.0 * s, false)?, true, 0xFFFFFF, 0.45)?;
+        painter.text("Made by Arxhsz", line(232.0, 16.0), &painter.font(11.0 * s, false)?, true, 0xFFFFFF, if self.hover == Some(3) { 1.0 } else { 0.5 })?;
         painter.fill(main, 6.0 * s, 0xFFFFFF, if self.hover == Some(0) { 0.86 } else { 1.0 })?;
         let label = if self.finished { "Done" } else if self.installed { "Reinstall" } else { "Install" };
         painter.text(label, main, &painter.font(14.0 * s, true)?, true, 0x000000, 1.0)?;
@@ -283,6 +288,13 @@ impl State {
     }
 
     fn click(&mut self, button: usize) -> bool {
+        if button == 3 {
+            // Only the first page shows it.
+            if self.page.is_none() {
+                crate::hud::play("https://github.com/Arxhsz");
+            }
+            return false;
+        }
         if let Some(page) = self.page {
             match button {
                 0 if page + 1 < PAGES.len() => {
