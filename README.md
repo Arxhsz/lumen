@@ -51,7 +51,7 @@ while a game is busy; a lower bitrate takes less.
 
 ## Sharing
 
-The share button on a screenshot or video makes a link that works for **1 hour**. The file is encrypted on your PC (AES-256-GCM, a new key each time) before it is uploaded, and the key is only in the link. Videos up to 400 MB go up as they are, in pieces; bigger ones are made smaller first.
+The share button on a screenshot or video makes a link that works for **4 minutes**. The file is encrypted on your PC (AES-256-GCM, a new key each time) before it is uploaded, and the key is only in the link. Videos up to 400 MB go up as they are, in pieces; bigger ones are made smaller first.
 
 Everyone shares through their **own** GitHub account. One-time setup:
 
@@ -66,3 +66,10 @@ Others can see when you share and how big the file is, not what it is. Expired c
     cargo build --release
 
 Copy `target/release/lumen.exe` to `LumenSetup.exe` and run it to install.
+
+## More
+
+- **Watch inside Lumen:** click a video or clip to play it, with full screen (F), space to pause and the arrow keys to jump.
+- **Live lists:** new screenshots, videos and clips appear while the page is open.
+- **Clipping indicator:** a small pill shows while clipping is on, with buttons for Lumen and its menu. It is left out of recordings and screenshots.
+- **Installer:** offers Install, Update or Reinstall, a start-at-sign-in switch, and Uninstall.

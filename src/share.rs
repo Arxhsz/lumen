@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTIO
 
 const REPOSITORY: &str = "lumen-share";
 const DESCRIPTION: &str = "Opens encrypted, temporary clips shared from Lumen";
-const LASTS: u64 = 3600; // every link works for one hour
+const LASTS: u64 = 240; // every link works for four minutes
 const SIGN_IN: &str = "Sharing uses your own GitHub account.\n\n\
     1. Install GitHub CLI from cli.github.com\n\
     2. In a terminal, run: gh auth login\n\
@@ -285,7 +285,7 @@ fn upload(repo: &str, path: &str, video: bool, progress: &mut dyn FnMut(u32, u32
         (&mut file).take(CHUNK as u64).read_to_end(&mut piece).map_err(io)?;
         entries.push(send(index, &piece)?);
     }
-    // Written last, so the hour starts when the link is ready.
+    // Written last, so the time starts when the link is ready.
     let expires = now() + LASTS;
     let mut about = vec![video as u8];
     about.extend_from_slice(&expires.to_be_bytes());

@@ -1070,7 +1070,7 @@ impl State {
             row(3, "Video bitrate (Mbps)", "Higher is sharper")?;
             row(4, "Video codec", "H.264 is fastest and plays anywhere. HEVC makes smaller files")?;
             row(5, "Sound in videos", "What the PC plays, your microphone, or both")?;
-            row(9, "Share links", "Every link works for 1 hour, then stops")?;
+            row(9, "Share links", "Every link works for 4 minutes, then stops")?;
             row(6, "Countdown before recording", "A short 3, 2, 1 in the corner")?;
             row(7, "Open the window right away", "Off: a notification you can click")?;
             row(8, "Start when I sign in", "Keeps the screenshot keys ready")?;
@@ -1659,7 +1659,11 @@ pub fn show(page: Option<usize>) -> Result<()> {
             }
             return Ok(());
         }
-        // Opening Lumen is also a way to get clipping going.
+        // Opening Lumen also brings up the hotkeys (the listener leaves at once
+        // if one is running) and clipping.
+        if setup::install_folder().is_ok_and(|f| std::env::current_exe().is_ok_and(|e| e.starts_with(f))) {
+            crate::start(Some("--listen"));
+        }
         if config::load().is_ok_and(|s| s.clip) && !crate::clip::is_running() {
             crate::start(Some("--clip"));
         }

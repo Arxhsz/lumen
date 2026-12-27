@@ -96,7 +96,7 @@ fn listen() -> Result<()> {
             start(Some("--clip"));
         }
         // Look for expired shares now and every ten minutes.
-        SetTimer(None, 0, 600_000, None);
+        SetTimer(None, 0, 60_000, None);
         // If clipping is on and has stopped for any reason, start it again.
         let watch = SetTimer(None, 0, 5_000, None);
         if share::any_expired() {
@@ -153,7 +153,7 @@ fn share_file(path: String) -> Result<()> {
     });
     drop(card);
     let Some(link) = link? else { return Ok(()) };
-    let holder = hud::notice("Link copied", "Anyone with it can view for 1 hour")?;
+    let holder = hud::notice("Link copied", "Anyone with it can view for 4 minutes")?;
     image::copy_text(holder.window(), &link)?;
     holder.linger(std::time::Duration::from_secs(5));
     Ok(())

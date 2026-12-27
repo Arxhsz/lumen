@@ -55,9 +55,25 @@ const PAGES: [(&[u8], &str, [&str; 3]); 6] = [
     (include_bytes!("../tutorial/clips.png"), "Your clips", [
         "Kill clips are 30 seconds and marked Kill",
         "Give them nicknames, rename or trim them",
-        "Share makes a link that lasts 1 hour (needs GitHub)",
+        "Share makes a link that lasts 4 minutes (needs GitHub)",
     ]),
 ];
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What the main button says, from the version already installed, if any.
+/// Versions before this was noted count as older.
+fn offer(installed: bool) -> &'static str {
+    if !installed {
+        return "Install";
+    }
+    let note = install_folder().ok().and_then(|f| std::fs::read_to_string(f.join("version.txt")).ok());
+    let parts = |v: &str| v.trim().split('.').map(|n| n.parse().unwrap_or(0)).collect::<Vec<u32>>();
+    match note {
+        Some(old) if parts(&old) >= parts(VERSION) => "Reinstall",
+        _ => "Update",
+    }
+}
 
 /// Where the main button and the link under it sit.
 const BUTTON: f32 = 560.0;
@@ -267,7 +283,7 @@ fn restore_snipping(folder: &std::path::Path) {
     let _ = std::fs::remove_file(note);
 }
 
-fn install() -> Result<()> {
+fn install(at_sign_in: bool) -> Result<()> {
     let folder = install_folder()?;
     let program = folder.join("lumen.exe");
     let upgrade = program.exists() || old_folder()?.join("sniptext.exe").exists();
@@ -290,8 +306,13 @@ fn install() -> Result<()> {
     }
     remove_old_shortcuts()?;
     for (link, arguments) in shortcuts()? {
-        make_shortcut(&link, arguments)?;
+        if arguments == "--listen" && !at_sign_in {
+            let _ = std::fs::remove_file(link);
+        } else {
+            make_shortcut(&link, arguments)?;
+        }
     }
+    std::fs::write(folder.join("version.txt"), VERSION).map_err(failed)?;
     // Give PrtScn to Lumen instead of the Snipping Tool.
     let off = 0u32;
     unsafe {
@@ -316,6 +337,7 @@ fn uninstall() -> Result<()> {
         let _ = std::fs::remove_file(folder.join("shares.txt"));
     }
     let _ = std::fs::remove_file(folder.join("listener.log"));
+    let _ = std::fs::remove_file(folder.join("version.txt"));
     let _ = std::fs::remove_file(folder.join("words.txt"));
     let _ = std::fs::remove_file(folder.join("names.txt"));
     let _ = std::fs::remove_dir_all(folder.join("pending")); // recordings never answered
@@ -334,6 +356,8 @@ struct State {
     scale: f32,
     installed: bool,
     finished: bool,
+    offer: &'static str, // Install, Update or Reinstall
+    at_sign_in: bool,
     page: Option<usize>, // the tutorial page being shown
     turned: std::time::Instant, // when it last changed, for the fade
     message: String,
@@ -344,12 +368,13 @@ struct State {
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
 
 /// 0 = main button, 1 = uninstall link, 2 = close.
-fn areas(scale: f32) -> [D2D_RECT_F; 4] {
+fn areas(scale: f32) -> [D2D_RECT_F; 5] {
     [
         rect(120.0 * scale, BUTTON * scale, 360.0 * scale, 42.0 * scale),
         rect(230.0 * scale, LINK * scale, 140.0 * scale, 26.0 * scale),
         rect((WIDTH - 46.0) * scale, 0.0, 46.0 * scale, 40.0 * scale),
         rect(230.0 * scale, 307.0 * scale, 140.0 * scale, 22.0 * scale), // Made by
+        rect(120.0 * scale, 419.0 * scale, 360.0 * scale, 30.0 * scale), // start at sign-in
     ]
 }
 
@@ -360,7 +385,7 @@ impl State {
         let dib = Dib::new(client.right, client.bottom)?;
         let (s, painter) = (self.scale, &self.painter);
         let line = |y: f32, h: f32| rect(0.0, y * s, client.right as f32, h * s);
-        let [main, link, close, _] = areas(s);
+        let [main, link, close, _, _] = areas(s);
         painter.begin(&dib, &dib.bounds())?;
         painter.fill(rect(0.0, 0.0, client.right as f32, client.bottom as f32), 0.0, 0x000000, 0.66)?;
         if self.hover == Some(2) {
@@ -405,7 +430,7 @@ impl State {
         let points = [
             ("\u{E7A8}", "PrtScn takes a screenshot"),
             ("\u{E8C8}", "Ctrl + PrtScn copies the text"),
-            ("\u{E7E8}", "Starts when you sign in"),
+            ("\u{E7E8}", "Start Lumen when I sign in"),
             ("\u{E713}", "Turns off the Snipping Tool PrtScn key"),
         ];
         for (i, (glyph, text)) in points.iter().enumerate() {
@@ -413,10 +438,16 @@ impl State {
             painter.text(glyph, rect(134.0 * s, y, 26.0 * s, 30.0 * s), &icons, true, 0xFFFFFF, 0.9)?;
             painter.text(text, rect(172.0 * s, y, 300.0 * s, 30.0 * s), &font, false, 0xFFFFFF, 0.92)?;
         }
+        // The one choice to make: a switch on its row.
+        let on = self.at_sign_in;
+        let glow = if self.hover == Some(4) { 0.08 } else { 0.0 };
+        painter.fill(rect(424.0 * s, 424.0 * s, 40.0 * s, 20.0 * s), 10.0 * s, 0xFFFFFF, if on { 1.0 } else { 0.18 + glow })?;
+        let knob = if on { 447.0 } else { 427.0 };
+        painter.fill(rect(knob * s, 427.0 * s, 14.0 * s, 14.0 * s), 7.0 * s, if on { 0x000000 } else { 0xFFFFFF }, 1.0)?;
 
         painter.text("Made by Arxhsz", line(310.0, 16.0), &painter.font(11.0 * s, false)?, true, 0xFFFFFF, if self.hover == Some(3) { 1.0 } else { 0.5 })?;
         painter.fill(main, 6.0 * s, 0xFFFFFF, if self.hover == Some(0) { 0.86 } else { 1.0 })?;
-        let label = if self.finished { "Done" } else if self.installed { "Reinstall" } else { "Install" };
+        let label = if self.finished { "Done" } else { self.offer };
         painter.text(label, main, &painter.font(14.0 * s, true)?, true, 0x000000, 1.0)?;
         if !self.message.is_empty() {
             painter.text(&self.message, line(LINK, 26.0), &font, true, 0xFFFFFF, 0.9)?;
@@ -457,9 +488,10 @@ impl State {
             return false;
         }
         match button {
+            4 if !self.finished => self.at_sign_in = !self.at_sign_in,
             2 => return true,
             0 if self.finished => return true,
-            0 => match install() {
+            0 => match install(self.at_sign_in) {
                 Ok(()) => {
                     (self.installed, self.finished) = (true, true);
                     self.page = Some(0); // show how it works
@@ -561,10 +593,14 @@ pub fn show(tutorial: bool) -> Result<()> {
         let s = GetDpiForSystem() as f32 / 96.0;
         let (width, height) = ((WIDTH * s) as i32, (HEIGHT * s) as i32);
         STATE.with(|cell| -> Result<()> {
+            let installed = install_folder()?.join("lumen.exe").exists();
             *cell.borrow_mut() = Some(State {
                 painter: Painter::new(true)?,
                 scale: s,
-                installed: install_folder()?.join("lumen.exe").exists(),
+                installed,
+                offer: offer(installed),
+                // A new install starts with Windows; later it keeps what was chosen.
+                at_sign_in: !installed || startup_link().is_ok_and(|l| l.exists()),
                 finished: false,
                 page: tutorial.then_some(0),
                 turned: std::time::Instant::now(),
