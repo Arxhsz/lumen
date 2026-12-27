@@ -101,8 +101,9 @@ impl State {
         let strength: Vec<f32> = (0..STEPS)
             .map(|step| {
                 let a = step as f32 / STEPS as f32 * std::f32::consts::TAU;
-                let flow = 0.20 * (a - time * 1.3).sin() + 0.11 * (2.0 * a + time * 0.9).sin() + 0.07 * (5.0 * a - time * 2.1).sin();
-                (0.92 + flow) * breathe
+                // The same quick, radiating waves as the light round the search box.
+                let flow = 0.34 * (a - time * 3.0).sin() + 0.14 * (2.0 * a + time * 2.0).sin() + 0.08 * (5.0 * a - time * 4.0).sin();
+                (0.9 + flow) * breathe
             })
             .collect();
 

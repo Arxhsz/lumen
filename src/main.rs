@@ -13,6 +13,7 @@ mod chime;
 mod clip;
 mod config;
 mod draw;
+mod field;
 mod gpu;
 mod hud;
 mod icons;
@@ -21,6 +22,7 @@ mod menu;
 mod objects;
 mod overlay;
 mod player;
+mod quiet;
 mod record;
 mod search;
 mod setup;
@@ -217,7 +219,10 @@ fn upload(path: &str, tell: &std::sync::mpsc::Sender<hud::Update>) {
         })
     });
     say(match link {
-        Ok(Some(link)) => Update::Link(link),
+        Ok(Some(link)) => {
+            share::note(path);
+            Update::Link(link)
+        }
         Ok(None) => Update::Cancelled,
         Err(error) => {
             log(&format!("share: {}", error.message()));

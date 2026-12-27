@@ -3,6 +3,7 @@ use crate::clip;
 use crate::player::{Viewer, SECOND};
 use crate::search;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use crate::field::Field;
 use crate::draw::{rect, Dib, Painter};
 use crate::{config, hud, setup};
 use std::cell::RefCell;
@@ -199,6 +200,11 @@ enum Action {
     Tutorial,
     Credits,
     GitHub,
+    UiSoundsOn,
+    QuietOn,
+    NameField,
+    Link(usize), // a row of the link history
+    ClearLinks,
 }
 
 struct State {
@@ -218,10 +224,13 @@ struct State {
     drag: Option<Drag>,
     bubble: Bubble,
     last: Instant, // the previous animation step
-    editing: Option<(String, String)>, // file being named, and the text
+    editing: Option<(String, Field)>, // file being named, and the name box
+    picking: bool,                    // the mouse is selecting in the name box
+    links: Vec<(u64, String)>,        // files shared before, newest first
+    ticked: Instant,                  // when the countdown on a live link was last drawn
     tab: usize, // which half of Settings
     binding: Option<usize>, // which clip key is being chosen
-    anim: [f32; 14],        // where each switch and slider is on its way
+    anim: [f32; 16],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
@@ -435,7 +444,8 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::RemoveKey(_) | Action::ClearOpen => "Remove this key",
         Action::Tab(0) => "Folders, video and startup",
         Action::Tab(1) => "Clip settings",
-        Action::Tab(_) => "Search, sounds and sharing",
+        Action::Tab(2) => "Search, sounds and sharing",
+        Action::Tab(_) => "Links you have made",
         Action::CancelEdit | Action::CancelBind => "Cancel",
         Action::SaveNickname => "A name shown only in Lumen",
         Action::RenameFile => "Changes the file's name",
@@ -451,8 +461,12 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::Tutorial => "Show the tutorial",
         Action::Credits => "Open the credits",
         Action::GitHub => "For sharing videos",
+        Action::UiSoundsOn => "Copy, delete and switch sounds",
+        Action::QuietOn => "No popups while Windows says quiet",
+        Action::ClearLinks => "Forget this list",
+        Action::Link(_) => "Show the file",
         // The sidebar, cards, timeline and search box explain themselves.
-        Action::Page(_) | Action::Open(_) | Action::Seek | Action::Search => return None,
+        Action::Page(_) | Action::Open(_) | Action::Seek | Action::Search | Action::NameField => return None,
     })
 }
 
@@ -597,7 +611,7 @@ impl State {
     }
 
     fn tab_area(i: usize) -> D2D_RECT_F {
-        rect(WIDTH - 20.0 - 3.0 * 90.0 + i as f32 * 90.0, 60.0, 90.0, 30.0)
+        rect(WIDTH - 20.0 - 4.0 * 84.0 + i as f32 * 84.0, 60.0, 84.0, 30.0)
     }
 
     /// Left of the share button, on videos and clips.
@@ -613,26 +627,35 @@ impl State {
         rect(b.left - width - 6.0, b.top, width, b.bottom - b.top)
     }
 
-    /// The name box over a row, and its two buttons and cross.
-    fn editor(area: D2D_RECT_F) -> [D2D_RECT_F; 4] {
-        let y = area.top + 21.0;
+    /// The rename dialog in the middle of the window: itself, the name box, then
+    /// Cancel, Save nickname and Rename file.
+    fn editor() -> [D2D_RECT_F; 5] {
+        let (x, y) = ((WIDTH - 440.0) / 2.0, (HEIGHT - 186.0) / 2.0);
         [
-            rect(area.left + 128.0, y, area.right - area.left - 128.0 - 262.0, 34.0),
-            rect(area.right - 254.0, y, 110.0, 34.0),
-            rect(area.right - 138.0, y, 92.0, 34.0),
-            rect(area.right - 40.0, y, 34.0, 34.0),
+            rect(x, y, 440.0, 186.0),
+            rect(x + 24.0, y + 66.0, 392.0, 40.0),
+            rect(x + 24.0, y + 126.0, 88.0, 36.0),
+            rect(x + 146.0, y + 126.0, 134.0, 36.0),
+            rect(x + 290.0, y + 126.0, 126.0, 36.0),
         ]
     }
 
-    /// The row being named, if it is on this page.
-    fn edited(&self) -> Option<usize> {
-        let (path, _) = self.editing.as_ref()?;
-        self.items.iter().position(|item| &item.path == path)
+    /// Which letter of the name the point `x` is nearest to.
+    fn letter_at(&self, x: f32) -> usize {
+        let Some((_, field)) = self.editing.as_ref() else { return 0 };
+        let Ok(font) = self.painter.font(14.0 * self.scale, false) else { return 0 };
+        let width = |end: usize| self.painter.width(&field.until(end), &font) / self.scale;
+        let box_ = Self::editor()[1];
+        // A long name is slid left to keep the caret in view.
+        let slid = (width(field.cursor) - (box_.right - box_.left - 24.0)).max(0.0);
+        let want = x - box_.left - 12.0 + slid;
+        (0..=field.len()).min_by(|&a, &b| (width(a) - want).abs().total_cmp(&(width(b) - want).abs())).unwrap_or(0)
     }
 
     /// Gives the named row its nickname, or with `file` renames the file.
     fn finish_edit(&mut self, file: bool) {
-        let Some((path, text)) = self.editing.take() else { return };
+        let Some((path, field)) = self.editing.take() else { return };
+        let text = field.text();
         let mut names = names();
         let kill = self.items.iter().any(|i| i.path == path && i.kill);
         let old = names.remove(&path);
@@ -689,7 +712,7 @@ impl State {
     }
 
     /// The position every switch and slider is heading for.
-    fn goals(&self) -> [f32; 14] {
+    fn goals(&self) -> [f32; 16] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             FPS.iter().position(|&v| v == self.settings.fps).unwrap_or(1) as f32,
@@ -706,6 +729,8 @@ impl State {
             flag(self.settings.search),
             flag(self.settings.sounds),
             flag(self.settings.objects),
+            flag(self.settings.ui_sounds),
+            flag(self.settings.quiet),
         ]
     }
 
@@ -951,13 +976,18 @@ impl State {
             areas.push((Action::Page(i), rect(10.0, 72.0 + i as f32 * 46.0, 170.0, 40.0)));
         }
         if self.page == 3 {
-            areas.extend((0..3).map(|i| (Action::Tab(i), Self::tab_area(i))));
+            areas.extend((0..4).map(|i| (Action::Tab(i), Self::tab_area(i))));
         }
-        if let Some(i) = self.edited() {
-            let [_, nickname, file, cross] = Self::editor(self.place(i));
-            areas.push((Action::SaveNickname, nickname));
-            areas.push((Action::RenameFile, file));
-            areas.push((Action::CancelEdit, cross));
+        if self.editing.is_some() {
+            let [_, name, cancel, nickname, file] = Self::editor();
+            return vec![
+                (Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0)),
+                (Action::Minimise, rect(WIDTH - 92.0, 0.0, 46.0, 40.0)),
+                (Action::NameField, name),
+                (Action::CancelEdit, cancel),
+                (Action::SaveNickname, nickname),
+                (Action::RenameFile, file),
+            ];
         }
         if self.page == 0 {
             let b = Self::search_box();
@@ -983,17 +1013,24 @@ impl State {
                     areas.push((Action::Reveal(i), self.reveal_button(area)));
                     areas.push((Action::Delete(i), self.delete_button(area)));
                     areas.push((Action::Share(i), self.share_button(area)));
+                    areas.push((Action::Rename(i), self.rename_button(area)));
                     if self.page > 0 {
-                        areas.push((Action::Rename(i), self.rename_button(area)));
                         areas.push((Action::Trim(i), self.trim_button(area)));
                     }
                 }
                 areas.push((Action::Open(i), area));
             }
+        } else if self.tab == 3 {
+            areas.extend((0..self.links.len().min(9)).map(|i| (Action::Link(i), rect(SIDE, row_at(i), INNER, ROW_HEIGHT))));
+            if !self.links.is_empty() {
+                areas.push((Action::ClearLinks, rect(SIDE + 190.0, 60.0, 110.0, 30.0)));
+            }
         } else if self.tab == 2 {
             areas.push((Action::SearchOn, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
             areas.push((Action::ObjectsOn, rect(WIDTH - 80.0, row_at(1) + 15.0, 42.0, 22.0)));
             areas.push((Action::SoundsOn, rect(WIDTH - 80.0, row_at(2) + 15.0, 42.0, 22.0)));
+            areas.push((Action::UiSoundsOn, rect(WIDTH - 80.0, row_at(6) + 15.0, 42.0, 22.0)));
+            areas.push((Action::QuietOn, rect(WIDTH - 80.0, row_at(7) + 15.0, 42.0, 22.0)));
             areas.push((Action::Tutorial, rect(WIDTH - 132.0, row_at(3) + 10.0, 94.0, 32.0)));
             areas.push((Action::Credits, rect(WIDTH - 132.0, row_at(4) + 10.0, 94.0, 32.0)));
             if self.signing.is_none() && !matches!(self.account, Some(crate::share::Account::In(_))) {
@@ -1097,6 +1134,11 @@ impl State {
             }
         }
         moving |= self.watch();
+        if self.page == 3 && self.tab == 3 && self.ticked.elapsed().as_secs() >= 1 {
+            self.ticked = Instant::now();
+            self.links = crate::share::history();
+            moving = true;
+        }
         moving |= self.take_words();
         if let Some(Ok(account)) = self.signing.as_ref().map(Receiver::try_recv) {
             (self.account, self.signing, moving) = (Some(account), None, true);
@@ -1218,7 +1260,8 @@ impl State {
                         b if b < 1_048_576 => format!("{} KB", b.div_ceil(1024)),
                         b => format!("{:.1} MB", b as f64 / 1_048_576.0),
                     };
-                    let about = format!("{}  \u{00B7}  {size}", age(item.modified));
+                    let name = if item.nickname.is_empty() { age(item.modified) } else { item.nickname.clone() };
+                    let about = format!("{name}  \u{00B7}  {size}");
                     painter.text(&about, r(a.left + 12.0, a.top + 124.0, a.right - a.left - 20.0, 22.0), &body, false, WHITE, 0.85 * shown)?;
                 } else {
                     let x = a.left + 132.0;
@@ -1259,10 +1302,10 @@ impl State {
                     painter.fill(at(b), 8.0 * s, WHITE, (0.08 + 0.18 * glow(Action::Reveal(i))) * visibility)?;
                     painter.text("\u{E838}", at(b), &icons, true, WHITE, visibility)?;
                 }
-                if self.page > 0 && under > 0.01 {
-                    for (b, glyph, action) in
-                        [(self.rename_button(a), "\u{E70F}", Action::Rename(i)), (self.trim_button(a), "\u{E8C6}", Action::Trim(i))]
-                    {
+                if under > 0.01 {
+                    let buttons = [(self.rename_button(a), "\u{E70F}", Action::Rename(i)), (self.trim_button(a), "\u{E8C6}", Action::Trim(i))];
+                    // Screenshots have no scissors.
+                    for (b, glyph, action) in buttons.into_iter().take(if self.page == 0 { 1 } else { 2 }) {
                         painter.fill(at(b), 8.0 * s, 0x000000, 0.65 * under)?;
                         painter.fill(at(b), 8.0 * s, WHITE, (0.08 + 0.18 * glow(action)) * under)?;
                         painter.text(glyph, at(b), &icons, true, WHITE, under)?;
@@ -1291,20 +1334,6 @@ impl State {
                         }
                     }
                 }
-            }
-            if let (Some(i), Some((_, text))) = (self.edited(), self.editing.as_ref()) {
-                let area = self.place(i);
-                let [field, nickname, file, cross] = Self::editor(area);
-                painter.fill(at(rect(area.left + 124.0, area.top + 6.0, area.right - area.left - 128.0, 64.0)), 8.0 * s, 0x181818, 1.0)?;
-                painter.fill(at(field), 8.0 * s, WHITE, 0.12)?;
-                let typed = rect(field.left + 10.0, field.top, field.right - field.left - 16.0, 34.0);
-                painter.text(&format!("{text}|"), at(typed), &body, false, WHITE, 1.0)?;
-                for (b, label, action) in [(nickname, "Save nickname", Action::SaveNickname), (file, "Rename file", Action::RenameFile)] {
-                    painter.fill(at(b), 17.0 * s, WHITE, 0.12 + 0.14 * glow(action))?;
-                    painter.text(label, at(b), &small, true, WHITE, 1.0)?;
-                }
-                painter.fill(at(cross), 17.0 * s, WHITE, 0.08 + 0.18 * glow(Action::CancelEdit))?;
-                painter.text("\u{E8BB}", at(cross), &painter.icons(10.0 * s)?, true, WHITE, 1.0)?;
             }
             if let Some(drag) = self.drag.as_ref().filter(|d| d.moved) {
                 // Kept inside the list, so the box is always whole.
@@ -1436,7 +1465,25 @@ impl State {
                 painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(action)) * shown)?;
                 painter.text(label, b, &body, true, WHITE, shown)
             };
-            if self.tab == 2 {
+            if self.tab == 3 {
+                let now = crate::share::now();
+                for (i, (time, path)) in self.links.iter().take(9).enumerate() {
+                    let name = std::path::Path::new(path).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    let ago = now.saturating_sub(*time);
+                    let when = age(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(*time));
+                    let left = crate::share::lasts().saturating_sub(ago);
+                    let state = if left > 0 { format!("link live for {}:{:02}", left / 60, left % 60) } else { "link expired".into() };
+                    let gone = if std::path::Path::new(path).exists() { "" } else { "  \u{00B7}  file moved or deleted" };
+                    row(i, &name, &format!("{when}  \u{00B7}  {state}{gone}"))?;
+                }
+                if self.links.is_empty() {
+                    painter.text("No links yet. Press the share button on a file.", r(SIDE, 280.0, INNER, 30.0), &painter.font(14.0 * s, false)?, true, WHITE, 0.55 * shown)?;
+                } else {
+                    let b = r(SIDE + 190.0, 60.0, 110.0, 30.0);
+                    painter.fill(b, 15.0 * s, WHITE, (0.08 + 0.1 * glow(Action::ClearLinks)) * shown)?;
+                    painter.text("Clear list", b, &body, true, WHITE, shown)?;
+                }
+            } else if self.tab == 2 {
                 row(0, "Search inside screenshots", "Finds the words in them. Stays on this PC")?;
                 row(1, "Find objects too", "Search for things, like car or city. Also on this PC")?;
                 row(2, "Sound effects", "For screenshots, clips and recording")?;
@@ -1445,6 +1492,10 @@ impl State {
                 toggle(0, Action::SearchOn, self.anim[11])?;
                 toggle(1, Action::ObjectsOn, self.anim[13])?;
                 toggle(2, Action::SoundsOn, self.anim[12])?;
+                row(6, "Interface sounds", "Soft sounds for copy, delete, links and switches")?;
+                row(7, "Follow Do Not Disturb", "No popups for it, presentations or full screen games")?;
+                toggle(6, Action::UiSoundsOn, self.anim[14])?;
+                toggle(7, Action::QuietOn, self.anim[15])?;
                 button(3, "Show", Action::Tutorial)?;
                 button(4, "Open", Action::Credits)?;
                 use crate::share::Account;
@@ -1563,6 +1614,38 @@ impl State {
             }
         }
 
+        if let Some((_, field)) = self.editing.as_ref() {
+            let [card, name, cancel, nickname, file] = Self::editor();
+            painter.fill(r(0.0, 40.0, WIDTH, HEIGHT - 40.0), 0.0, 0x000000, 0.62)?;
+            painter.fill(at(rect(card.left - 1.0, card.top - 1.0, card.right - card.left + 2.0, card.bottom - card.top + 2.0)), 17.0 * s, WHITE, 0.12)?;
+            painter.fill(at(card), 16.0 * s, 0x141414, 1.0)?;
+            painter.text("Rename", r(card.left + 24.0, card.top + 18.0, 300.0, 24.0), &painter.font(16.0 * s, true)?, false, WHITE, 1.0)?;
+            painter.text("A nickname shows only in Lumen", r(card.left + 24.0, card.top + 40.0, 340.0, 18.0), &small, false, WHITE, 0.45)?;
+            painter.fill(at(name), 10.0 * s, WHITE, 0.09)?;
+            let font = painter.font(14.0 * s, false)?;
+            let width = |end: usize| painter.width(&field.until(end), &font) / s;
+            let room = name.right - name.left - 24.0;
+            let slid = (width(field.cursor) - room).max(0.0);
+            let start = name.left + 12.0 - slid;
+            painter.clip(r(name.left + 8.0, name.top, room + 8.0, 40.0));
+            let (from, to) = field.selection();
+            if from != to {
+                painter.fill(r(start + width(from), name.top + 9.0, width(to) - width(from), 22.0), 3.0 * s, WHITE, 0.3)?;
+            }
+            painter.text(&field.text(), r(start, name.top, room + slid + 200.0, 40.0), &font, false, WHITE, 1.0)?;
+            painter.fill(r(start + width(field.cursor), name.top + 10.0, 1.5, 20.0), 0.0, WHITE, 1.0)?;
+            painter.unclip();
+            for (b, label, action, solid) in [
+                (cancel, "Cancel", Action::CancelEdit, false),
+                (nickname, "Save nickname", Action::SaveNickname, false),
+                (file, "Rename file", Action::RenameFile, true),
+            ] {
+                let alpha = if solid { 1.0 - 0.14 * glow(action) } else { 0.09 + 0.12 * glow(action) };
+                painter.fill(at(b), 18.0 * s, WHITE, alpha)?;
+                painter.text(label, at(b), &body, true, if solid { 0x000000 } else { WHITE }, 1.0)?;
+            }
+        }
+
         // The name of the button under the mouse, once it has rested there.
         let named = self.hover.filter(|_| self.hovered.elapsed().as_secs_f32() > 0.45 && self.armed.is_none());
         let named = named.and_then(|a| Some((tip(a, self.page, self.selecting)?, self.areas().into_iter().find(|x| x.0 == a)?.1)));
@@ -1585,8 +1668,8 @@ impl State {
 
         if self.page == 3 {
             let first = Self::tab_area(0);
-            painter.fill(r(first.left - 2.0, 58.0, 274.0, 34.0), 17.0 * s, WHITE, 0.07)?;
-            for (i, label) in ["General", "Clipping", "More"].iter().enumerate() {
+            painter.fill(r(first.left - 2.0, 58.0, 340.0, 34.0), 17.0 * s, WHITE, 0.07)?;
+            for (i, label) in ["General", "Clipping", "More", "Links"].iter().enumerate() {
                 let a = Self::tab_area(i);
                 let on = self.tab == i;
                 if on {
@@ -1696,7 +1779,7 @@ impl State {
                 }
             }
             // Pressing already moved there; the window changes size in the caller.
-            Action::Seek | Action::FullScreen => {}
+            Action::Seek | Action::FullScreen | Action::NameField => {}
             Action::ClosePlayer => self.viewer = None,
             Action::Select => {
                 self.selecting = !self.selecting;
@@ -1757,11 +1840,23 @@ impl State {
                     }
                 }
             }
+            Action::UiSoundsOn => self.settings.ui_sounds = !self.settings.ui_sounds,
+            Action::QuietOn => self.settings.quiet = !self.settings.quiet,
+            Action::Link(i) => {
+                if let Some((_, path)) = self.links.get(i).filter(|l| std::path::Path::new(&l.1).exists()) {
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn();
+                }
+            }
+            Action::ClearLinks => {
+                crate::share::clear_history();
+                self.links.clear();
+            }
             Action::Rename(i) => {
                 if let Some(item) = self.items.get(i) {
                     let stem = item.name.rsplit_once('.').map_or(item.name.as_str(), |n| n.0);
                     let text = if item.nickname.is_empty() { stem.to_string() } else { item.nickname.clone() };
-                    self.editing = Some((item.path.clone(), text));
+                    self.editing = Some((item.path.clone(), Field::new(&text)));
                 }
             }
             Action::SaveNickname => self.finish_edit(false),
@@ -1844,7 +1939,7 @@ impl State {
             Action::Page(_) | Action::ChangeVideos | Action::ChangePictures => {}
         }
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
-            | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::Instant(_) | Action::RemoveKey(_) | Action::AutoKill
+            | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::Instant(_) | Action::UiSoundsOn | Action::QuietOn | Action::RemoveKey(_) | Action::AutoKill
             | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn) {
             let _ = self.settings.save();
         }
@@ -1981,6 +2076,17 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let turns = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                 state.target = (state.target - turns * 110.0).clamp(0.0, state.most_scroll());
             }
+            WM_LBUTTONDOWN if state.editing.is_some() && state.hit(lparam) == Some(Action::NameField) => {
+                let x = state.pointer(lparam).0;
+                let at = state.letter_at(x);
+                let shift = clip::held_modifiers() & 4 != 0;
+                if let Some((_, field)) = state.editing.as_mut() {
+                    field.place(at, shift);
+                }
+                state.picking = true;
+                SetCapture(window);
+                redraw(window);
+            }
             WM_LBUTTONDOWN => {
                 if state.press(lparam) {
                     SetCapture(window);
@@ -1988,10 +2094,18 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_CAPTURECHANGED => {
                 state.drag = None;
+                state.picking = false;
                 state.bubble.held = None;
                 state.seeking = false;
             }
             WM_MOUSEMOVE => {
+                if state.picking {
+                    let at = state.letter_at(state.pointer(lparam).0);
+                    if let Some((_, field)) = state.editing.as_mut() {
+                        field.place(at, true);
+                    }
+                    redraw(window);
+                }
                 if state.bubble.held.is_some() {
                     let (x, y) = state.pointer(lparam);
                     state.bubble.carry(x, y);
@@ -2021,6 +2135,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 redraw(window);
             }
             WM_LBUTTONUP => {
+                // Letting go after selecting in the name box presses nothing.
+                if std::mem::take(&mut state.picking) {
+                    let _ = ReleaseCapture();
+                    return Some(LRESULT(0));
+                }
                 // Letting go after a drag only finishes the drag.
                 let dragged = state.drag.take().is_some_and(|d| d.moved) | state.bubble.drop_it() | std::mem::take(&mut state.seeking);
                 let _ = ReleaseCapture();
@@ -2093,22 +2212,25 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 redraw(window);
             }
             WM_CHAR if state.editing.is_some() => {
-                if wparam.0 == 13 {
-                    state.finish_edit(false);
-                } else if wparam.0 == 27 {
-                    state.editing = None;
-                } else if let Some((_, text)) = state.editing.as_mut() {
-                    if wparam.0 == 8 {
-                        text.pop();
-                    } else if let Some(c) = char::from_u32(wparam.0 as u32).filter(|c| !c.is_control()) {
-                        if text.chars().count() < 60 {
-                            text.push(c);
+                match wparam.0 {
+                    13 => state.finish_edit(true),
+                    27 => state.editing = None,
+                    code => {
+                        if let Some((_, field)) = state.editing.as_mut() {
+                            field.typed(code as u32);
                         }
                     }
                 }
                 redraw(window);
             }
-            WM_KEYDOWN if state.editing.is_some() => {}
+            WM_KEYDOWN if state.editing.is_some() => {
+                // Ctrl is 1 and Shift 4 in these.
+                let held = clip::held_modifiers();
+                if let Some((_, field)) = state.editing.as_mut() {
+                    field.key(window, wparam.0 as u32, held & 1 != 0, held & 4 != 0);
+                }
+                redraw(window);
+            }
             WM_KEYUP | WM_SYSKEYUP if state.binding.is_some() => redraw(window),
             WM_KEYDOWN | WM_SYSKEYDOWN if state.binding.is_some() => {
                 let vk = wparam.0 as u32;
@@ -2157,6 +2279,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     // state must be free while they do.
     if let Some(paths) = remove {
         if recycle(window, &paths) {
+            crate::chime::play(crate::chime::Chime::Delete);
             STATE.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
                     for path in &paths {
@@ -2291,12 +2414,15 @@ pub fn show(page: Option<usize>) -> Result<()> {
             chosen: HashSet::new(),
             sure: None,
             drag: None,
-            bubble: Bubble { x: 14.0, y: HEIGHT - 40.0, vx: 0.0, vy: 0.0, held: None },
+            bubble: Bubble { x: (190.0 - BUBBLE.0) / 2.0, y: HEIGHT - 40.0, vx: 0.0, vy: 0.0, held: None },
             last: Instant::now(),
             editing: None,
+            picking: false,
+            links: Vec::new(),
+            ticked: Instant::now(),
             tab: 0,
             binding: None,
-            anim: [0.0; 14],
+            anim: [0.0; 16],
             hovered: Instant::now(),
             turned: Instant::now(),
             shine: Instant::now(),

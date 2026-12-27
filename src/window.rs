@@ -235,8 +235,16 @@ impl State {
                     length > 0 && copy_text(window, &String::from_utf16_lossy(&buffer[..length])).is_ok()
                 };
                 self.done = copied.then_some(0);
+                if copied {
+                    crate::chime::play(crate::chime::Chime::Copy);
+                }
             },
-            1 => self.done = self.shot.copy(window).is_ok().then_some(1),
+            1 => {
+                self.done = self.shot.copy(window).is_ok().then_some(1);
+                if self.done.is_some() {
+                    crate::chime::play(crate::chime::Chime::Copy);
+                }
+            }
             2 => self.cropping = !self.cropping,
             3 => {
                 let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", self.path)).spawn();

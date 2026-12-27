@@ -156,7 +156,7 @@ pub fn play(chime: Chime) -> bool {
         Chime::Shot | Chime::Clip | Chime::Start | Chime::Stop => s.sounds,
         _ => s.ui_sounds,
     });
-    if !wanted || marked(HEARING_ALL) {
+    if !wanted || marked(HEARING_ALL) || crate::quiet::sounds() {
         return false;
     }
     match window() {

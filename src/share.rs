@@ -259,6 +259,43 @@ fn remember(list: &[(String, u64)]) -> Result<()> {
     std::fs::write(path, text).map_err(|e| failed(e.to_string()))
 }
 
+/// Which files were made into links and when. Only names and times are kept:
+/// never the link or its key.
+fn history_file() -> Result<std::path::PathBuf> {
+    Ok(crate::config::data_folder()?.join("links.txt"))
+}
+
+/// Newest first: (seconds since 1970, file).
+pub fn history() -> Vec<(u64, String)> {
+    let text = history_file().ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    let mut all: Vec<_> = text.lines().filter_map(|l| l.split_once('\t').and_then(|(t, f)| Some((t.parse().ok()?, f.to_string())))).collect();
+    all.reverse();
+    all
+}
+
+pub fn note(path: &str) {
+    let mut all = history();
+    all.truncate(99);
+    all.reverse();
+    all.push((now(), path.to_string()));
+    let text: String = all.iter().map(|(time, file)| format!("{time}\t{file}\n")).collect();
+    if let Ok(file) = history_file() {
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(file, text);
+    }
+}
+
+pub fn clear_history() {
+    if let Ok(file) = history_file() {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// How long a link lasts, in seconds.
+pub const fn lasts() -> u64 {
+    LASTS
+}
+
 /// Makes sure the account has the page that links open on. The first time, asks
 /// before creating anything. Returns false if the person said no.
 fn set_up(login: &str, who: &str, progress: &mut dyn FnMut(Step)) -> Result<bool> {

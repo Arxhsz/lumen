@@ -284,6 +284,9 @@ pub fn captured(shot: &Shot, path: &str) -> Result<()> {
     corner(&mut work)?;
     let card = Card::new("Lumen shot", work, 360.0, 108.0, false, WINDOW_EX_STYLE(0))?;
     shot.copy(card.window)?;
+    if crate::quiet::popups() {
+        return Ok(()); // saved and copied, just not announced
+    }
     let name = path.rsplit_once('\\').map_or(path, |p| p.1);
     let (s, painter) = (card.scale, &card.painter);
     let (width, height) = (card.dib.width as f32, card.dib.height as f32);
@@ -316,6 +319,7 @@ pub struct Notice {
     card: Card,
     title: String,
     detail: String,
+    quiet: bool, // made, but never shown
 }
 
 impl Notice {
@@ -334,6 +338,9 @@ impl Notice {
 
     /// Stays for a while, then slides away. A click opens Lumen.
     pub fn linger(self, time: Duration) {
+        if self.quiet {
+            return;
+        }
         let started = Instant::now();
         let held = self.card.hold(time, |_, _, hover| self.draw(started.elapsed().as_secs_f32(), hover));
         let _ = self.card.leave();
@@ -355,9 +362,12 @@ pub fn notice(title: &str, detail: &str) -> Result<Notice> {
     let mut work = RECT::default();
     corner(&mut work)?;
     let card = Card::new("Lumen notice", work, 340.0, 66.0, false, WINDOW_EX_STYLE(0))?;
-    let notice = Notice { card, title: title.into(), detail: detail.into() };
-    notice.draw(0.0, false)?;
-    notice.card.enter()?;
+    let quiet = crate::quiet::popups();
+    let notice = Notice { card, title: title.into(), detail: detail.into(), quiet };
+    if !quiet {
+        notice.draw(0.0, false)?;
+        notice.card.enter()?;
+    }
     Ok(notice)
 }
 
@@ -437,6 +447,7 @@ pub fn sharing(news: Receiver<Update>, page: usize, copy: impl Fn(HWND, &str) ->
     let (mut title, mut detail) = ("Getting ready to share".to_string(), String::new());
     let (mut real, mut shown) = (None::<f32>, 0.0f32);
     let mut stage = Stage::Working;
+    let mut whole: Option<String> = None; // a reason too long for the card
     let started = Instant::now();
     // A frame that cannot be drawn (the screen locking, say) must not end the
     // upload, so those failures are passed over until there is a result.
@@ -464,6 +475,9 @@ pub fn sharing(news: Receiver<Update>, page: usize, copy: impl Fn(HWND, &str) ->
                 }
                 Ok(Update::Failed(reason)) => {
                     stage = Stage::Failed;
+                    if reason.chars().count() > 125 {
+                        whole = Some(reason.clone());
+                    }
                     (title, detail) = ("Sharing failed".into(), shorten(&reason));
                 }
                 Ok(Update::Cancelled) => return card.leave(),
@@ -525,13 +539,70 @@ pub fn sharing(news: Receiver<Update>, page: usize, copy: impl Fn(HWND, &str) ->
             }
         }
     }
+    crate::chime::play(if stage == Stage::Done { crate::chime::Chime::Shared } else { crate::chime::Chime::Error });
     let wait = Duration::from_secs(if stage == Stage::Done { 5 } else { 10 });
-    let clicked = card.hold(wait, |_, _, hover| draw(&stage, &title, &detail, full, FINALE, hover))?.is_some();
+    let more = rect(width - 94.0 * s, 10.0 * s, 84.0 * s, 24.0 * s);
+    let clicked = card.hold(wait, |_, _, hover| {
+        draw(&stage, &title, &detail, full, FINALE, hover)?;
+        if whole.is_some() {
+            painter.begin(&card.dib, &card.dib.bounds())?;
+            painter.fill(more, 12.0 * s, 0xFFFFFF, 0.14)?;
+            painter.text("Show more", more, &small, true, 0xFFFFFF, 1.0)?;
+            painter.end()?;
+        }
+        Ok(())
+    })?;
     card.leave()?;
-    if clicked && stage == Stage::Done {
-        open_lumen(page);
+    match (clicked, whole) {
+        (Some((x, y)), Some(reason)) if x >= more.left && x < more.right && y >= more.top && y < more.bottom => show_whole(&reason),
+        (Some(_), _) if stage == Stage::Done => {
+            open_lumen(page);
+            Ok(())
+        }
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+/// A taller card with every word of an error. A click copies it.
+fn show_whole(reason: &str) -> Result<()> {
+    let text = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: String = text.chars().take(1500).collect();
+    let mut work = RECT::default();
+    corner(&mut work)?;
+    // About fifty letters fit across at this size.
+    let lines = text.chars().count().div_ceil(48) as f32 + 1.0;
+    let tall = (lines * 17.0 + 74.0).min(520.0);
+    let card = Card::new("Lumen notice", work, 340.0, tall, false, WINDOW_EX_STYLE(0))?;
+    let (s, painter) = (card.scale, &card.painter);
+    let (width, height) = (card.dib.width as f32, card.dib.height as f32);
+    let font = painter.font(11.5 * s, false)?;
+    unsafe {
+        font.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+        font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+    }
+    let mut copied = false;
+    loop {
+        let draw = |hover: bool, copied: bool| -> Result<()> {
+            painter.begin(&card.dib, &card.dib.bounds())?;
+            unsafe { painter.target.Clear(None) };
+            painter.fill(rect(0.0, 0.0, width, height), 14.0 * s, if hover { CARD_HOVER } else { CARD }, 0.98)?;
+            painter.text("Sharing failed", rect(16.0 * s, 10.0 * s, width - 32.0 * s, 22.0 * s), &painter.font(13.5 * s, true)?, false, 0xFFFFFF, 1.0)?;
+            painter.text(&text, rect(16.0 * s, 40.0 * s, width - 32.0 * s, height - 70.0 * s), &font, false, 0xFFFFFF, 0.85)?;
+            let hint = if copied { "Copied" } else { "Click to copy" };
+            painter.text(hint, rect(16.0 * s, height - 28.0 * s, width - 32.0 * s, 18.0 * s), &painter.font(11.0 * s, false)?, false, 0xFFFFFF, 0.5)?;
+            painter.end()
+        };
+        draw(false, copied)?;
+        card.enter()?;
+        let clicked = card.hold(Duration::from_secs(if copied { 3 } else { 30 }), |_, _, hover| draw(hover, copied))?;
+        if clicked.is_none() || copied {
+            return card.leave();
+        }
+        copied = crate::image::copy_text(card.window, &text).is_ok();
+        if copied {
+            crate::chime::play(crate::chime::Chime::Copy);
+        }
+    }
 }
 
 /// A one-line pill such as "Text copied". A click opens Lumen.
@@ -540,6 +611,9 @@ pub fn pill(window_title: &str, symbol: &str, message: &str, before: impl FnOnce
     corner(&mut work)?;
     let card = Card::new(window_title, work, 180.0, 44.0, false, WINDOW_EX_STYLE(0))?;
     before(card.window)?;
+    if crate::quiet::popups() {
+        return Ok(()); // the copying still happened
+    }
     let (s, painter) = (card.scale, &card.painter);
     let area = rect(0.0, 0.0, card.dib.width as f32, card.dib.height as f32);
     let draw = |hover: bool| -> Result<()> {
@@ -583,6 +657,9 @@ pub fn reveal(path: &str) {
 /// plays the video, the folder button shows the file.
 pub fn saved(screen: RECT, path: &str, mic_missing: bool) -> Result<()> {
     crate::chime::play(crate::chime::Chime::Stop);
+    if crate::quiet::popups() {
+        return Ok(());
+    }
     const WAIT: Duration = Duration::from_secs(5);
     // Clear of the taskbar.
     let screen = work_area(screen);

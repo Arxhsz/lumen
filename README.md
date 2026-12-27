@@ -26,6 +26,7 @@ Press **PrtScn** and drag a box. The picture is saved and copied, and its text c
 
 - Copy all of the text, or only what you highlight.
 - Crop, copy the picture, show the file, or take another.
+- Give any screenshot, video or clip a nickname, or rename the file, with the usual selecting, copy, paste and arrow keys.
 
 ## Recording
 
@@ -49,6 +50,7 @@ Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last
 - **Save right away:** your chosen length is saved at once.
 - The switch at the top of the Clips page sets the key to save all 3 minutes without asking.
 - **Auto clip kills (beta, off by default):** reads kill messages on screen in popular shooters and a few other games. It only looks at the picture and never touches the game, so it misses kills that show no matching text. Add games and phrases under *Kill words and games*.
+- Lumen's own chimes are left out of what you record. A microphone can still pick them up from speakers.
 - A faint logo in the corner glints, together with the one in the app, while clipping is really recording. If it stops glinting, clipping has stopped. The corner logo never appears in your recordings.
 - At 32 Mbps, 3 busy minutes can take about 750 MB of memory. A lower bitrate takes less.
 
@@ -68,7 +70,13 @@ Everyone shares through their **own** GitHub account. Set it up once:
 2. In Lumen, open *Settings > More* and press **Sign in** beside GitHub.
 3. Press share. A card shows the progress until the link is ready. Lumen asks before creating a public `lumen-share` repository on your account, then gives you the link. The first time takes a minute or two.
 
+*Settings > Links* lists what you shared and when. It keeps file names and times only, never the links. A long error on the share card has a **Show more** button.
+
 Others can see when you share and how big the file is, not what it is. Videos up to 400 MB go up as they are; bigger ones are made smaller first. Expired links are refused on time, and the files are removed while Lumen is running. After **Stop all links**, a link can keep loading for about 5 minutes because of GitHub's cache. GitHub is not a file host, so keep sharing modest.
+
+## Quiet
+
+While Windows is in Do Not Disturb, presenting, or running a full screen game, Lumen shows no popups. Screenshots are still saved and copied. Turn this off with *Follow Do Not Disturb* under *Settings > More*, where the interface sounds have their own switch too.
 
 ## Keys
 
