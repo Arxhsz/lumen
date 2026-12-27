@@ -56,12 +56,12 @@ impl Tray {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(procedure),
                 hInstance: instance,
-                lpszClassName: w!("SnipTextTray"),
+                lpszClassName: w!("LumenTray"),
                 ..Default::default()
             };
             RegisterClassW(&class);
             let window = CreateWindowExW(
-                WINDOW_EX_STYLE(0), class.lpszClassName, w!("SnipText tray"), WS_POPUP, 0, 0, 0, 0,
+                WINDOW_EX_STYLE(0), class.lpszClassName, w!("Lumen tray"), WS_POPUP, 0, 0, 0, 0,
                 None, None, Some(instance), None,
             )?;
             let mut data = NOTIFYICONDATAW {

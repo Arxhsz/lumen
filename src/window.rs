@@ -13,15 +13,15 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{SetWindowTheme, MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const TEXT_READY: u32 = WM_APP + 1;
 const CARD: u32 = 0x141414;
 const WHITE: u32 = 0xFFFFFF;
 const TITLE: f32 = 40.0; // height of the title bar
-const GLYPHS: [&str; 5] = ["\u{E8C8}", "\u{E8B9}", "\u{E838}", "\u{E7A8}", "\u{E8A9}"]; // copy, picture, folder, crop, grid
-const BUTTONS: [&str; 5] = ["Copy text", "Copy image", "Folder", "New snip", "Open Lumen"];
+const GLYPHS: [&str; 6] = ["\u{E8C8}", "\u{E8B9}", "\u{E7A8}", "\u{E838}", "\u{E722}", "\u{E8A9}"]; // copy, picture, crop, folder, camera, grid
+const BUTTONS: [&str; 6] = ["Copy text", "Copy image", "Crop", "Folder", "New snip", "Open Lumen"];
 const EM_GETSEL: u32 = 0x00B0;
 
 struct State {
@@ -35,6 +35,9 @@ struct State {
     pressed: Option<usize>,
     done: Option<usize>, // button that last succeeded
     again: bool,
+    cropping: bool,
+    from: Option<(f32, f32)>, // where the crop box was started
+    to: (f32, f32),
 }
 
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
@@ -44,7 +47,7 @@ struct Layout {
     header: D2D_RECT_F,
     caption: [D2D_RECT_F; 3], // minimise, maximise, close
     picture: D2D_RECT_F,
-    buttons: [D2D_RECT_F; 5],
+    buttons: [D2D_RECT_F; 6],
     text: D2D_RECT_F,
 }
 
@@ -63,13 +66,43 @@ fn layout(window: HWND) -> Layout {
     let picture = rect(margin, header.bottom, inner, body * 0.56);
     let top = picture.bottom + 14.0 * scale;
     let gap = 8.0 * scale;
-    let each = (inner - 4.0 * gap) / 5.0;
+    let each = (inner - 5.0 * gap) / 6.0;
     let buttons = std::array::from_fn(|i| rect(margin + i as f32 * (each + gap), top, each, 36.0 * scale));
     let text = rect(margin, top + 50.0 * scale, inner, body * 0.44);
     Layout { scale, header, caption, picture, buttons, text }
 }
 
+/// Where the screenshot is drawn inside its card.
+fn placed(card: D2D_RECT_F, scale: f32, shot: &Shot) -> D2D_RECT_F {
+    let pad = 12.0 * scale;
+    let (room_w, room_h) = (card.right - card.left - 2.0 * pad, card.bottom - card.top - 2.0 * pad);
+    let fit = (room_w / shot.width as f32).min(room_h / shot.height as f32).min(1.0).max(0.0);
+    let (w, h) = (shot.width as f32 * fit, shot.height as f32 * fit);
+    rect(card.left + pad + (room_w - w) / 2.0, card.top + pad + (room_h - h) / 2.0, w, h)
+}
+
 impl State {
+    /// The boxed part of the picture, in its own pixels. `None` if too small.
+    fn cropped(&self, window: HWND) -> Option<Shot> {
+        let l = layout(window);
+        let area = placed(l.picture, l.scale, &self.shot);
+        let (from, to) = (self.from?, self.to);
+        let scale = self.shot.width as f32 / (area.right - area.left).max(1.0);
+        let x = |v: f32| ((v - area.left) * scale).clamp(0.0, self.shot.width as f32) as u32;
+        let y = |v: f32| ((v - area.top) * scale).clamp(0.0, self.shot.height as f32) as u32;
+        let (left, right) = (x(from.0.min(to.0)), x(from.0.max(to.0)));
+        let (top, bottom) = (y(from.1.min(to.1)), y(from.1.max(to.1)));
+        if right < left + 8 || bottom < top + 8 {
+            return None;
+        }
+        let row = self.shot.width as usize * 4;
+        let pixels = (top..bottom)
+            .flat_map(|line| &self.shot.pixels[line as usize * row + left as usize * 4..line as usize * row + right as usize * 4])
+            .copied()
+            .collect();
+        Some(Shot { width: right - left, height: bottom - top, pixels })
+    }
+
     fn paint(&mut self, window: HWND, dc: HDC) -> Result<()> {
         let mut client = RECT::default();
         unsafe { GetClientRect(window, &mut client)? };
@@ -103,11 +136,8 @@ impl State {
 
         painter.fill(l.picture, 8.0 * s, WHITE, 0.06)?;
         let pad = 12.0 * s;
-        let (room_w, room_h) = (l.picture.right - l.picture.left - 2.0 * pad, l.picture.bottom - l.picture.top - 2.0 * pad);
-        if room_w > 0.0 && room_h > 0.0 {
-            let fit = (room_w / self.shot.width as f32).min(room_h / self.shot.height as f32).min(1.0);
-            let (w, h) = (self.shot.width as f32 * fit, self.shot.height as f32 * fit);
-            let place = rect(l.picture.left + pad + (room_w - w) / 2.0, l.picture.top + pad + (room_h - h) / 2.0, w, h);
+        let place = placed(l.picture, s, &self.shot);
+        if l.picture.bottom - l.picture.top > 2.0 * pad {
             let size = D2D_SIZE_U { width: self.shot.width, height: self.shot.height };
             let properties = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
@@ -122,7 +152,16 @@ impl State {
             }
         }
 
-        let font = painter.font(13.0 * s, false)?;
+        if let Some(from) = self.from {
+            let (x, y) = (from.0.min(self.to.0), from.1.min(self.to.1));
+            let (w, h) = ((from.0 - self.to.0).abs(), (from.1 - self.to.1).abs());
+            painter.fill(rect(x, y, w, h), 0.0, WHITE, 0.18)?;
+            for edge in [rect(x, y, w, 2.0 * s), rect(x, y + h - 2.0 * s, w, 2.0 * s), rect(x, y, 2.0 * s, h), rect(x + w - 2.0 * s, y, 2.0 * s, h)] {
+                painter.fill(edge, 0.0, WHITE, 1.0)?;
+            }
+        }
+
+        let font = painter.font(12.5 * s, false)?;
         let glyphs = painter.icons(14.0 * s)?;
         for (i, area) in l.buttons.iter().enumerate() {
             let lit = if self.pressed == Some(i) { 2 } else if self.hover == Some(i) { 1 } else { 0 };
@@ -131,7 +170,7 @@ impl State {
             painter.fill(*area, 6.0 * s, WHITE, alpha)?;
             let done = self.done == Some(i);
             let glyph = if done { "\u{E73E}" } else { GLYPHS[i] };
-            let label = if done { "Copied" } else { BUTTONS[i] };
+            let label = if done { "Copied" } else if i == 2 && self.cropping { "Drag on it" } else { BUTTONS[i] };
             let left = D2D_RECT_F { left: area.left + 2.0 * s, right: area.left + 28.0 * s, ..*area };
             painter.text(glyph, left, &glyphs, true, ink, 1.0)?;
             painter.text(label, D2D_RECT_F { left: left.right, ..*area }, &font, false, ink, 1.0)?;
@@ -181,10 +220,11 @@ impl State {
                 self.done = copied.then_some(0);
             },
             1 => self.done = self.shot.copy(window).is_ok().then_some(1),
-            2 => {
+            2 => self.cropping = !self.cropping,
+            3 => {
                 let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", self.path)).spawn();
             }
-            3 => self.again = true,
+            4 => self.again = true,
             _ => {
                 // This window stays on top; step aside so Lumen is not hidden behind it.
                 unsafe {
@@ -259,6 +299,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_SIZE => state.arrange(window),
             WM_MOUSEMOVE => {
+                if state.from.is_some() {
+                    state.to = ((lparam.0 & 0xFFFF) as i16 as f32, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32);
+                    let _ = InvalidateRect(Some(window), None, false);
+                }
                 let now = button_at(window, lparam);
                 if now != state.hover {
                     state.hover = now;
@@ -272,6 +316,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 };
                 let _ = TrackMouseEvent(&mut track);
             }
+            // Alt+Tab or a prompt took the mouse: forget the half drawn box.
+            WM_CAPTURECHANGED => {
+                state.from = None;
+                let _ = InvalidateRect(Some(window), None, false);
+            }
             WM_MOUSELEAVE => {
                 state.hover = None;
                 state.pressed = None;
@@ -279,19 +328,38 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_LBUTTONDOWN => {
                 state.pressed = button_at(window, lparam);
+                let l = layout(window);
+                let area = placed(l.picture, l.scale, &state.shot);
+                let at = ((lparam.0 & 0xFFFF) as i16 as f32, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32);
+                if state.cropping && at.0 >= area.left && at.0 < area.right && at.1 >= area.top && at.1 < area.bottom {
+                    (state.from, state.to) = (Some(at), at);
+                    SetCapture(window);
+                }
                 let _ = InvalidateRect(Some(window), None, false);
             }
             WM_LBUTTONUP => {
                 let pressed = state.pressed.take();
+                if state.from.is_some() {
+                    let _ = ReleaseCapture();
+                    // The cut-out is saved as a new screenshot and takes this window's place.
+                    if let Some(shot) = state.cropped(window) {
+                        let saved = crate::image::new_path().and_then(|path| shot.save_png(&path).map(|()| path));
+                        if let (Ok(path), Ok(exe)) = (saved, std::env::current_exe()) {
+                            let _ = std::process::Command::new(exe).arg("--open").arg(path).spawn();
+                        }
+                        state.cropping = false;
+                    }
+                    state.from = None;
+                }
                 if let Some(button) = button_at(window, lparam).filter(|b| Some(*b) == pressed) {
                     match button {
-                        5 => {
+                        6 => {
                             let _ = ShowWindowAsync(window, SW_MINIMIZE);
                         }
-                        6 => {
+                        7 => {
                             let _ = ShowWindowAsync(window, if IsZoomed(window).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
                         }
-                        7 => close = true,
+                        8 => close = true,
                         _ => {
                             state.click(window, button);
                             close = state.again;
@@ -341,7 +409,7 @@ pub fn show(shot: Shot, path: String, fresh: bool) -> Result<bool> {
             hIcon: LoadIconW(Some(instance), logo)?,
             lpfnWndProc: Some(procedure),
             hInstance: instance,
-            lpszClassName: w!("SnipTextWindow"),
+            lpszClassName: w!("LumenWindow"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
@@ -385,7 +453,7 @@ pub fn show(shot: Shot, path: String, fresh: bool) -> Result<bool> {
         SetLayeredWindowAttributes(edit, COLORREF(0), 255, LWA_ALPHA)?;
         let _ = SetWindowTheme(edit, w!("DarkMode_Explorer"), None);
         let font = CreateFontW(
-            -(14.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            -(14.0 * s) as i32, 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"),
         );
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
@@ -419,6 +487,9 @@ pub fn show(shot: Shot, path: String, fresh: bool) -> Result<bool> {
                 pressed: None,
                 done: None,
                 again: false,
+                cropping: false,
+                from: None,
+                to: (0.0, 0.0),
             };
             state.arrange(window);
             *cell.borrow_mut() = Some(state);

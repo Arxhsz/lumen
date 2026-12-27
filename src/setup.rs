@@ -28,8 +28,8 @@ const HEIGHT: f32 = 640.0;
 /// (picture, title, lines). The pictures show made-up screenshots and clips.
 const PAGES: [(&[u8], &str, [&str; 3]); 6] = [
     (include_bytes!("../tutorial/screenshots.png"), "Screenshot", [
-        "Tap PrtScn, or Ctrl + Alt + S",
-        "Drag a box around what you want",
+        "Tap PrtScn and drag a box around what you want",
+        "Shift + PrtScn grabs the whole screen at once",
         "It saves, copies, and lands in Lumen",
     ]),
     (include_bytes!("../tutorial/words.png"), "Copy text", [
@@ -64,7 +64,7 @@ const BUTTON: f32 = 560.0;
 const LINK: f32 = 608.0;
 
 pub fn install_folder() -> Result<PathBuf> {
-    Ok(PathBuf::from(known_folder(&FOLDERID_Profile)?).join("SnipText"))
+    Ok(PathBuf::from(known_folder(&FOLDERID_Profile)?).join("Lumen"))
 }
 
 /// Every shortcut the installer makes: (folder, file name, arguments).
@@ -96,10 +96,78 @@ fn remove_old_shortcuts() -> Result<()> {
 
 fn stop_running_copies() {
     let others = format!("PID ne {}", std::process::id());
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", "sniptext.exe", "/FI", &others])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+    for program in ["lumen.exe", "sniptext.exe"] {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", program, "/FI", &others])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+/// Where the app kept its files when it was called SnipText.
+fn old_folder() -> Result<PathBuf> {
+    Ok(PathBuf::from(known_folder(&FOLDERID_Profile)?).join("SnipText"))
+}
+
+/// Brings the settings and lists over from the old name and, if videos were
+/// still going to the usual folder, renames that and the clips beside it.
+fn move_from_old_name(folder: &std::path::Path) -> Result<()> {
+    let old = old_folder()?;
+    if !old.exists() {
+        return Ok(());
+    }
+    for name in ["settings.txt", "names.txt", "words.txt", "shares.txt", "snipping-before.txt", "pending", "source"] {
+        let (from, to) = (old.join(name), folder.join(name));
+        if from.exists() && !to.exists() {
+            std::fs::rename(from, to).map_err(failed)?;
+        }
+    }
+    move_videos(folder);
+    for name in ["sniptext.exe", "listener.log", "record.log", "logo.ico"] {
+        // A program that was just stopped can stay locked for a moment.
+        for _ in 0..10 {
+            if !old.join(name).exists() || std::fs::remove_file(old.join(name)).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    let _ = std::fs::remove_dir(old); // only if nothing else is in it
+    Ok(())
+}
+
+/// Both folders move or neither does; a file in use just leaves them be.
+fn move_videos(folder: &std::path::Path) {
+    let Ok(videos) = known_folder(&FOLDERID_Videos) else { return };
+    let settings = folder.join("settings.txt");
+    let Ok(text) = std::fs::read_to_string(&settings) else { return };
+    let before = [format!("{videos}\\SnipText"), format!("{videos}\\SnipText Clips")];
+    let after = [format!("{videos}\\Lumen"), format!("{videos}\\Lumen Clips")];
+    if !text.lines().any(|line| line.trim() == format!("videos={}", before[0])) {
+        return; // a folder of the user's own choosing stays where it is
+    }
+    let exists = |path: &str| std::path::Path::new(path).exists();
+    if after.iter().any(|path| exists(path)) {
+        return;
+    }
+    if exists(&before[0]) && std::fs::rename(&before[0], &after[0]).is_err() {
+        return;
+    }
+    if exists(&before[1]) && std::fs::rename(&before[1], &after[1]).is_err() {
+        let _ = std::fs::rename(&after[0], &before[0]);
+        return;
+    }
+    let _ = std::fs::write(&settings, text.replace(&format!("videos={}", before[0]), &format!("videos={}", after[0])));
+    // Nicknames and shared links are filed by where the file is.
+    for name in ["names.txt", "shares.txt"] {
+        let file = folder.join(name);
+        if let Ok(mut list) = std::fs::read_to_string(&file) {
+            for (from, to) in before.iter().zip(&after) {
+                list = list.replace(&format!("{from}\\"), &format!("{to}\\"));
+            }
+            let _ = std::fs::write(&file, list);
+        }
+    }
 }
 
 fn failed(error: std::io::Error) -> windows::core::Error {
@@ -109,7 +177,7 @@ fn failed(error: std::io::Error) -> windows::core::Error {
 /// A shortcut to the installed program.
 pub fn make_shortcut(link: &std::path::Path, arguments: &str) -> Result<()> {
     let folder = install_folder()?;
-    let program = folder.join("sniptext.exe");
+    let program = folder.join("lumen.exe");
     unsafe {
         let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         shortcut.SetPath(&HSTRING::from(program.as_os_str()))?;
@@ -158,10 +226,11 @@ fn restore_snipping(folder: &std::path::Path) {
 
 fn install() -> Result<()> {
     let folder = install_folder()?;
-    let program = folder.join("sniptext.exe");
-    let upgrade = program.exists();
+    let program = folder.join("lumen.exe");
+    let upgrade = program.exists() || old_folder()?.join("sniptext.exe").exists();
     stop_running_copies();
     std::fs::create_dir_all(&folder).map_err(failed)?;
+    move_from_old_name(&folder)?;
     remember_snipping(&folder, upgrade)?;
     let this = std::env::current_exe().map_err(failed)?;
     if this != program {
@@ -209,7 +278,7 @@ fn uninstall() -> Result<()> {
     let _ = std::fs::remove_dir_all(folder.join("pending")); // recordings never answered
     let _ = std::fs::remove_file(folder.join("settings.txt"));
     std::thread::sleep(std::time::Duration::from_millis(300));
-    let program = folder.join("sniptext.exe");
+    let program = folder.join("lumen.exe");
     if program.exists() {
         std::fs::remove_file(program).map_err(failed)?;
     }
@@ -439,7 +508,7 @@ pub fn show(tutorial: bool) -> Result<()> {
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
-            lpszClassName: w!("SnipTextSetup"),
+            lpszClassName: w!("LumenSetupWindow"),
             hIcon: LoadIconW(Some(instance), icon)?,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
@@ -452,7 +521,7 @@ pub fn show(tutorial: bool) -> Result<()> {
             *cell.borrow_mut() = Some(State {
                 painter: Painter::new(true)?,
                 scale: s,
-                installed: install_folder()?.join("sniptext.exe").exists(),
+                installed: install_folder()?.join("lumen.exe").exists(),
                 finished: false,
                 page: tutorial.then_some(0),
                 turned: std::time::Instant::now(),

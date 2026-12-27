@@ -13,7 +13,7 @@ Needs Rust and the Visual Studio C++ build tools.
 
     cargo build --release
 
-Run `target\release\sniptext.exe` under a file name containing "setup" (for example `LumenSetup.exe`) to install.
+Run `target\release\lumen.exe` under a file name containing "setup" (for example `LumenSetup.exe`) to install.
 
 Made by Arxhsz.
 
@@ -21,11 +21,16 @@ Made by Arxhsz.
 
 Videos carry what the PC plays and the microphone, mixed. Choose Off, PC, Mic or Both in Settings.
 
+## Screenshots
+
+PrtScn: drag a box. Shift + PrtScn: the whole screen, without any overlay.
+Ctrl + PrtScn: copy the text in a box. Click a screenshot to **Crop** it.
+
 ## Clipping
 
 Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last 3
 minutes of the screen and sound in memory (nothing is written to disk) and the
-clip key (F8 unless you change it) saves it.
+clip key (F8 unless you change it; you can have up to three) saves it.
 
 - **Let me choose**: a window opens to trim from 5 seconds to 3 minutes.
 - **Save right away**: the chosen length is saved at once.
@@ -39,7 +44,7 @@ whole clip. Kill clips are always 30 seconds and are marked **Kill**.
 
 Clips are listed under *Clips*, where they can be trimmed again, renamed, given
 a nickname, and shared like videos. Expect up to about
-400 MB of memory while clipping.
+600 MB of memory while clipping a busy game.
 
 ## Sharing
 
@@ -57,4 +62,4 @@ Others can see when you share and how big the file is, not what it is. Expired c
 
     cargo build --release
 
-Copy `target/release/sniptext.exe` to `LumenSetup.exe` and run it to install.
+Copy `target/release/lumen.exe` to `LumenSetup.exe` and run it to install.

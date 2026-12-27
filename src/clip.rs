@@ -4,6 +4,7 @@
 //! The picture is held as short, separately finished MP4 pieces in memory, so
 //! saving only has to join them; nothing is encoded twice and nothing touches
 //! the disk until then. Sound is kept as plain samples and encoded on saving.
+use crate::gpu::Source;
 use crate::image::Shot;
 use crate::record::{new_path, Video};
 use crate::sound::Sound;
@@ -11,12 +12,12 @@ use crate::{config, gpu, hud, log};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{w, Result, HSTRING, PCWSTR, PWSTR};
+use windows::core::{BOOL, w, Result, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, IStream, COINIT_MULTITHREADED, STREAM_SEEK_END, STREAM_SEEK_SET};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -34,12 +35,11 @@ pub const LENGTHS: [u32; 6] = [5, 15, 30, 60, 120, 180];
 pub const LABELS: [&str; 6] = ["5s", "15s", "30s", "1m", "2m", "3m"];
 const KEEP: i64 = 180 * 10_000_000; // the longest a clip can be
 const PIECE: i64 = 40_000_000; // 4 s in 100 ns units
-const MBPS: u32 = 16; // enough for a clip, and about 60 MB of memory for 30 s
 const STOP: PCWSTR = w!("LumenClipStop");
 const RUNNING: PCWSTR = w!("LumenClipper");
 
 static WANTED: AtomicBool = AtomicBool::new(false);
-static KEY: AtomicU32 = AtomicU32::new(0); // key code | modifiers << 16
+static KEYS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new()); // key code, modifiers
 
 /// Games watched for kills, by the name of their program.
 const GAMES: [&str; 15] = [
@@ -61,8 +61,7 @@ const GAMES: [&str; 15] = [
 ];
 const WORDS: &str = "# One phrase per line. A kill clip is saved when a new one shows up in a game.\r\n\
 # Add a game with a line like:  game=mygame.exe\r\n\
-you eliminated\r\nyou killed\r\nyou knocked\r\nyou downed\r\nknocked out\r\nenemy down\r\n\
-enemy eliminated\r\nenemy killed\r\nkill confirmed\r\ndouble kill\r\ntriple kill\r\n+1 kill\r\n";
+you eliminated\r\n^eliminated \r\nyou killed\r\n^killed \r\nyou knocked\r\nknocked down\r\nknocked out\r\nyou downed\r\nenemy down\r\nenemy downed\r\nenemy eliminated\r\nenemy killed\r\nenemy slain\r\nyou have slain\r\nyou slew\r\nyou finished\r\nkill confirmed\r\ndouble kill\r\ntriple kill\r\nquad kill\r\nquadra kill\r\npenta kill\r\nmulti kill\r\nkilling spree\r\n+1 kill\r\n+100 kill\r\nheadshot kill\r\nelimination confirmed\r\n";
 const KILL: i64 = 30 * 10_000_000; // a kill clip is always this long
 
 /// What the chosen key is called, as printed on the keyboard.
@@ -86,6 +85,17 @@ pub fn modifier_names(mods: u32) -> String {
 pub fn held_modifiers() -> u32 {
     let down = |key: i32| unsafe { GetAsyncKeyState(key) < 0 };
     u32::from(down(VK_CONTROL.0 as i32)) | u32::from(down(VK_MENU.0 as i32)) << 1 | u32::from(down(VK_SHIFT.0 as i32)) << 2
+}
+
+fn listen_for(keys: &[(u32, u32)]) {
+    if let Ok(mut held) = KEYS.lock() {
+        *held = keys.to_vec();
+    }
+}
+
+/// True while a clipper is running.
+pub fn is_running() -> bool {
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, RUNNING).map(|m| CloseHandle(m)).is_ok() }
 }
 
 /// Asks a running clipper to stop, and waits a moment for it to.
@@ -120,7 +130,7 @@ fn triggers() -> (Vec<String>, Vec<String>) {
     let text = words_file().ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| WORDS.into());
     let mut games: Vec<String> = GAMES.iter().map(|g| g.to_string()).collect();
     let mut words = Vec::new();
-    for line in text.lines().map(|l| l.trim().to_lowercase()) {
+    for line in text.lines().map(|l| l.trim_start().to_lowercase()) {
         if let Some(game) = line.strip_prefix("game=") {
             games.push(game.trim().to_string());
         } else if !line.is_empty() && !line.starts_with('#') {
@@ -211,9 +221,12 @@ pub fn run() -> Result<()> {
         let keyboard = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: window };
         RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32)?;
 
+        // Said once per start. The fresh starts clipping makes on its own
+        // (a screen change, new settings) are not news.
+        let started = announce();
         let mut failures = 0;
         while WaitForSingleObject(stop, 0) != WAIT_OBJECT_0 {
-            match session(stop) {
+            match session(stop, &started) {
                 Ok(()) => failures = 0,
                 // A screen that went to sleep or a driver restart: start again shortly.
                 Err(error) => {
@@ -232,6 +245,25 @@ pub fn run() -> Result<()> {
     }
 }
 
+/// "Clipping is starting", then "Clipping started" once told it has.
+fn announce() -> SyncSender<()> {
+    let (send, receive) = sync_channel(1);
+    std::thread::spawn(move || {
+        let starting = hud::notice("Clipping is starting", "One moment").ok();
+        let up = receive.recv_timeout(Duration::from_secs(20)).is_ok();
+        drop(starting);
+        if !up {
+            return; // the trouble is reported by whoever is trying
+        }
+        let key = config::load().ok().and_then(|s| s.clip_keys.first().map(|k| key_name(k.0, k.1)));
+        let detail = format!("Press {} to keep what just happened", key.unwrap_or_else(|| "F8".into()));
+        if let Ok(notice) = hud::notice("Clipping started", &detail) {
+            notice.linger(Duration::from_secs(3));
+        }
+    });
+    send
+}
+
 /// The screen with the window in front, and its rectangle.
 fn front_screen() -> (HMONITOR, RECT) {
     unsafe {
@@ -239,6 +271,59 @@ fn front_screen() -> (HMONITOR, RECT) {
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(monitor, &mut info);
         (monitor, info.rcMonitor)
+    }
+}
+
+/// The largest screen's size: every picture is fitted into this, so moving to
+/// another window never changes the video.
+fn canvas() -> (u32, u32) {
+    unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, to: LPARAM) -> BOOL {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let best = &mut *(to.0 as *mut (i32, i32));
+            let area = info.rcMonitor;
+            let (w, h) = (area.right - area.left, area.bottom - area.top);
+            if w * h > best.0 * best.1 {
+                *best = (w, h);
+            }
+        }
+        true.into()
+    }
+    let mut best = (0i32, 0i32);
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut best as *mut _ as isize));
+    }
+    let (w, h) = if best.0 == 0 { (1920, 1080) } else { best };
+    ((w.min(4096) & !1) as u32, (h.min(2304) & !1) as u32)
+}
+
+/// The window being used. A full screen one is recorded as its screen, which
+/// games handle best. `None` for the desktop, the taskbar and Lumen itself.
+fn focused() -> Option<Source> {
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_invalid() || !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+            return None;
+        }
+        let mut class = [0u16; 64];
+        let length = GetClassNameW(window, &mut class) as usize;
+        let class = String::from_utf16_lossy(&class[..length]);
+        if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow"].contains(&class.as_str()) {
+            return None;
+        }
+        let (program, full) = front_program();
+        if program == "lumen.exe" {
+            return None;
+        }
+        let mut area = RECT::default();
+        let _ = GetWindowRect(window, &mut area);
+        if full {
+            Some(Source::Screen(front_screen().0))
+        } else if area.right - area.left < 300 || area.bottom - area.top < 200 {
+            None
+        } else {
+            Some(Source::Window(window))
+        }
     }
 }
 
@@ -273,11 +358,12 @@ fn reader(words: Vec<String>, kills: std::sync::mpsc::Sender<()>) -> SyncSender<
         // What was on screen last time, so a message that stays is counted once.
         let mut before: Vec<String> = Vec::new();
         for picture in pictures {
-            let text = picture.read_text().unwrap_or_default().to_lowercase();
+            let text = picture.read_text_within(picture.width.max(picture.height) + 40).unwrap_or_default().to_lowercase();
             let now: Vec<String> =
                 text
                 .lines()
-                .filter(|l| words.iter().any(|w| l.contains(w.as_str())))
+                // "^" means the line has to begin with the phrase.
+                .filter(|l| words.iter().any(|w| w.strip_prefix('^').map_or_else(|| l.contains(w.as_str()), |w| l.trim_start().starts_with(w))))
                 // Being eliminated is not a kill.
                 .filter(|l| !["eliminated by", "you were", "eliminated you"].iter().any(|own| l.contains(own)))
                 .map(str::to_string)
@@ -293,19 +379,28 @@ fn reader(words: Vec<String>, kills: std::sync::mpsc::Sender<()>) -> SyncSender<
 
 /// Keeps clipping until told to stop or something changes that needs a fresh
 /// start (another screen, new settings).
-fn session(stop: HANDLE) -> Result<()> {
+fn session(stop: HANDLE, announced: &SyncSender<()>) -> Result<()> {
     let mut settings = config::load()?;
-    KEY.store(settings.clip_vk | settings.clip_mods << 16, Ordering::Relaxed);
-    let (monitor, screen) = front_screen();
-    let width = ((screen.right - screen.left).min(4096) & !1) as u32;
-    let height = ((screen.bottom - screen.top).min(2304) & !1) as u32;
+    listen_for(&settings.clip_keys);
+    let monitor = front_screen().0;
+    let (width, height) = canvas();
     let fps = settings.fps;
 
     let (stream, bytes) = memory()?;
-    let mut card = gpu::Gpu::new(monitor, "", width, height, fps, MBPS, false, false, Some(&bytes))?;
+    // The same codec and quality as recordings, from the General settings.
+    let (mbps, hevc) = (settings.mbps, settings.hevc);
+    let mut card = gpu::Gpu::new(monitor, "", width, height, fps, mbps, hevc, false, Some(&bytes))?;
     let (mut current, mut current_start) = (stream, 0i64);
+    let mut watching = Source::Screen(monitor);
+    let mut candidate = focused();
+    if let Some(source) = candidate {
+        if card.watch(source).is_ok() {
+            watching = source;
+        }
+    }
+    let mut aimed = Instant::now(); // when focus was last looked at
     let mut pieces: VecDeque<Piece> = VecDeque::new();
-    let mut sounds: VecDeque<(i64, Vec<i16>)> = VecDeque::new();
+    let mut sounds: VecDeque<Heard> = VecDeque::new();
     let heard = settings.sound; // a change of this begins a new session
     let open_sound = move || Sound::open(heard & 1 != 0, heard & 2 != 0);
     let mut sound = open_sound();
@@ -325,10 +420,11 @@ fn session(stop: HANDLE) -> Result<()> {
     let mut looked = Instant::now();
     let mut kill_save: Option<(Instant, Instant)> = None; // when to save, and the first kill
     let mut stamp = settings_stamp();
+    let mut previous = 0i64;
     let mut quiet_until = Instant::now(); // no new kill clips before this
-    let mut elsewhere = 0; // checks in a row with a full screen program on another screen
     WANTED.store(false, Ordering::Relaxed);
 
+    let _ = announced.try_send(()); // the screen is being watched
     let timer = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)? };
     let result = loop {
         let mut message = MSG::default();
@@ -341,12 +437,41 @@ fn session(stop: HANDLE) -> Result<()> {
             }
         }
         let now = (started.elapsed().as_nanos() / 100) as i64;
+        // The PC slept (or froze): begin again rather than fill hours of nothing.
+        if now - previous > 50_000_000 {
+            break Ok(());
+        }
+        previous = now;
+        // Follow the focused window, once it has stayed focused for a moment.
+        if aimed.elapsed() >= Duration::from_millis(400) {
+            aimed = Instant::now();
+            let now_focused = focused();
+            let gone = matches!(watching, Source::Window(w) if unsafe { !IsWindow(Some(w)).as_bool() || IsIconic(w).as_bool() });
+            let next_source = match now_focused {
+                Some(source) if now_focused == candidate => Some(source),
+                None if gone => Some(Source::Screen(front_screen().0)),
+                _ => None,
+            };
+            candidate = now_focused;
+            if let Some(source) = next_source.filter(|s| *s != watching) {
+                // Some windows refuse to be captured: take their screen instead.
+                match card.watch(source).or_else(|_| card.watch(Source::Screen(front_screen().0))) {
+                    Ok(()) => watching = source,
+                    Err(error) => break Err(error),
+                }
+            }
+        }
         if let Err(error) = card.picture(now - current_start, 10_000_000 / fps as i64) {
             break Err(error);
         }
         if let Some(sound) = sound.as_mut().filter(|s| s.working()) {
-            if let Some((pcm, time, _)) = sound.mix(now - 1_500_000) {
-                sounds.push_back((time, pcm));
+            if let Some((pc, mic, time, _)) = sound.apart(now - 1_500_000) {
+                // The two stay apart only if both are being listened to.
+                sounds.push_back(match heard {
+                    3 => (time, pc, mic),
+                    2 => (time, mic, Vec::new()),
+                    _ => (time, pc, Vec::new()),
+                });
             }
         }
 
@@ -366,7 +491,7 @@ fn session(stop: HANDLE) -> Result<()> {
             std::thread::spawn(move || {
                 let manager = manager;
                 let made = memory().and_then(|(stream, bytes)| {
-                    let (video, _) = Video::create("", width, height, fps, MBPS, false, false, Some(&manager.0), Some(&bytes))?;
+                    let (video, _) = Video::create("", width, height, fps, mbps, hevc, false, Some(&manager.0), Some(&bytes))?;
                     Ok((video, stream))
                 });
                 let _ = send.send(Move(made));
@@ -422,27 +547,18 @@ fn session(stop: HANDLE) -> Result<()> {
 
         if checked.elapsed() >= Duration::from_secs(2) {
             checked = Instant::now();
-            // Alt-tabbing must not move the recording, which empties the memory:
-            // a listed game moves it at once, anything else only after it has
-            // filled the other screen for a while.
-            let (program, full) = front_program();
-            let away = front_screen().0 != monitor;
-            let own = program == "explorer.exe" || program == "sniptext.exe";
-            elsewhere = if away && full && !own { elsewhere + 1 } else { 0 };
-            let moved = away && (games.contains(&program) || elsewhere >= 5);
-            let (front, current_screen) = front_screen();
-            let resized = front == monitor && current_screen != screen;
-            if moved || resized {
+            // A bigger screen was plugged in or one was taken away.
+            if canvas() != (width, height) {
                 break Ok(());
             }
             if settings_stamp() != stamp {
                 stamp = settings_stamp();
                 let new = config::load()?;
-                if (new.fps, new.sound, new.auto_kill) != (settings.fps, settings.sound, settings.auto_kill) {
+                if (new.fps, new.mbps, new.hevc, new.sound, new.auto_kill) != (settings.fps, mbps, hevc, settings.sound, settings.auto_kill) {
                     break Ok(());
                 }
                 // The key and lengths change without losing what is held.
-                KEY.store(new.clip_vk | new.clip_mods << 16, Ordering::Relaxed);
+                listen_for(&new.clip_keys);
                 settings = new;
             }
             if sound.as_ref().is_some_and(Sound::changed) {
@@ -453,11 +569,11 @@ fn session(stop: HANDLE) -> Result<()> {
                 }
             }
         }
-        if let Some(pictures) = pictures.as_ref().filter(|_| looked.elapsed() >= Duration::from_millis(1000)) {
+        if let Some(pictures) = pictures.as_ref().filter(|_| looked.elapsed() >= Duration::from_millis(1200)) {
             looked = Instant::now();
             if any_game || games.contains(&front_program().0) {
-                // The lower middle of the screen, where games announce kills.
-                if let Ok(shot) = card.crop(0.25, 0.55, 0.75, 0.88) {
+                // The whole screen: every game puts its messages somewhere else.
+                if let Ok(shot) = card.crop(0.0, 0.0, 1.0, 1.0) {
                     let _ = pictures.try_send(shot);
                 }
             }
@@ -489,8 +605,12 @@ fn settings_stamp() -> Option<std::time::SystemTime> {
 
 type Part = (Arc<Vec<u8>>, i64, i64); // video, start and end
 
+/// When, then what was heard: everything in the first, unless the PC and the
+/// microphone are both on, when they are the first and second.
+type Heard = (i64, Vec<i16>, Vec<i16>);
+
 /// Writes what is held as one video, on its own thread so clipping carries on.
-fn save(pieces: &VecDeque<Piece>, sounds: &VecDeque<(i64, Vec<i16>)>, now: i64, settings: &config::Settings, by_kill: bool) {
+fn save(pieces: &VecDeque<Piece>, sounds: &VecDeque<Heard>, now: i64, settings: &config::Settings, by_kill: bool) {
     let ask = !by_kill && !settings.clip_auto;
     let wanted = if by_kill {
         KILL
@@ -505,7 +625,7 @@ fn save(pieces: &VecDeque<Piece>, sounds: &VecDeque<(i64, Vec<i16>)>, now: i64, 
         .map(|p| (p.bytes.clone(), p.start, p.end))
         .collect();
     let (Some(begin), Some(end)) = (parts.first().map(|p| p.1), parts.last().map(|p| p.2)) else { return };
-    let sounds: Vec<(i64, Vec<i16>)> = sounds.iter().filter(|s| s.0 >= begin).cloned().collect();
+    let sounds: Vec<Heard> = sounds.iter().filter(|s| s.0 >= begin).cloned().collect();
     let clips = settings.clips();
     std::thread::spawn(move || {
         unsafe {
@@ -522,7 +642,7 @@ fn save(pieces: &VecDeque<Piece>, sounds: &VecDeque<(i64, Vec<i16>)>, now: i64, 
                 // Cut off the start, which only came along with its piece.
                 let whole = format!("{path}.whole.mp4");
                 join(&parts, &sounds, &whole)?;
-                let cut = crate::trim::cut(&whole, &path, extra, i64::MAX);
+                let cut = crate::trim::cut(&whole, &path, extra, i64::MAX, None);
                 let _ = std::fs::remove_file(&whole);
                 cut?;
             }
@@ -569,7 +689,7 @@ pub fn pending() -> Result<String> {
 }
 
 /// Joins finished pieces into one MP4 without encoding the picture again.
-fn join(parts: &[Part], sounds: &[(i64, Vec<i16>)], path: &str) -> Result<()> {
+fn join(parts: &[Part], sounds: &[Heard], path: &str) -> Result<()> {
     let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     unsafe {
         let open = |bytes: &[u8]| -> Result<IMFSourceReader> {
@@ -587,7 +707,15 @@ fn join(parts: &[Part], sounds: &[(i64, Vec<i16>)], path: &str) -> Result<()> {
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &options)?;
         let picture = writer.AddStream(&kind)?;
         writer.SetInputMediaType(picture, &kind, None)?;
-        let audio = if sounds.is_empty() { None } else { Some(crate::record::add_sound(&writer)?) };
+        // With both, three tracks: the mix (what players play), then the PC and
+        // the microphone alone, so either can be left out later.
+        let apart = sounds.iter().any(|s| !s.2.is_empty());
+        let mut tracks = Vec::new();
+        use crate::record::{add_sound, MIC_ONLY, MIXED, PC_ONLY};
+        let kinds: &[u32] = if sounds.is_empty() { &[] } else if apart { &[MIXED, PC_ONLY, MIC_ONLY] } else { &[MIXED] };
+        for &kind in kinds {
+            tracks.push(add_sound(&writer, kind)?);
+        }
         writer.BeginWriting()?;
 
         let begin = parts[0].1;
@@ -615,10 +743,11 @@ fn join(parts: &[Part], sounds: &[(i64, Vec<i16>)], path: &str) -> Result<()> {
                     break;
                 }
             }
-            if let Some(audio) = audio {
-                while let Some((time, pcm)) = heard.next_if(|s| s.0 < *end) {
-                    let length = pcm.len() as i64 / 2 * 10_000_000 / crate::sound::RATE as i64;
-                    writer.WriteSample(audio, &crate::record::sound_sample(pcm, time - begin, length)?)?;
+            while let Some((time, first, second)) = heard.next_if(|s| s.0 < *end) {
+                let length = first.len() as i64 / 2 * 10_000_000 / crate::sound::RATE as i64;
+                let mix = crate::sound::add(first, second);
+                for (track, pcm) in tracks.iter().zip([&mix, first, second]) {
+                    writer.WriteSample(*track, &crate::record::sound_sample(pcm, time - begin, length)?)?;
                 }
             }
         }
@@ -628,7 +757,7 @@ fn join(parts: &[Part], sounds: &[(i64, Vec<i16>)], path: &str) -> Result<()> {
 
 /// True if the message was the save key going down.
 fn is_save_key(lparam: LPARAM) -> bool {
-    static HELD: AtomicBool = AtomicBool::new(false);
+    static HELD: AtomicU32 = AtomicU32::new(0);
     let mut input = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     let read = unsafe {
@@ -641,16 +770,17 @@ fn is_save_key(lparam: LPARAM) -> bool {
         return false;
     }
     let keyboard = unsafe { input.data.keyboard };
-    let chosen = KEY.load(Ordering::Relaxed);
-    if u32::from(keyboard.VKey) != chosen & 0xFFFF {
+    let vk = u32::from(keyboard.VKey);
+    if keyboard.Flags & 1 != 0 {
+        let _ = HELD.compare_exchange(vk, 0, Ordering::Relaxed, Ordering::Relaxed);
         return false;
     }
-    let released = keyboard.Flags & 1 != 0;
-    // Holding the key down must save only once.
-    let repeat = HELD.swap(!released, Ordering::Relaxed);
+    let Ok(keys) = KEYS.lock() else { return false };
     // Keys asked for must be down; others (a game's sprint, say) do not matter.
-    let wanted = chosen >> 16;
-    !released && !repeat && held_modifiers() & wanted == wanted
+    let held = held_modifiers();
+    let hit = keys.iter().any(|&(key, mods)| key == vk && held & mods == mods);
+    // Holding the key down must save only once.
+    hit && HELD.swap(vk, Ordering::Relaxed) != vk
 }
 
 unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

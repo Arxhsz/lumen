@@ -225,6 +225,32 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     handled.unwrap_or_else(|| DefWindowProcW(window, message, wparam, lparam))
 }
 
+/// The whole of the screen the mouse is on, without any overlay.
+pub fn whole() -> Result<Shot> {
+    unsafe {
+        let mut at = POINT::default();
+        GetCursorPos(&mut at)?;
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut info).ok()?;
+        let area = info.rcMonitor;
+        // The last screenshot's card is about to be replaced; keep it out of this one.
+        if let Ok(card) = FindWindowW(w!("STATIC"), w!("Lumen shot")) {
+            let _ = ShowWindowAsync(card, SW_HIDE);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+        }
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        let mut picture = Dib::new(width, height)?;
+        let desktop = GetDC(None);
+        let copied = BitBlt(picture.dc, 0, 0, width, height, Some(desktop), area.left, area.top, SRCCOPY | CAPTUREBLT);
+        ReleaseDC(None, desktop);
+        copied?;
+        let mut pixels = picture.pixels().to_vec();
+        pixels.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        Ok(Shot { width: width as u32, height: height as u32, pixels })
+    }
+}
+
 /// The dragged area of the screen, or `None` if cancelled.
 pub fn select(label: &'static str) -> Result<Option<Shot>> {
     unsafe {
@@ -269,13 +295,13 @@ pub fn select(label: &'static str) -> Result<Option<Shot>> {
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
-            lpszClassName: w!("SnipTextOverlay"),
+            lpszClassName: w!("LumenOverlay"),
             hCursor: LoadCursorW(None, IDC_CROSS)?,
             ..Default::default()
         };
         RegisterClassW(&class);
         let window = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, class.lpszClassName, w!("SnipText"), WS_POPUP,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, class.lpszClassName, w!("Lumen"), WS_POPUP,
             x, y, width, height, None, None, Some(instance), None,
         )?;
         SetLayeredWindowAttributes(window, COLORREF(0), 0, LWA_ALPHA)?;

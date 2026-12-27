@@ -169,7 +169,8 @@ enum Action {
     Clip,
     ClipSeconds(u32),
     ClipAuto(bool),
-    BindKey,
+    BindKey(usize),
+    RemoveKey(usize),
     Tab(usize),
     CancelBind,
     Trim(usize),
@@ -199,14 +200,14 @@ struct State {
     drag: Option<Drag>,
     bubble: Bubble,
     last: Instant, // the previous animation step
-    sharing: Option<(usize, Instant)>, // share clicked once
     editing: Option<(String, String)>, // file being named, and the text
     tab: usize, // which half of Settings
-    binding: bool, // waiting for the new clip key
+    binding: Option<usize>, // which clip key is being chosen
     anim: [f32; 11],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
+    shine: Instant, // the logo glints every few seconds
 }
 
 const MODES: [(&str, bool); 2] = [("Let me choose", false), ("Save right away", true)];
@@ -365,7 +366,6 @@ impl State {
             self.settings = settings;
         }
         self.armed = None;
-        self.sharing = None;
         self.items = match self.page {
             0 => find(&self.settings.pictures, "png"),
             1 => find(&self.settings.videos, "mp4"),
@@ -492,6 +492,19 @@ impl State {
         self.reload();
     }
 
+    /// The button after the clip keys: add one, or the cross while choosing.
+    fn add_key() -> D2D_RECT_F {
+        rect(WIDTH - 38.0 - 56.0, row_at(3) + 10.0, 56.0, 32.0)
+    }
+
+    /// One pill per clip key, and one for a key being added.
+    fn key_pills(&self) -> Vec<D2D_RECT_F> {
+        let keys = self.settings.clip_keys.len();
+        let count = keys.max(self.binding.map_or(0, |slot| slot + 1));
+        let right = Self::add_key().left - 6.0;
+        (0..count).map(|i| rect(right - (count - i) as f32 * 118.0 + 6.0, row_at(3) + 10.0, 112.0, 32.0)).collect()
+    }
+
     /// The two ways the clip key can work.
     fn modes() -> impl Iterator<Item = D2D_RECT_F> {
         let y = row_at(1) + (ROW_HEIGHT - 28.0) / 2.0;
@@ -567,10 +580,18 @@ impl State {
             areas.push((Action::Clip, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
             areas.extend(MODES.iter().zip(Self::modes()).map(|(m, a)| (Action::ClipAuto(m.1), a)));
             areas.extend(clip::LENGTHS.iter().zip(Self::segments(2, 6)).map(|(&v, a)| (Action::ClipSeconds(v), a)));
-            if self.binding {
-                areas.push((Action::CancelBind, rect(WIDTH - 228.0, row_at(3) + 10.0, 32.0, 32.0)));
+            let pills = self.key_pills();
+            for (i, pill) in pills.iter().enumerate() {
+                if self.binding.is_none() && pills.len() > 1 {
+                    areas.push((Action::RemoveKey(i), rect(pill.right - 26.0, pill.top, 26.0, 32.0)));
+                }
+                areas.push((Action::BindKey(i), *pill));
             }
-            areas.push((Action::BindKey, rect(WIDTH - 188.0, row_at(3) + 10.0, 150.0, 32.0)));
+            if self.binding.is_some() {
+                areas.push((Action::CancelBind, Self::add_key()));
+            } else if pills.len() < 3 {
+                areas.push((Action::BindKey(pills.len()), Self::add_key()));
+            }
             areas.push((Action::AutoKill, rect(WIDTH - 80.0, row_at(4) + 15.0, 42.0, 22.0)));
             areas.push((Action::EditWords, rect(WIDTH - 132.0, row_at(5) + 10.0, 94.0, 32.0)));
             areas.extend((0..4).zip(Self::segments(6, 4)).map(|(v, a)| (Action::Sound(v), a)));
@@ -637,10 +658,6 @@ impl State {
                 *value = if gap.abs() > 0.01 { *value + gap * ease(20.0) } else { goal };
                 moving = true;
             }
-        }
-        if self.sharing.is_some_and(|(_, at)| at.elapsed().as_secs() >= 4) {
-            self.sharing = None;
-            moving = true;
         }
         // Dragging past the top or bottom scrolls the list.
         if let Some((x, y)) = self.drag.as_ref().filter(|d| d.moved).map(|d| (d.to.0, d.pointer)) {
@@ -757,24 +774,11 @@ impl State {
                         painter.text(glyph, at(b), &icons, true, WHITE, visibility)?;
                     }
                 }
-                // Share asks too: the second click uploads.
-                let asking = self.sharing.is_some_and(|(n, _)| n == i);
-                let seen = if asking { 1.0 } else { visibility };
-                if seen > 0.01 {
+                if visibility > 0.01 {
                     let b = self.share_button(a);
-                    painter.fill(at(b), 8.0 * s, 0x000000, 0.65 * seen)?;
-                    let lit = if asking { 1.0 } else { 0.08 + 0.18 * glow(Action::Share(i)) };
-                    painter.fill(at(b), 8.0 * s, WHITE, lit * seen)?;
-                    painter.text("\u{E72D}", at(b), &icons, true, if asking { 0x000000 } else { WHITE }, seen)?;
-                    if asking {
-                        let note = if self.page == 0 {
-                            rect(a.left + 8.0, b.bottom + 6.0, a.right - a.left - 16.0, 30.0)
-                        } else {
-                            rect(b.left - 216.0, b.top, 210.0, b.bottom - b.top)
-                        };
-                        painter.fill(at(note), 8.0 * s, 0x000000, 0.9)?;
-                        painter.text("Click again to make a link", at(note), &small, true, WHITE, 1.0)?;
-                    }
+                    painter.fill(at(b), 8.0 * s, 0x000000, 0.65 * visibility)?;
+                    painter.fill(at(b), 8.0 * s, WHITE, (0.08 + 0.18 * glow(Action::Share(i))) * visibility)?;
+                    painter.text("\u{E72D}", at(b), &icons, true, WHITE, visibility)?;
                 }
                 // Delete turns solid white after one click; the second click does it.
                 let visibility = if armed { 1.0 } else { visibility };
@@ -883,7 +887,7 @@ impl State {
                 row(1, "When I press the key", "Pick the length, or save at once")?;
                 let auto = self.settings.clip_auto;
                 row(2, "Clip length", if auto { "How far back each clip goes" } else { "Where the trim starts" })?;
-                row(3, "Clip key", if self.binding { "Esc or the cross keeps the old one" } else { "Click to change it" })?;
+                row(3, "Clip keys", if self.binding.is_some() { "Press them. Esc cancels" } else { "Any of these saves a clip" })?;
                 row(6, "Sound in clips", "PC is friends and game, Mic is you. Videos use this too")?;
                 row(4, "Auto clip kills (beta)", "Saves 30 seconds when a game says you got one")?;
                 row(5, "Kill words and games", "Change what it looks for")?;
@@ -899,20 +903,38 @@ impl State {
                     painter.text(mode.0, at, &body, true, if under { 0x000000 } else { WHITE }, alpha * shown)?;
                 }
                 slider(2, &clip::LABELS.map(String::from), &clip::LENGTHS.map(Action::ClipSeconds), self.anim[8])?;
-                let key = r(WIDTH - 188.0, row_at(3) + 10.0 + rise, 150.0, 32.0);
-                let lit = if self.binding { 1.0 } else { 0.08 + 0.1 * glow(Action::BindKey) };
-                painter.fill(key, 16.0 * s, WHITE, lit * shown)?;
-                // While choosing, the keys show as they are pressed.
-                let name = match (self.binding, clip::held_modifiers()) {
-                    (false, _) => clip::key_name(self.settings.clip_vk, self.settings.clip_mods),
-                    (true, 0) => "Press your keys".into(),
-                    (true, held) => clip::modifier_names(held) + "...",
-                };
-                painter.text(&name, key, &body, true, if self.binding { 0x000000 } else { WHITE }, shown)?;
-                if self.binding {
-                    let cross = r(WIDTH - 228.0, row_at(3) + 10.0 + rise, 32.0, 32.0);
-                    painter.fill(cross, 16.0 * s, WHITE, (0.08 + 0.18 * glow(Action::CancelBind)) * shown)?;
-                    painter.text("\u{E8BB}", cross, &painter.icons(10.0 * s)?, true, WHITE, shown)?;
+                let pills = self.key_pills();
+                for (i, pill) in pills.iter().enumerate() {
+                    let choosing = self.binding == Some(i);
+                    let area = rect(pill.left * s, (pill.top + rise) * s, 112.0 * s, 32.0 * s);
+                    let lit = if choosing { 1.0 } else { 0.08 + 0.1 * glow(Action::BindKey(i)) };
+                    painter.fill(area, 16.0 * s, WHITE, lit * shown)?;
+                    let removable = self.binding.is_none() && pills.len() > 1;
+                    let name = if choosing {
+                        // While choosing, the keys show as they are pressed.
+                        match clip::held_modifiers() {
+                            0 => "Press keys".into(),
+                            held => clip::modifier_names(held) + "...",
+                        }
+                    } else {
+                        self.settings.clip_keys.get(i).map_or_else(String::new, |k| clip::key_name(k.0, k.1))
+                    };
+                    let words = rect(area.left + 6.0 * s, area.top, area.right - area.left - if removable { 28.0 } else { 12.0 } * s, 32.0 * s);
+                    painter.text(&name, words, &small, true, if choosing { 0x000000 } else { WHITE }, shown)?;
+                    if removable {
+                        let cross = rect(area.right - 26.0 * s, area.top, 24.0 * s, 32.0 * s);
+                        let alpha = 0.45 + 0.55 * glow(Action::RemoveKey(i));
+                        painter.text("\u{E8BB}", cross, &painter.icons(8.0 * s)?, true, WHITE, alpha * shown)?;
+                    }
+                }
+                let add = Self::add_key();
+                let add = rect(add.left * s, (add.top + rise) * s, 56.0 * s, 32.0 * s);
+                if self.binding.is_some() {
+                    painter.fill(add, 16.0 * s, WHITE, (0.08 + 0.18 * glow(Action::CancelBind)) * shown)?;
+                    painter.text("\u{E8BB}", add, &painter.icons(10.0 * s)?, true, WHITE, shown)?;
+                } else if pills.len() < 3 {
+                    painter.fill(add, 16.0 * s, WHITE, (0.08 + 0.18 * glow(Action::BindKey(pills.len()))) * shown)?;
+                    painter.text("+ Add", add, &small, true, WHITE, shown)?;
                 }
                 slider(6, &SOUNDS.map(String::from), &[0, 1, 2, 3].map(Action::Sound), self.anim[6])?;
                 toggle(4, Action::AutoKill, self.anim[10])?;
@@ -959,7 +981,7 @@ impl State {
         }
 
         // Sidebar.
-        painter.logo(18.0 * s, 20.0 * s, 28.0 * s)?;
+        painter.glare(18.0 * s, 20.0 * s, 28.0 * s, self.shine.elapsed().as_secs_f32() % 6.0)?;
         painter.text("Lumen", r(52.0, 14.0, 130.0, 40.0), &painter.font(19.0 * s, true)?, false, WHITE, 1.0)?;
         painter.fill(r(10.0, 72.0 + self.marker * 46.0, 170.0, 40.0), 8.0 * s, WHITE, 0.11)?;
         painter.fill(r(10.0, 82.0 + self.marker * 46.0, 3.0, 20.0), 1.5 * s, WHITE, 1.0)?;
@@ -992,17 +1014,10 @@ impl State {
         if !matches!(action, Action::DeleteSelected) {
             self.sure = None;
         }
-        if !matches!(action, Action::Share(_)) {
-            self.sharing = None;
-        }
         match action {
             Action::Share(i) => {
-                if self.sharing.take().is_some_and(|(n, _)| n == i) {
-                    if let (Some(item), Ok(exe)) = (self.items.get(i), std::env::current_exe()) {
-                        let _ = std::process::Command::new(exe).arg("--share").arg(&item.path).spawn();
-                    }
-                } else {
-                    self.sharing = Some((i, Instant::now()));
+                if let (Some(item), Ok(exe)) = (self.items.get(i), std::env::current_exe()) {
+                    let _ = std::process::Command::new(exe).arg("--share").arg(&item.path).spawn();
                 }
             }
             Action::Profile => hud::play(PROFILE),
@@ -1034,15 +1049,20 @@ impl State {
             }
             Action::ClipSeconds(value) => self.settings.clip_seconds = value,
             Action::ClipAuto(value) => self.settings.clip_auto = value,
-            Action::BindKey => self.binding = true,
+            Action::BindKey(slot) => self.binding = Some(slot),
+            Action::RemoveKey(slot) => {
+                if self.settings.clip_keys.len() > 1 && slot < self.settings.clip_keys.len() {
+                    self.settings.clip_keys.remove(slot);
+                }
+            }
             Action::Tab(tab) => {
                 if tab != self.tab {
                     self.tab = tab;
-                    self.binding = false;
+                    self.binding = None;
                     self.turned = Instant::now();
                 }
             }
-            Action::CancelBind => self.binding = false,
+            Action::CancelBind => self.binding = None,
             Action::Trim(i) => {
                 if let Some(item) = self.items.get(i) {
                     if let Ok(exe) = std::env::current_exe() {
@@ -1075,7 +1095,7 @@ impl State {
             Action::Page(page) if page != self.page => {
                 self.page = page;
                 self.editing = None;
-                self.binding = false;
+                self.binding = None;
                 (self.scroll, self.target) = (0.0, 0.0);
                 self.turned = Instant::now();
                 self.selecting = false;
@@ -1123,7 +1143,7 @@ impl State {
             Action::Page(_) | Action::ChangeVideos | Action::ChangePictures => {}
         }
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
-            | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::AutoKill) {
+            | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::RemoveKey(_) | Action::AutoKill) {
             let _ = self.settings.save();
         }
         false
@@ -1218,6 +1238,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         let mut borrow = cell.try_borrow_mut().ok()?;
         let state = borrow.as_mut()?;
         match message {
+            GO_TO if wparam.0 < PAGES.len() => {
+                if wparam.0 == state.page {
+                    state.reload();
+                } else {
+                    state.click(window, Action::Page(wparam.0));
+                }
+                redraw(window);
+            }
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(window, &mut paint);
@@ -1313,17 +1341,21 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 redraw(window);
             }
             WM_KEYDOWN if state.editing.is_some() => {}
-            WM_KEYUP | WM_SYSKEYUP if state.binding => redraw(window),
-            WM_KEYDOWN | WM_SYSKEYDOWN if state.binding => {
+            WM_KEYUP | WM_SYSKEYUP if state.binding.is_some() => redraw(window),
+            WM_KEYDOWN | WM_SYSKEYDOWN if state.binding.is_some() => {
                 let vk = wparam.0 as u32;
                 // Ctrl, Alt, Shift and Windows on their own are not the key yet.
                 if !matches!(vk, 0x10..=0x12 | 0x5B | 0x5C) {
                     if vk != u32::from(VK_ESCAPE.0) {
-                        state.settings.clip_vk = vk;
-                        state.settings.clip_mods = clip::held_modifiers();
+                        let key = (vk, clip::held_modifiers());
+                        let keys = &mut state.settings.clip_keys;
+                        match state.binding.and_then(|slot| keys.get_mut(slot)) {
+                            Some(old) => *old = key,
+                            None => keys.push(key),
+                        }
                         let _ = state.settings.save();
                     }
-                    state.binding = false;
+                    state.binding = None;
                 }
                 redraw(window);
             }
@@ -1371,19 +1403,30 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     handled.unwrap_or_else(|| DefWindowProcW(window, message, wparam, lparam))
 }
 
-pub fn show() -> Result<()> {
+const GO_TO: u32 = WM_APP + 7; // another process asks for a page
+
+/// `page` is where to start, or to go if Lumen is already open.
+pub fn show(page: Option<usize>) -> Result<()> {
+    let page = page.filter(|p| *p < PAGES.len());
     unsafe {
         // One window is enough: bring the open one forward.
-        if let (Ok(open), None) = (FindWindowW(w!("SnipTextApp"), w!("Lumen")), std::env::var_os("LUMEN_SETTINGS")) {
+        if let (Ok(open), None) = (FindWindowW(w!("LumenApp"), w!("Lumen")), std::env::var_os("LUMEN_SETTINGS")) {
             let _ = ShowWindow(open, SW_RESTORE);
             let _ = SetForegroundWindow(open);
+            if let Some(page) = page {
+                let _ = PostMessageW(Some(open), GO_TO, WPARAM(page), LPARAM(0));
+            }
             return Ok(());
+        }
+        // Opening Lumen is also a way to get clipping going.
+        if config::load().is_ok_and(|s| s.clip) && !crate::clip::is_running() {
+            crate::start(Some("--clip"));
         }
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
-            lpszClassName: w!("SnipTextApp"),
+            lpszClassName: w!("LumenApp"),
             hIcon: LoadIconW(Some(instance), PCWSTR(1 as *const u16))?,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
@@ -1410,14 +1453,16 @@ pub fn show() -> Result<()> {
             drag: None,
             bubble: Bubble { x: 14.0, y: HEIGHT - 40.0, vx: 0.0, vy: 0.0, held: None },
             last: Instant::now(),
-            sharing: None,
             editing: None,
             tab: 0,
-            binding: false,
+            binding: None,
             anim: [0.0; 11],
             hovered: Instant::now(),
             turned: Instant::now(),
+            shine: Instant::now(),
         };
+        state.page = page.unwrap_or(0);
+        state.marker = state.page as f32;
         state.reload();
         state.anim = state.goals();
         STATE.with(|cell| *cell.borrow_mut() = Some(state));
@@ -1458,8 +1503,15 @@ pub fn show() -> Result<()> {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            // The glint only plays while Lumen is the window in front.
+            let front = GetForegroundWindow() == window;
             moving = !IsIconic(window).as_bool()
-                && STATE.with(|cell| cell.borrow_mut().as_mut().is_some_and(State::tick));
+                && STATE.with(|cell| {
+                    cell.borrow_mut().as_mut().is_some_and(|state| {
+                        let glinting = front && state.shine.elapsed().as_secs_f32() % 6.0 < 1.05;
+                        state.tick() || glinting
+                    })
+                });
             if moving {
                 redraw(window);
                 let _ = UpdateWindow(window);

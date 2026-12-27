@@ -15,7 +15,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WIDTH: f32 = 560.0;
-const HEIGHT: f32 = 492.0;
+const HEIGHT: f32 = 534.0;
+const CLOSE: usize = 7; // the buttons after it choose the sound
 const VIEW: (f32, f32, f32, f32) = (20.0, 48.0, 520.0, 293.0); // the preview
 const STRIP: (f32, f32, f32, f32) = (30.0, 356.0, 500.0, 52.0); // the timeline
 const LENGTHS: [(&str, i64); 5] = [("5s", 5), ("15s", 15), ("30s", 30), ("1m", 60), ("3m", 180)];
@@ -38,6 +39,17 @@ pub fn keep_whole(path: &str) -> Result<String> {
     Ok(target)
 }
 
+/// The sound choices for a file with `tracks` sound tracks: the icons, and
+/// the one stream to keep (0 for none, `None` for everything).
+fn choices(tracks: usize) -> &'static [(&'static str, Option<u32>)] {
+    match tracks {
+        0 => &[],
+        1 | 2 => &[("\u{E74F}", Some(0)), ("\u{E767}", None)],
+        // No sound, PC, microphone, PC and microphone.
+        _ => &[("\u{E74F}", Some(0)), ("\u{E7F4}", Some(2)), ("\u{E720}", Some(3)), ("\u{E7F4}\u{E720}", None)],
+    }
+}
+
 struct Picture {
     width: u32,
     height: u32,
@@ -55,6 +67,8 @@ struct Trim {
     dragging: Option<bool>, // true: the start handle
     wanted: Option<i64>,    // a preview still to be read
     note: &'static str,
+    tracks: usize, // sound tracks in the file
+    sound: usize,  // which of `choices` is picked
     painter: Painter,
     scale: f32,
     fresh: bool, // just clipped, not yet under Clips
@@ -62,6 +76,8 @@ struct Trim {
     screen: HWND, // where the video plays, over the preview
     starting: bool,
     playing: bool,
+    head: i64,            // where playback is, or will start
+    scrub: Option<bool>,  // dragging the playhead; true to play on letting go
 }
 
 thread_local!(static STATE: RefCell<Option<Trim>> = const { RefCell::new(None) });
@@ -149,8 +165,21 @@ impl Trim {
         }
         if self.player.is_none() {
             let mut player = None;
+            let only = choices(self.tracks).get(self.sound).and_then(|c| c.1);
             let made = unsafe {
-                MFPCreateMediaPlayer(&HSTRING::from(&self.path), false, MFP_OPTION_NONE, None, Some(self.screen), Some(&mut player))
+                MFPCreateMediaPlayer(PCWSTR::null(), false, MFP_OPTION_NONE, None, Some(self.screen), Some(&mut player))
+                    .and_then(|()| {
+                        let player = player.as_ref().ok_or(E_FAIL)?;
+                        let mut item = None;
+                        player.CreateMediaItemFromURL(&HSTRING::from(&self.path), true, 0, Some(&mut item))?;
+                        let item = item.ok_or(E_FAIL)?;
+                        let found = Streams::of(&self.reader);
+                        let heard = found.heard(only);
+                        for track in [found.mix, found.pc, found.mic].into_iter().flatten() {
+                            item.SetStreamSelection(track, Some(track) == heard)?;
+                        }
+                        player.SetMediaItem(&item)
+                    })
             };
             if let Err(error) = made {
                 crate::log(&format!("playing a clip: {}", error.message()));
@@ -162,7 +191,22 @@ impl Trim {
         self.starting = true;
     }
 
+    /// Play starts at the playhead, or at the front if that is outside the part.
+    fn start_at(&self) -> i64 {
+        if self.head >= self.from && self.head < self.to - SECOND / 5 { self.head } else { self.from }
+    }
+
+    /// Puts the playhead under `x`, inside the chosen part.
+    fn scrub_to(&mut self, x: f32) {
+        let time = (((x - STRIP.0) / STRIP.2).clamp(0.0, 1.0) as f64 * self.length as f64) as i64;
+        self.head = time.clamp(self.from, self.to);
+        self.wanted = Some(self.head);
+    }
+
     fn halt(&mut self) {
+        if self.playing {
+            self.wanted = Some(self.head);
+        }
         (self.starting, self.playing) = (false, false);
         unsafe {
             if let Some(player) = &self.player {
@@ -180,7 +224,7 @@ impl Trim {
             if self.starting {
                 // Fails until the player has the file ready.
                 let ready = player.GetDuration(&MFP_POSITIONTYPE_100NS).is_ok();
-                if ready && player.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(self.from)).is_ok() && player.Play().is_ok() {
+                if ready && player.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(self.start_at())).is_ok() && player.Play().is_ok() {
                     (self.starting, self.playing) = (false, true);
                     let _ = ShowWindow(self.screen, SW_SHOWNA);
                     return true;
@@ -190,9 +234,15 @@ impl Trim {
                 let ended = player.GetState().is_ok_and(|s| s == MFP_MEDIAPLAYER_STATE_STOPPED);
                 if ended || at.is_some_and(|at| at >= self.to) {
                     self.halt();
+                    self.head = self.from;
+                    self.wanted = Some(self.from);
                     return true;
                 }
                 let _ = player.UpdateVideo();
+                if let Some(at) = at.filter(|at| *at != self.head && *at >= self.from) {
+                    self.head = at;
+                    return true;
+                }
             }
         }
         false
@@ -222,13 +272,24 @@ impl Trim {
         self.note = "";
     }
 
-    fn buttons() -> [D2D_RECT_F; 8] {
-        let pick = |i: usize| rect(20.0 + i as f32 * 54.0, 436.0, 48.0, 34.0);
-        [pick(0), pick(1), pick(2), pick(3), pick(4), rect(340.0, 436.0, 80.0, 34.0), rect(428.0, 436.0, 112.0, 34.0), rect(WIDTH - 46.0, 0.0, 46.0, 36.0)]
+    /// How many of `LENGTHS` are shorter than the video.
+    fn presets(&self) -> usize {
+        LENGTHS.iter().take_while(|l| l.1 * SECOND < self.length).count()
     }
 
-    fn hit(x: f32, y: f32) -> Option<usize> {
-        Self::buttons().iter().position(|a| x >= a.left && x < a.right && y >= a.top && y < a.bottom)
+    fn buttons(&self) -> Vec<D2D_RECT_F> {
+        // Only lengths shorter than the video, then "All".
+        let shown = (self.presets() + 1).min(5);
+        let pick = |i: usize| if i < shown { rect(20.0 + i as f32 * 54.0, 436.0, 48.0, 34.0) } else { rect(0.0, 0.0, 0.0, 0.0) };
+        let mut all = vec![pick(0), pick(1), pick(2), pick(3), pick(4), rect(340.0, 436.0, 80.0, 34.0), rect(428.0, 436.0, 112.0, 34.0), rect(WIDTH - 46.0, 0.0, 46.0, 36.0)];
+        let count = choices(self.tracks).len();
+        let wide = (520.0 - 6.0 * count.saturating_sub(1) as f32) / count.max(1) as f32;
+        all.extend((0..count).map(|i| rect(20.0 + i as f32 * (wide + 6.0), 482.0, wide, 34.0)));
+        all
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        self.buttons().iter().position(|a| x >= a.left && x < a.right && y >= a.top && y < a.bottom)
     }
 
     fn paint(&self, dc: HDC, width: i32, height: i32) -> Result<()> {
@@ -265,15 +326,36 @@ impl Trim {
             painter.fill(r(x - 6.0, STRIP.1 - 4.0, 12.0, STRIP.3 + 8.0), 6.0 * s, 0xFFFFFF, 1.0)?;
             painter.fill(r(x - 1.0, STRIP.1 + 16.0, 2.0, STRIP.3 - 32.0), 1.0 * s, 0x000000, 0.6)?;
         }
+        let head = self.x_of(self.head.clamp(self.from, self.to));
+        painter.fill(r(head - 2.5, STRIP.1 - 7.0, 5.0, STRIP.3 + 14.0), 2.5 * s, 0x000000, 0.75)?;
+        painter.fill(r(head - 1.0, STRIP.1 - 6.0, 2.0, STRIP.3 + 12.0), 1.0 * s, 0xFFFFFF, 1.0)?;
+        painter.fill(r(head - 5.0, STRIP.1 - 11.0, 10.0, 10.0), 5.0 * s, 0xFFFFFF, 1.0)?;
         let seconds = |t: i64| format!("{}:{:04.1}", t / (60 * SECOND), (t % (60 * SECOND)) as f64 / SECOND as f64);
         let summary = format!("{} to {}   \u{2022}   {:.0} s", seconds(self.from), seconds(self.to), (self.to - self.from) as f64 / SECOND as f64);
         let summary = if self.note.is_empty() { summary } else { self.note.to_string() };
         painter.text(&summary, r(20.0, 414.0, 520.0, 18.0), &body, true, 0xFFFFFF, 0.75)?;
 
-        for (i, area) in Self::buttons().iter().take(7).enumerate() {
+        for (i, area) in self.buttons().iter().enumerate().skip(CLOSE + 1) {
+            let choice = i - CLOSE - 1;
+            let on = choice == self.sound;
+            let at = r(area.left, area.top, area.right - area.left, area.bottom - area.top);
+            painter.fill(at, 17.0 * s, 0xFFFFFF, if on { 1.0 } else { 0.11 })?;
+            // One icon in the middle, or two side by side.
+            let symbols: Vec<char> = choices(self.tracks)[choice].0.chars().collect();
+            let icons = painter.icons(16.0 * s)?;
+            for (n, symbol) in symbols.iter().enumerate() {
+                let shift = (n as f32 - (symbols.len() as f32 - 1.0) / 2.0) * 28.0 * s;
+                let spot = D2D_RECT_F { left: at.left + shift, right: at.right + shift, ..at };
+                painter.text(&symbol.to_string(), spot, &icons, true, if on { 0x000000 } else { 0xFFFFFF }, 1.0)?;
+            }
+        }
+        for (i, area) in self.buttons().iter().take(CLOSE).enumerate() {
             let main = i == 6;
             painter.fill(r(area.left, area.top, area.right - area.left, area.bottom - area.top), 17.0 * s, 0xFFFFFF, if main { 1.0 } else { 0.11 })?;
-            let label = if i < 5 { LENGTHS[i].0 } else if i == 5 { if self.playing || self.starting { "Stop" } else { "Play" } } else { "Save clip" };
+            if area.right <= area.left {
+                continue;
+            }
+            let label = if i < 5 { if i < self.presets() { LENGTHS[i].0 } else { "All" } } else if i == 5 { if self.playing || self.starting { "Stop" } else { "Play" } } else { "Save clip" };
             let at = r(area.left, area.top, area.right - area.left, area.bottom - area.top);
             painter.text(label, at, &body, true, if main { 0x000000 } else { 0xFFFFFF }, 1.0)?;
         }
@@ -287,7 +369,51 @@ impl Trim {
 
 /// Copies the chosen part into a new file without encoding it again, so it
 /// takes a moment and loses nothing. Starts on the nearest second.
-pub fn cut(source: &str, target: &str, from: i64, to: i64) -> Result<()> {
+/// Which of a file's streams is which.
+#[derive(Clone, Copy, Default)]
+struct Streams {
+    video: Option<u32>,
+    mix: Option<u32>,
+    pc: Option<u32>,
+    mic: Option<u32>,
+}
+
+impl Streams {
+    fn of(reader: &IMFSourceReader) -> Streams {
+        let mut found = Streams::default();
+        for index in 0..6u32 {
+            let Ok(kind) = (unsafe { reader.GetNativeMediaType(index, 0) }) else { break };
+            if unsafe { kind.GetGUID(&MF_MT_MAJOR_TYPE) }.is_ok_and(|k| k == MFMediaType_Video) {
+                found.video = Some(index);
+                continue;
+            }
+            match unsafe { kind.GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND) } {
+                Ok(crate::record::PC_ONLY) => found.pc = Some(index),
+                Ok(crate::record::MIC_ONLY) => found.mic = Some(index),
+                _ => found.mix = Some(index),
+            }
+        }
+        found
+    }
+
+    /// The sound to play or keep for one of `choices`; `None` means the mix,
+    /// or whatever single track there is.
+    fn heard(&self, only: Option<u32>) -> Option<u32> {
+        match only {
+            Some(0) => None,
+            Some(2) => self.pc,
+            Some(3) => self.mic,
+            _ => self.mix.or(self.pc).or(self.mic),
+        }
+    }
+
+    fn sounds(&self) -> usize {
+        [self.mix, self.pc, self.mic].iter().flatten().count()
+    }
+}
+
+/// `sound` as in `choices`.
+pub fn cut(source: &str, target: &str, from: i64, to: i64, sound: Option<u32>) -> Result<()> {
     unsafe {
         let reader = MFCreateSourceReaderFromURL(&HSTRING::from(source), None)?;
         // All the picture is written before any sound. Without this the writer
@@ -297,9 +423,17 @@ pub fn cut(source: &str, target: &str, from: i64, to: i64) -> Result<()> {
         let options = options.ok_or(E_FAIL)?;
         options.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(target), None, &options)?;
+        // The picture, then the sound wanted: all of it, one track, or none.
+        let found = Streams::of(&reader);
+        let wanted = match sound {
+            None => vec![found.video, found.mix, found.pc, found.mic],
+            Some(_) => vec![found.video, found.heard(sound)],
+        };
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
         let mut streams = Vec::new();
-        for index in 0..4u32 {
-            let Ok(kind) = reader.GetNativeMediaType(index, 0) else { break };
+        for index in wanted.into_iter().flatten() {
+            let kind = reader.GetNativeMediaType(index, 0)?;
+            reader.SetStreamSelection(index, true)?;
             let out = writer.AddStream(&kind)?;
             writer.SetInputMediaType(out, &kind, None)?;
             streams.push((index, out));
@@ -344,14 +478,25 @@ pub fn cut(source: &str, target: &str, from: i64, to: i64) -> Result<()> {
 
 /// Saves the chosen part under Clips. The rest is let go.
 fn keep(window: HWND) {
-    let Some((path, from, to, length, fresh)) =
-        STATE.with(|cell| cell.borrow().as_ref().map(|s| (s.path.clone(), s.from, s.to, s.length, s.fresh)))
+    let Some((path, from, to, length, fresh, sound)) = STATE.with(|cell| {
+        cell.borrow().as_ref().map(|s| (s.path.clone(), s.from, s.to, s.length, s.fresh, choices(s.tracks).get(s.sound).and_then(|c| c.1)))
+    })
     else {
         return;
     };
-    let saved = crate::config::load().and_then(|settings| crate::record::new_path(&settings.clips(), "Clip")).and_then(|target| {
+    // Part of a kill clip is still a kill clip.
+    let kind = if path.rsplit('\\').next().is_some_and(|n| n.starts_with("Kill")) { "Kill" } else { "Clip" };
+    // Part of a video stays with the videos; everything else is a clip.
+    let video = !fresh && crate::config::load().is_ok_and(|s| path.starts_with(&format!("{}\\", s.videos.trim_end_matches('\\'))));
+    let saved = crate::config::load().and_then(|settings| {
+        if video {
+            crate::record::new_path(&settings.videos, "Rec")
+        } else {
+            crate::record::new_path(&settings.clips(), kind)
+        }
+    }).and_then(|target| {
         let to = if to >= length { i64::MAX } else { to };
-        cut(&path, &target, from, to).inspect_err(|_| {
+        cut(&path, &target, from, to, sound).inspect_err(|_| {
             let _ = std::fs::remove_file(&target);
         })
     });
@@ -365,11 +510,14 @@ fn keep(window: HWND) {
             if fresh {
                 let _ = std::fs::remove_file(&path);
             }
+            // Hidden, not closed, until the card has gone: closing ends the program.
+            let _ = unsafe { ShowWindow(window, SW_HIDE) };
+            let (title, detail) = if video { ("Video saved", "It is under Videos in Lumen") } else { ("Clip saved", "It is under Clips in Lumen") };
+            if let Ok(notice) = crate::hud::notice(title, detail) {
+                notice.linger(std::time::Duration::from_secs(3));
+            }
             unsafe {
                 let _ = DestroyWindow(window);
-            }
-            if let Ok(notice) = crate::hud::notice("Clip saved", "It is under Clips in Lumen") {
-                notice.linger(std::time::Duration::from_secs(3));
             }
         }
         Err(error) => {
@@ -422,14 +570,25 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_LBUTTONDOWN => {
                 let (x, y) = state.pointer(lparam);
                 if y >= STRIP.1 - 8.0 && y <= STRIP.1 + STRIP.3 + 8.0 {
-                    // Take whichever end is nearer.
-                    let start = (x - state.x_of(state.from)).abs() <= (x - state.x_of(state.to)).abs();
+                    let (a, b) = ((x - state.x_of(state.from)).abs(), (x - state.x_of(state.to)).abs());
+                    let was_playing = state.playing || state.starting;
                     state.halt();
-                    state.dragging = Some(start);
-                    state.move_to(x);
+                    // On a handle it trims; anywhere else it moves the playhead.
+                    if a.min(b) <= 11.0 {
+                        state.dragging = Some(a <= b);
+                        state.move_to(x);
+                    } else {
+                        state.scrub = Some(was_playing);
+                        state.scrub_to(x);
+                    }
                     SetCapture(window);
                     redraw(window);
                 }
+            }
+            WM_MOUSEMOVE if state.scrub.is_some() => {
+                let (x, _) = state.pointer(lparam);
+                state.scrub_to(x);
+                redraw(window);
             }
             WM_MOUSEMOVE if state.dragging.is_some() => {
                 let (x, _) = state.pointer(lparam);
@@ -448,14 +607,19 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_LBUTTONUP => {
                 let (x, y) = state.pointer(lparam);
-                if state.dragging.take().is_some() {
+                if let Some(resume) = state.scrub.take() {
+                    let _ = ReleaseCapture();
+                    if resume {
+                        state.play();
+                    }
+                } else if state.dragging.take().is_some() {
                     let _ = ReleaseCapture();
                 } else {
-                    match Trim::hit(x, y) {
+                    match state.hit(x, y) {
                         Some(i @ 0..5) => {
                             state.halt();
                             state.to = state.length;
-                            state.from = (state.length - LENGTHS[i].1 * SECOND).max(0);
+                            state.from = if i < state.presets() { state.length - LENGTHS[i].1 * SECOND } else { 0 };
                             state.wanted = Some(state.from);
                             state.note = "";
                         }
@@ -465,7 +629,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                             state.note = "Saving...";
                             save = true;
                         }
-                        Some(7) => close = true,
+                        Some(CLOSE) => close = true,
+                        Some(i) if i > CLOSE => {
+                            state.halt();
+                            state.sound = i - CLOSE - 1;
+                            state.note = "";
+                            // The player is set up again to match.
+                            if let Some(player) = state.player.take() {
+                                let _ = player.Shutdown();
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -541,6 +714,7 @@ pub fn show(path: &str) -> Result<()> {
         let reader = open(path)?;
         let length = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)?;
         let length = u64::try_from(&length)? as i64;
+        let tracks = Streams::of(&reader).sounds();
         let scale = GetDpiForSystem() as f32 / 96.0;
         let mut state = Trim {
             path: path.to_string(),
@@ -553,6 +727,8 @@ pub fn show(path: &str) -> Result<()> {
             dragging: None,
             wanted: None,
             note: "",
+            tracks,
+            sound: choices(tracks).len().saturating_sub(1), // everything
             painter: Painter::new(true)?,
             scale,
             fresh,
@@ -560,6 +736,8 @@ pub fn show(path: &str) -> Result<()> {
             screen: HWND::default(),
             starting: false,
             playing: false,
+            head: 0,
+            scrub: None,
         };
         let usual = crate::config::load().map_or(30, |s| s.clip_seconds as i64) * SECOND;
         if fresh {

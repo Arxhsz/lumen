@@ -1,10 +1,10 @@
-//! SnipText: select part of the screen, save and copy it, and read its text.
-//!   sniptext            screenshot, then a window with the text
-//!   sniptext --record    record the screen as video (hold a screenshot key)
-//!   sniptext --app       saved clips and settings
-//!   sniptext --text     copy the text only, no window
-//!   SnipTextSetup        (the same file, renamed) installs or removes it
-//!   sniptext --listen   stay in the background for the screenshot keys
+//! Lumen: select part of the screen, save and copy it, and read its text.
+//!   lumen            screenshot, then a window with the text
+//!   lumen --record    record the screen as video (hold a screenshot key)
+//!   lumen --app       saved clips and settings
+//!   lumen --text     copy the text only, no window
+//!   LumenSetup        (the same file, renamed) installs or removes it
+//!   lumen --listen   stay in the background for the screenshot keys
 #![windows_subsystem = "windows"]
 
 mod app;
@@ -30,7 +30,7 @@ use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_SNAPSHOT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_SNAPSHOT};
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, SetTimer, WM_TIMER, GetMessageW, MessageBoxW, MB_ICONERROR, MSG, WM_HOTKEY};
 
 /// A named lock. `None` means another process already holds it.
@@ -64,17 +64,19 @@ fn start(argument: Option<&str>) {
 }
 
 fn listen() -> Result<()> {
-    let Some(_only) = Single::new(w!("SnipTextRustListener")) else {
+    let Some(_only) = Single::new(w!("LumenListener")) else {
         return Ok(());
     };
     unsafe {
         let print = VK_SNAPSHOT.0 as u32;
-        // (name, modifiers, key, copy text only)
+        // (name, modifiers, key, what it does)
         let keys = [
-            ("PrtScn", HOT_KEY_MODIFIERS(0), print, false),
-            ("Ctrl+PrtScn", MOD_CONTROL, print, true),
-            ("Ctrl+Alt+S", MOD_CONTROL | MOD_ALT, b'S' as u32, false),
-            ("Ctrl+Alt+C", MOD_CONTROL | MOD_ALT, b'C' as u32, true),
+            ("PrtScn", HOT_KEY_MODIFIERS(0), print, None),
+            ("Ctrl+PrtScn", MOD_CONTROL, print, Some("--text")),
+            ("Ctrl+Alt+S", MOD_CONTROL | MOD_ALT, b'S' as u32, None),
+            ("Ctrl+Alt+C", MOD_CONTROL | MOD_ALT, b'C' as u32, Some("--text")),
+            ("Shift+PrtScn", MOD_SHIFT, print, Some("--full")),
+            ("Ctrl+Alt+F", MOD_CONTROL | MOD_ALT, b'F' as u32, Some("--full")),
         ];
         let mut registered = 0;
         for (id, (name, modifiers, key, _)) in keys.iter().enumerate() {
@@ -92,19 +94,25 @@ fn listen() -> Result<()> {
         }
         // Look for expired shares now and every ten minutes.
         SetTimer(None, 0, 600_000, None);
+        // If clipping is on and has stopped for any reason, start it again.
+        let watch = SetTimer(None, 0, 5_000, None);
         if share::any_expired() {
             start(Some("--cleanup"));
         }
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             if message.message == WM_HOTKEY {
-                if let Some((_, _, key, text_only)) = keys.get(message.wParam.0) {
-                    if *text_only {
-                        start(Some("--text"));
+                if let Some((_, _, key, action)) = keys.get(message.wParam.0) {
+                    if action.is_some() {
+                        start(*action);
                     } else if !record::stop_running() {
                         // A tap takes a screenshot, holding the key records.
                         start(held(*key).then_some("--record"));
                     }
+                }
+            } else if message.message == WM_TIMER && message.hwnd.is_invalid() && message.wParam.0 == watch {
+                if config::load().is_ok_and(|s| s.clip) && !clip::is_running() {
+                    start(Some("--clip"));
                 }
             } else if message.message == WM_TIMER && message.hwnd.is_invalid() {
                 if share::any_expired() {
@@ -177,7 +185,7 @@ fn log(line: &str) {
 
 fn snip(text_only: bool) -> Result<()> {
     // Only one selection overlay at a time.
-    let Some(lock) = Single::new(w!("SnipTextRustCapture")) else {
+    let Some(lock) = Single::new(w!("LumenCapture")) else {
         return Ok(());
     };
     let shot = overlay::select("Drag to capture   Esc to cancel")?;
@@ -193,12 +201,28 @@ fn snip(text_only: bool) -> Result<()> {
     // Save in the background so the notification appears at once.
     let (work, target) = (shot.clone(), path.clone());
     let saving = std::thread::spawn(move || work.save_png(&target));
-    let open = config::load()?.open_window || hud::captured(&shot, &path)?;
+    let open = config::load()?.open_window;
+    if !open {
+        hud::captured(&shot, &path)?;
+    }
     if let Ok(Err(error)) = saving.join() {
         return Err(error);
     }
     if open && window::show(shot, path, true)? {
         start(None);
+    }
+    Ok(())
+}
+
+/// The whole screen at once, without getting in the way of anything.
+fn full() -> Result<()> {
+    let shot = overlay::whole()?;
+    let path = image::new_path()?;
+    let (work, target) = (shot.clone(), path.clone());
+    let saving = std::thread::spawn(move || work.save_png(&target));
+    hud::captured(&shot, &path)?;
+    if let Ok(Err(error)) = saving.join() {
+        return Err(error);
     }
     Ok(())
 }
@@ -212,7 +236,7 @@ fn open(path: String) -> Result<()> {
     Ok(())
 }
 
-/// True when the file is called something like SnipTextSetup.exe.
+/// True when the file is called something like LumenSetup.exe.
 fn is_setup() -> bool {
     std::env::current_exe()
         .ok()
@@ -228,9 +252,10 @@ fn main() {
         None if is_setup() => setup::show(false),
         Some("--tutorial") => setup::show(true),
         Some("--listen") => listen(),
+        Some("--full") => full(),
         Some("--text") => snip(true),
         Some("--record") => record(),
-        Some("--app") => app::show(),
+        Some("--app") => app::show(std::env::args().nth(2).and_then(|p| p.parse().ok())),
         Some("--share") => std::env::args().nth(2).map_or(Ok(()), share_file),
         Some("--unshare") => unshare(),
         Some("--cleanup") => {
@@ -240,7 +265,15 @@ fn main() {
             }
             Ok(())
         }
-        Some("--clip") => clip::run(),
+        // Nobody asked for this one, and it is started again if it stops: note
+        // the problem rather than put a box up each time.
+        Some("--clip") => {
+            if let Err(error) = clip::run() {
+                log(&format!("clipper: {}", error.message()));
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+            Ok(())
+        }
         Some("--trim") => std::env::args().nth(2).map_or(Ok(()), |path| trim::show(&path)),
         Some("--open") => std::env::args().nth(2).map_or(Ok(()), open),
         _ => snip(false),

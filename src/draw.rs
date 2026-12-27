@@ -163,7 +163,8 @@ impl Painter {
 
     fn font_named(&self, family: PCWSTR, size: f32, bold: bool) -> Result<IDWriteTextFormat> {
         unsafe {
-            let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            // Medium, not regular: thin strokes get lost on see-through glass.
+            let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM };
             let format = self.write.CreateTextFormat(
                 family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"),
             )?;
@@ -219,6 +220,43 @@ impl Painter {
         }
         self.spark(x + size * 0.42, y + size * 0.58, size * 0.44)?;
         self.spark(x + size * 0.82, y + size * 0.18, size * 0.2)
+    }
+
+    /// The logo with a soft light passing over it: `time` is seconds since the
+    /// pass began, and after one second the logo is plain again.
+    pub fn glare(&self, x: f32, y: f32, size: f32, time: f32) -> Result<()> {
+        let strength = if time < 1.0 { (time.max(0.0) * std::f32::consts::PI).sin() } else { 0.0 };
+        // The same centre and size `logo` uses.
+        let (cx, cy, r) = if size < 28.0 {
+            (x + size * 0.5, y + size * 0.5, size * 0.54)
+        } else {
+            (x + size * 0.42, y + size * 0.58, size * 0.44)
+        };
+        if strength > 0.01 {
+            let reach = r * 2.3;
+            unsafe {
+                let stops = [
+                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba(0xFFFFFF, 0.42 * strength) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba(0xFFFFFF, 0.0) },
+                ];
+                let stops = self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                let shape = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: Vector2 { X: cx, Y: cy },
+                    gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+                    radiusX: reach,
+                    radiusY: reach,
+                };
+                let brush = self.target.CreateRadialGradientBrush(&shape, None, &stops)?;
+                self.target.FillRectangle(&D2D_RECT_F { left: cx - reach, top: cy - reach, right: cx + reach, bottom: cy + reach }, &brush);
+            }
+        }
+        self.logo(x, y, size)?;
+        if strength > 0.01 {
+            // A small glint crossing from the lower left to the upper right.
+            let travel = time * 2.0 - 1.0;
+            self.spark(cx + travel * r * 0.8, cy - travel * r * 0.8, r * 0.42 * strength)?;
+        }
+        Ok(())
     }
 
     fn spark(&self, cx: f32, cy: f32, r: f32) -> Result<()> {

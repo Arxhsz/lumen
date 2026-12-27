@@ -1,13 +1,14 @@
 //! Small floating cards: the recording countdown and the "video saved" card.
 use crate::draw::{rect, Dib, Painter};
 use crate::image::Shot;
+use std::cell::Cell;
 use std::os::windows::process::CommandExt;
 use std::time::{Duration, Instant};
-use windows::core::{w, Result, HSTRING};
+use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromRect, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITOR_DEFAULTTONULL, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
@@ -18,11 +19,62 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const CARD: u32 = 0x0C0C0C;
 pub const CARD_HOVER: u32 = 0x1C1C1C;
 
+#[allow(non_snake_case)]
+fn TITLES() -> [PCWSTR; 4] {
+    [w!("Lumen shot"), w!("Lumen saved"), w!("Lumen notice"), w!("Lumen pill")]
+}
+
+/// Where a showing pop-up should rest: just above the nearest one under it, or
+/// at the bottom once nothing is.
+fn resting(me: HWND, screen: RECT, y: i32, h: i32, gap: i32) -> i32 {
+    let mut rest = screen.bottom - h - gap;
+    for title in TITLES() {
+        let mut after = None;
+        while let Ok(window) = unsafe { FindWindowExW(None, after, w!("STATIC"), title) } {
+            after = Some(window);
+            let mut other = RECT::default();
+            let showing = window != me && unsafe { IsWindowVisible(window).as_bool() && GetWindowRect(window, &mut other).is_ok() };
+            let under = other.top > y || (other.top == y && window.0 as usize > me.0 as usize);
+            if showing && under && other.right > screen.left && other.left < screen.right && other.bottom <= screen.bottom {
+                rest = rest.min(other.top - h - gap / 2);
+            }
+        }
+    }
+    rest.max(screen.top)
+}
+
+/// Where cards go: the main screen's free area. Tests can send them to another
+/// screen with `LUMEN_SCREEN=2`.
+fn corner(work: &mut RECT) -> Result<()> {
+    unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((work as *mut RECT).cast()), Default::default())?;
+        if std::env::var_os("LUMEN_SCREEN").is_some() {
+            // Just past the main screen's right or left edge.
+            for x in [GetSystemMetrics(SM_CXSCREEN) + 100, -100] {
+                let found = MonitorFromPoint(POINT { x, y: 100 }, MONITOR_DEFAULTTONULL);
+                let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if !found.is_invalid() && GetMonitorInfoW(found, &mut info).as_bool() {
+                    *work = info.rcWork;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Opens Lumen on a page: 0 screenshots, 1 videos, 2 clips.
+fn open_lumen(page: usize) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--app").arg(page.to_string()).spawn();
+    }
+}
+
 /// Where the next pop-up of height `h` goes: at the bottom of `screen`, or just
 /// above the ones already showing there (they may belong to other processes).
 pub fn free_spot(screen: RECT, h: i32, gap: i32) -> i32 {
     let mut y = screen.bottom - h - gap;
-    for title in [w!("SnipText shot"), w!("SnipText saved"), w!("Lumen notice"), w!("SnipText notice")] {
+    for title in TITLES() {
         let mut after = None;
         while let Ok(window) = unsafe { FindWindowExW(None, after, w!("STATIC"), title) } {
             after = Some(window);
@@ -36,65 +88,103 @@ pub fn free_spot(screen: RECT, h: i32, gap: i32) -> i32 {
     y.max(screen.top)
 }
 
-struct Card {
-    window: HWND,
-    dib: Dib,
-    painter: Painter,
-    at: POINT,
-    scale: f32,
+pub struct Card {
+    pub window: HWND,
+    pub dib: Dib,
+    pub painter: Painter,
+    at: Cell<POINT>,
+    screen: RECT,
+    stacks: bool, // falls into place when the one under it goes
+    pub scale: f32,
 }
 
 impl Card {
-    /// Slides in, waits (longer while the mouse is on it) and slides out.
-    /// True if it was clicked.
-    fn stay(&self, wait: Duration, draw: impl Fn(bool) -> Result<()>, inside: impl Fn(f32, f32) -> bool) -> Result<bool> {
-        draw(false)?;
+    /// Eases one step down towards where it belongs. True if it moved.
+    fn fall(&self) -> bool {
+        if !self.stacks {
+            return false;
+        }
+        let mut at = self.at.get();
+        let gap = (16.0 * self.scale) as i32;
+        let rest = resting(self.window, self.screen, at.y, self.dib.height, gap);
+        if rest == at.y {
+            return false;
+        }
+        let step = (rest - at.y) / 5;
+        at.y += if step == 0 { (rest - at.y).signum() } else { step };
+        self.at.set(at);
+        true
+    }
+
+    fn enter(&self) -> Result<()> {
         for step in 0..=14 {
             self.present(step as f32 / 14.0, 18.0)?;
             std::thread::sleep(Duration::from_millis(10));
         }
+        Ok(())
+    }
+
+    /// Stays up, longer while the mouse is on it, falling into any room that
+    /// opens below. Returns where it was clicked, if it was.
+    fn hold(&self, wait: Duration, mut draw: impl FnMut(f32, f32, bool) -> Result<()>) -> Result<Option<(f32, f32)>> {
         let mut until = Instant::now() + wait;
-        let (mut hovered, mut clicked) = (false, false);
-        unsafe {
-            'open: while Instant::now() < until {
-                let mut at = POINT::default();
-                let _ = GetCursorPos(&mut at);
-                let hover = inside((at.x - self.at.x) as f32, (at.y - self.at.y) as f32);
-                if hover {
-                    until = Instant::now() + Duration::from_secs(2);
-                }
-                if hover != hovered {
-                    hovered = hover;
-                    draw(hover)?;
-                    self.present(1.0, 0.0)?;
-                }
+        let started = Instant::now();
+        let mut last = None;
+        while Instant::now() < until {
+            let mut cursor = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            let at = self.at.get();
+            let (x, y) = ((cursor.x - at.x) as f32, (cursor.y - at.y) as f32);
+            let hover = x >= 0.0 && y >= 0.0 && x < self.dib.width as f32 && y < self.dib.height as f32;
+            if hover {
+                until = until.max(Instant::now() + Duration::from_secs(2));
+            }
+            // Repaint when the mouse moves over it, and while the logo glints.
+            let now = hover.then_some((x as i32, y as i32));
+            let glinting = started.elapsed() < Duration::from_millis(1000);
+            let repaint = now != last || glinting;
+            if repaint {
+                last = now;
+                draw(x, y, hover)?;
+            }
+            if self.fall() || repaint {
+                self.present(1.0, 0.0)?;
+            }
+            unsafe {
                 let mut message = MSG::default();
                 while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                     match message.message {
-                        WM_LBUTTONUP => {
-                            clicked = true;
-                            break 'open;
+                        WM_LBUTTONUP => return Ok(Some((x, y))),
+                        // Replaced by a newer card: gone at once, so they never overlap.
+                        WM_CLOSE => {
+                            let _ = DestroyWindow(self.window);
+                            return Ok(None);
                         }
-                        WM_CLOSE => break 'open,
                         _ => {
                             DispatchMessageW(&message);
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(20));
             }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        Ok(None)
+    }
+
+    fn leave(&self) -> Result<()> {
+        if !unsafe { IsWindow(Some(self.window)) }.as_bool() {
+            return Ok(());
         }
         for step in (0..10).rev() {
             self.present(step as f32 / 10.0, 18.0)?;
             std::thread::sleep(Duration::from_millis(10));
         }
-        unsafe { DestroyWindow(self.window)? };
-        Ok(clicked)
+        unsafe { DestroyWindow(self.window) }
     }
 
     /// `width` and `height` are unscaled. It sits in the right-hand corner of
     /// `screen`, the top one if `top`.
-    fn new(title: &str, screen: RECT, width: f32, height: f32, top: bool, style: WINDOW_EX_STYLE) -> Result<Card> {
+    pub fn new(title: &str, screen: RECT, width: f32, height: f32, top: bool, style: WINDOW_EX_STYLE) -> Result<Card> {
         unsafe {
             let scale = GetDpiForSystem() as f32 / 96.0;
             let (w, h) = ((width * scale) as i32, (height * scale) as i32);
@@ -108,14 +198,16 @@ impl Card {
                 w!("STATIC"), &HSTRING::from(title), WS_POPUP | WINDOW_STYLE(0x100), // SS_NOTIFY: takes clicks
                 at.x, at.y, w, h, None, None, None, None,
             )?;
-            Ok(Card { window, dib: Dib::new(w, h)?, painter: Painter::new(true)?, at, scale })
+            let stacks = !top;
+            Ok(Card { window, dib: Dib::new(w, h)?, painter: Painter::new(true)?, at: Cell::new(at), screen, stacks, scale })
         }
     }
 
     /// Puts what was painted on screen. `shown` runs from 0 (hidden) to 1.
     fn present(&self, shown: f32, slide: f32) -> Result<()> {
         let ease = 1.0 - (1.0 - shown.clamp(0.0, 1.0)).powi(3);
-        let at = POINT { x: self.at.x, y: self.at.y + ((1.0 - ease) * slide * self.scale) as i32 };
+        let rest = self.at.get();
+        let at = POINT { x: rest.x, y: rest.y + ((1.0 - ease) * slide * self.scale) as i32 };
         let size = SIZE { cx: self.dib.width, cy: self.dib.height };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -137,7 +229,7 @@ impl Card {
 /// A slim "Recording in 3" pill at the top of the screen. False if cancelled.
 pub fn countdown(screen: RECT, stop: HANDLE) -> Result<bool> {
     const TOTAL: f32 = 2.4;
-    let card = Card::new("SnipText countdown", screen, 188.0, 40.0, true, WS_EX_TRANSPARENT)?;
+    let card = Card::new("Lumen countdown", screen, 188.0, 40.0, true, WS_EX_TRANSPARENT)?;
     let (s, painter) = (card.scale, &card.painter);
     let (width, height) = (card.dib.width as f32, card.dib.height as f32);
     let started = Instant::now();
@@ -175,18 +267,20 @@ pub fn countdown(screen: RECT, stop: HANDLE) -> Result<bool> {
     Ok(go)
 }
 
-/// "Screenshot saved", with a small picture of it. Copies it too. Returns true
-/// if it was clicked. It stays while the mouse is on it.
-pub fn captured(shot: &Shot, path: &str) -> Result<bool> {
+/// "Screenshot saved", with a small picture of it. Copies it too. A click opens
+/// Lumen. It stays while the mouse is on it.
+pub fn captured(shot: &Shot, path: &str) -> Result<()> {
     // A newer screenshot replaces the older notification.
     unsafe {
-        if let Ok(old) = FindWindowW(w!("STATIC"), w!("SnipText shot")) {
+        if let Ok(old) = FindWindowW(w!("STATIC"), w!("Lumen shot")) {
+            // It stops counting at once, so the new one does not sit above it.
+            let _ = ShowWindowAsync(old, SW_HIDE);
             let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
     let mut work = RECT::default();
-    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut work as *mut RECT).cast()), Default::default())? };
-    let card = Card::new("SnipText shot", work, 360.0, 108.0, false, WINDOW_EX_STYLE(0))?;
+    corner(&mut work)?;
+    let card = Card::new("Lumen shot", work, 360.0, 108.0, false, WINDOW_EX_STYLE(0))?;
     shot.copy(card.window)?;
     let name = path.rsplit_once('\\').map_or(path, |p| p.1);
     let (s, painter) = (card.scale, &card.painter);
@@ -201,27 +295,52 @@ pub fn captured(shot: &Shot, path: &str) -> Result<bool> {
         painter.picture(&shot.pixels, shot.width, shot.height, frame, false)?;
         painter.text("Screenshot saved", rect(150.0 * s, 20.0 * s, 200.0 * s, 22.0 * s), &painter.font(14.0 * s, true)?, false, 0xFFFFFF, 1.0)?;
         painter.text("Copied to the clipboard", rect(150.0 * s, 43.0 * s, 200.0 * s, 18.0 * s), &painter.font(11.5 * s, false)?, false, 0xFFFFFF, 0.65)?;
-        let hint = if hover { "Click to open and copy text" } else { name };
+        let hint = if hover { "Click to open Lumen" } else { name };
         painter.text(hint, rect(150.0 * s, 68.0 * s, 200.0 * s, 18.0 * s), &painter.font(11.0 * s, false)?, false, 0xFFFFFF, if hover { 0.95 } else { 0.4 })?;
         painter.end()
     };
-    card.stay(Duration::from_secs(6), draw, |x, y| x >= 0.0 && y >= 0.0 && x < width && y < height)
+    draw(false)?;
+    card.enter()?;
+    let clicked = card.hold(Duration::from_secs(6), |_, _, hover| draw(hover))?.is_some();
+    card.leave()?;
+    if clicked {
+        open_lumen(0);
+    }
+    Ok(())
 }
 
 /// A small two-line card in the bottom right corner, shown until dropped.
-pub struct Notice(Card);
+pub struct Notice {
+    card: Card,
+    title: String,
+    detail: String,
+}
 
 impl Notice {
     pub fn window(&self) -> HWND {
-        self.0.window
+        self.card.window
     }
 
-    /// Stays for a while, then slides away.
+    /// `glint` runs from 0 to 1 as light passes over the logo.
+    fn draw(&self, glint: f32, hover: bool) -> Result<()> {
+        let (s, painter, card) = (self.card.scale, &self.card.painter, &self.card);
+        let (width, height) = (card.dib.width as f32, card.dib.height as f32);
+        painter.begin(&card.dib, &card.dib.bounds())?;
+        unsafe { painter.target.Clear(None) };
+        painter.fill(rect(0.0, 0.0, width, height), 14.0 * s, if hover { CARD_HOVER } else { CARD }, 0.97)?;
+        painter.glare(18.0 * s, 23.0 * s, 20.0 * s, glint)?;
+        painter.text(&self.title, rect(52.0 * s, 12.0 * s, width - 60.0 * s, 22.0 * s), &painter.font(13.5 * s, true)?, false, 0xFFFFFF, 1.0)?;
+        painter.text(&self.detail, rect(52.0 * s, 35.0 * s, width - 60.0 * s, 18.0 * s), &painter.font(11.5 * s, false)?, false, 0xFFFFFF, 0.6)?;
+        painter.end()
+    }
+
+    /// Stays for a while, then slides away. A click opens Lumen.
     pub fn linger(self, time: Duration) {
-        std::thread::sleep(time);
-        for step in (0..10).rev() {
-            let _ = self.0.present(step as f32 / 10.0, 18.0);
-            std::thread::sleep(Duration::from_millis(12));
+        let started = Instant::now();
+        let held = self.card.hold(time, |_, _, hover| self.draw(started.elapsed().as_secs_f32(), hover));
+        let _ = self.card.leave();
+        if matches!(held, Ok(Some(_))) {
+            open_lumen(if self.title.contains("lip") { 2 } else if self.title.contains("Video") { 1 } else { 0 });
         }
     }
 }
@@ -229,29 +348,45 @@ impl Notice {
 impl Drop for Notice {
     fn drop(&mut self) {
         unsafe {
-            let _ = DestroyWindow(self.0.window);
+            let _ = DestroyWindow(self.card.window);
         }
     }
 }
 
 pub fn notice(title: &str, detail: &str) -> Result<Notice> {
     let mut work = RECT::default();
-    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut work as *mut RECT).cast()), Default::default())? };
+    corner(&mut work)?;
     let card = Card::new("Lumen notice", work, 340.0, 66.0, false, WINDOW_EX_STYLE(0))?;
+    let notice = Notice { card, title: title.into(), detail: detail.into() };
+    notice.draw(0.0, false)?;
+    notice.card.enter()?;
+    Ok(notice)
+}
+
+/// A one-line pill such as "Text copied". A click opens Lumen.
+pub fn pill(window_title: &str, symbol: &str, message: &str, before: impl FnOnce(HWND) -> Result<()>) -> Result<()> {
+    let mut work = RECT::default();
+    corner(&mut work)?;
+    let card = Card::new(window_title, work, 180.0, 44.0, false, WINDOW_EX_STYLE(0))?;
+    before(card.window)?;
     let (s, painter) = (card.scale, &card.painter);
-    let (width, height) = (card.dib.width as f32, card.dib.height as f32);
-    painter.begin(&card.dib, &card.dib.bounds())?;
-    unsafe { painter.target.Clear(None) };
-    painter.fill(rect(0.0, 0.0, width, height), 14.0 * s, CARD, 0.97)?;
-    painter.logo(18.0 * s, 23.0 * s, 20.0 * s)?;
-    painter.text(title, rect(52.0 * s, 12.0 * s, width - 60.0 * s, 22.0 * s), &painter.font(13.5 * s, true)?, false, 0xFFFFFF, 1.0)?;
-    painter.text(detail, rect(52.0 * s, 35.0 * s, width - 60.0 * s, 18.0 * s), &painter.font(11.5 * s, false)?, false, 0xFFFFFF, 0.6)?;
-    painter.end()?;
-    for step in 0..=10 {
-        card.present(step as f32 / 10.0, 18.0)?;
-        std::thread::sleep(Duration::from_millis(12));
+    let area = rect(0.0, 0.0, card.dib.width as f32, card.dib.height as f32);
+    let draw = |hover: bool| -> Result<()> {
+        painter.begin(&card.dib, &card.dib.bounds())?;
+        unsafe { painter.target.Clear(None) };
+        painter.fill(area, 14.0 * s, if hover { CARD_HOVER } else { CARD }, 0.97)?;
+        painter.text(symbol, rect(14.0 * s, 0.0, 24.0 * s, area.bottom), &painter.icons(14.0 * s)?, true, 0xFFFFFF, 1.0)?;
+        painter.text(message, area, &painter.font(14.0 * s, false)?, true, 0xFFFFFF, 1.0)?;
+        painter.end()
+    };
+    draw(false)?;
+    card.enter()?;
+    let clicked = card.hold(Duration::from_millis(1600), |_, _, hover| draw(hover))?.is_some();
+    card.leave()?;
+    if clicked {
+        open_lumen(0);
     }
-    Ok(Notice(card))
+    Ok(())
 }
 
 /// The part of that screen the taskbar leaves free.
@@ -279,7 +414,7 @@ pub fn saved(screen: RECT, path: &str, mic_missing: bool) -> Result<()> {
     const WAIT: Duration = Duration::from_secs(5);
     // Clear of the taskbar.
     let screen = work_area(screen);
-    let card = Card::new("SnipText saved", screen, 420.0, 72.0, false, WINDOW_EX_STYLE(0))?;
+    let card = Card::new("Lumen saved", screen, 420.0, 72.0, false, WINDOW_EX_STYLE(0))?;
     let (s, painter) = (card.scale, &card.painter);
     let (width, height) = (card.dib.width as f32, card.dib.height as f32);
     let (folder, name) = path.rsplit_once('\\').unwrap_or(("", path));
@@ -293,7 +428,7 @@ pub fn saved(screen: RECT, path: &str, mic_missing: bool) -> Result<()> {
         let ink = if hover { 0x000000 } else { 0xFFFFFF };
         painter.text("\u{E768}", rect(14.0 * s, 16.0 * s, 40.0 * s, 40.0 * s), &painter.icons(15.0 * s)?, true, ink, 1.0)?;
         let room = width - 130.0 * s;
-        let title = if hover { "Click to play" } else if mic_missing { "Video saved (no microphone)" } else { "Video saved" };
+        let title = if hover { "Click to open Lumen" } else if mic_missing { "Video saved (no microphone)" } else { "Video saved" };
         painter.text(title, rect(66.0 * s, 9.0 * s, room, 20.0 * s), &painter.font(13.5 * s, true)?, false, 0xFFFFFF, 1.0)?;
         painter.text(name, rect(66.0 * s, 29.0 * s, room, 17.0 * s), &painter.font(11.0 * s, false)?, false, 0xFFFFFF, 0.75)?;
         // Long folders lose their front, which matters least.
@@ -310,45 +445,15 @@ pub fn saved(screen: RECT, path: &str, mic_missing: bool) -> Result<()> {
     };
 
     draw(false, false)?;
-    for step in 0..=12 {
-        card.present(step as f32 / 12.0, 16.0)?;
-        std::thread::sleep(Duration::from_millis(14));
+    card.enter()?;
+    let on_button = |x: f32, y: f32| x >= button.left && x < button.right && y >= button.top && y < button.bottom;
+    let clicked = card.hold(WAIT, |x, y, hover| draw(hover, hover && on_button(x, y)))?;
+    card.leave()?;
+    match clicked {
+        Some((x, y)) if on_button(x, y) => reveal(path),
+        Some((x, _)) if x < 62.0 * s => play(path),
+        Some(_) => open_lumen(1),
+        None => {}
     }
-    let mut until = Instant::now() + WAIT;
-    let mut last = (false, false);
-    unsafe {
-        'open: while Instant::now() < until {
-            let mut at = POINT::default();
-            let _ = GetCursorPos(&mut at);
-            let (x, y) = ((at.x - card.at.x) as f32, (at.y - card.at.y) as f32);
-            let hover = x >= 0.0 && y >= 0.0 && x < width && y < height;
-            let over_button = x >= button.left && x < button.right && y >= button.top && y < button.bottom;
-            if hover {
-                until = Instant::now() + Duration::from_secs(2);
-            }
-            if (hover, over_button) != last {
-                last = (hover, over_button);
-                draw(hover, over_button)?;
-                card.present(1.0, 0.0)?;
-            }
-            let mut message = MSG::default();
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                if message.message == WM_LBUTTONUP {
-                    if over_button {
-                        reveal(path);
-                    } else {
-                        play(path);
-                    }
-                    break 'open;
-                }
-                DispatchMessageW(&message);
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        for step in (0..10).rev() {
-            card.present(step as f32 / 10.0, 16.0)?;
-            std::thread::sleep(Duration::from_millis(14));
-        }
-        DestroyWindow(card.window)
-    }
+    Ok(())
 }

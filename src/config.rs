@@ -18,9 +18,8 @@ pub struct Settings {
     /// Keep the last little while in memory, to be saved with a key.
     pub clip: bool,
     pub clip_seconds: u32,
-    /// The clip key: a Windows key code, and Ctrl 1, Alt 2, Shift 4.
-    pub clip_vk: u32,
-    pub clip_mods: u32,
+    /// The clip keys, any of which saves: (Windows key code, Ctrl 1 Alt 2 Shift 4).
+    pub clip_keys: Vec<(u32, u32)>,
     /// Save `clip_seconds` at once, without asking for the length.
     pub clip_auto: bool,
     /// Save a clip when a kill shows on screen in a game.
@@ -32,12 +31,12 @@ fn file() -> Result<String> {
     if let Ok(path) = std::env::var("LUMEN_SETTINGS") {
         return Ok(path);
     }
-    Ok(format!("{}\\SnipText\\settings.txt", known_folder(&FOLDERID_Profile)?))
+    Ok(format!("{}\\Lumen\\settings.txt", known_folder(&FOLDERID_Profile)?))
 }
 
 pub fn load() -> Result<Settings> {
     let mut settings = Settings {
-        videos: format!("{}\\SnipText", known_folder(&FOLDERID_Videos)?),
+        videos: format!("{}\\Lumen", known_folder(&FOLDERID_Videos)?),
         pictures: format!("{}\\Screenshots", known_folder(&FOLDERID_Pictures)?),
         countdown: true,
         open_window: false,
@@ -47,8 +46,7 @@ pub fn load() -> Result<Settings> {
         sound: 3,
         clip: false,
         clip_seconds: 30,
-        clip_vk: 0x77, // F8
-        clip_mods: 0,
+        clip_keys: vec![(0x77, 0)], // F8
         clip_auto: false,
         auto_kill: false,
     };
@@ -64,8 +62,20 @@ pub fn load() -> Result<Settings> {
             Some(("sound", value)) => settings.sound = value.parse().unwrap_or(3).min(3),
             Some(("clip", value)) => settings.clip = value == "on",
             Some(("clip_seconds", value)) => settings.clip_seconds = value.parse().unwrap_or(30).clamp(5, 180),
-            Some(("clip_vk", value)) => settings.clip_vk = value.parse().unwrap_or(0x77),
-            Some(("clip_mods", value)) => settings.clip_mods = value.parse().unwrap_or(0) & 7,
+            // Before there could be several keys.
+            Some(("clip_vk", value)) => settings.clip_keys[0].0 = value.parse().unwrap_or(0x77),
+            Some(("clip_mods", value)) => settings.clip_keys[0].1 = value.parse().unwrap_or(0) & 7,
+            Some(("clip_keys", value)) => {
+                let keys: Vec<(u32, u32)> = value
+                    .split(',')
+                    .filter_map(|k| k.split_once(':'))
+                    .filter_map(|(vk, mods)| Some((vk.parse().ok()?, mods.parse::<u32>().ok()? & 7)))
+                    .take(3)
+                    .collect();
+                if !keys.is_empty() {
+                    settings.clip_keys = keys;
+                }
+            }
             Some(("clip_auto", value)) => settings.clip_auto = value == "on",
             Some(("auto_kill", value)) => settings.auto_kill = value == "on",
             _ => {}
@@ -78,9 +88,11 @@ impl Settings {
     pub fn save(&self) -> Result<()> {
         let on = |flag: bool| if flag { "on" } else { "off" };
         let text = format!(
-            "videos={}\npictures={}\ncountdown={}\nopen_window={}\nfps={}\nmbps={}\ncodec={}\nsound={}\nclip={}\nclip_seconds={}\nclip_vk={}\nclip_mods={}\nclip_auto={}\nauto_kill={}\n",
+            "videos={}\npictures={}\ncountdown={}\nopen_window={}\nfps={}\nmbps={}\ncodec={}\nsound={}\nclip={}\nclip_seconds={}\nclip_keys={}\nclip_auto={}\nauto_kill={}\n",
             self.videos, self.pictures, on(self.countdown), on(self.open_window), self.fps, self.mbps, if self.hevc { "hevc" } else { "h264" }, self.sound,
-            on(self.clip), self.clip_seconds, self.clip_vk, self.clip_mods, on(self.clip_auto), on(self.auto_kill)
+            on(self.clip), self.clip_seconds,
+            self.clip_keys.iter().map(|(vk, mods)| format!("{vk}:{mods}")).collect::<Vec<_>>().join(","),
+            on(self.clip_auto), on(self.auto_kill)
         );
         let path = file()?;
         let written = std::path::Path::new(&path)

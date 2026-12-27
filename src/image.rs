@@ -135,9 +135,15 @@ impl Shot {
 
     /// Text found in the picture, one line per line. Empty if there is none.
     pub fn read_text(&self) -> Result<String> {
+        self.read_text_within(u32::MAX)
+    }
+
+    /// As `read_text`, but never enlarged past `most` pixels: whole screens
+    /// read well as they are, and enlarging them costs much more.
+    pub fn read_text_within(&self, most: u32) -> Result<String> {
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()
             .or_else(|_| OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from("en-US"))?))?;
-        let (width, height, pixels) = self.for_reading(OcrEngine::MaxImageDimension()?)?;
+        let (width, height, pixels) = self.for_reading(OcrEngine::MaxImageDimension()?.min(most))?;
         let writer = DataWriter::new()?;
         writer.WriteBytes(&pixels)?;
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(

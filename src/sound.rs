@@ -16,6 +16,8 @@ struct Source {
     /// How far into the future the device stamps its sound. Some speakers report
     /// when a sound will be heard instead of when it was made.
     ahead: i64,
+    lost: bool, // the device stopped answering
+    mic: bool,
 }
 
 impl Source {
@@ -38,7 +40,7 @@ impl Source {
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 5_000_000, 0, &format, None)?;
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
-            Ok(Source { client, capture, waiting: VecDeque::new(), ahead: 0 })
+            Ok(Source { client, capture, waiting: VecDeque::new(), ahead: 0, lost: false, mic: !loopback })
         }
     }
 
@@ -48,7 +50,15 @@ impl Source {
     fn read(&mut self, base: i64, given: u64) {
         let mut packets = Vec::new();
         unsafe {
-            while self.capture.GetNextPacketSize().is_ok_and(|frames| frames > 0) {
+            loop {
+                match self.capture.GetNextPacketSize() {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => {
+                        self.lost = true;
+                        break;
+                    }
+                }
                 let (mut data, mut frames, mut flags, mut at) = (std::ptr::null_mut(), 0, 0, 0u64);
                 if self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut at)).is_err() {
                     break;
@@ -169,9 +179,10 @@ impl Sound {
         self.base = clock();
     }
 
-    /// True once Windows has switched to another speaker or microphone.
+    /// True once Windows has switched to another speaker or microphone, or one
+    /// of those being heard has stopped answering.
     pub fn changed(&self) -> bool {
-        defaults() != self.defaults
+        defaults() != self.defaults || self.sources.iter().any(|s| s.lost)
     }
 
     /// Carries on the timeline of the one being replaced.
@@ -191,6 +202,12 @@ impl Sound {
     /// The mix from where the last call ended up to `until` (100 ns units):
     /// the samples, their start and their length.
     pub fn mix(&mut self, until: i64) -> Option<(Vec<i16>, i64, i64)> {
+        let (pc, mic, time, length) = self.apart(until)?;
+        Some((add(&pc, &mic), time, length))
+    }
+
+    /// As `mix`, but what the PC plays and what the microphone hears stay apart.
+    pub fn apart(&mut self, until: i64) -> Option<(Vec<i16>, Vec<i16>, i64, i64)> {
         for source in &mut self.sources {
             source.read(self.base, self.given);
         }
@@ -199,16 +216,25 @@ impl Sound {
         if frames < RATE as u64 / 100 {
             return None;
         }
-        let mut mixed = vec![0i32; frames as usize * 2];
+        let mut mixed = [vec![0i16; frames as usize * 2], vec![0i16; frames as usize * 2]];
         for source in &mut self.sources {
-            for (total, sample) in mixed.iter_mut().zip(source.waiting.drain(..source.waiting.len().min(frames as usize * 2))) {
-                *total += sample as i32;
+            let part = &mut mixed[usize::from(source.mic)];
+            for (total, sample) in part.iter_mut().zip(source.waiting.drain(..source.waiting.len().min(frames as usize * 2))) {
+                *total = total.saturating_add(sample);
             }
         }
         let time = (self.given * 10_000_000 / RATE as u64) as i64;
         self.given = due;
         let end = (due * 10_000_000 / RATE as u64) as i64;
-        let pcm = mixed.into_iter().map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16).collect();
-        Some((pcm, time, end - time))
+        let [pc, mic] = mixed;
+        Some((pc, mic, time, end - time))
     }
+}
+
+/// Two sounds at once. Either may be empty.
+pub fn add(one: &[i16], other: &[i16]) -> Vec<i16> {
+    if other.is_empty() {
+        return one.to_vec();
+    }
+    one.iter().zip(other).map(|(a, b)| a.saturating_add(*b)).collect()
 }

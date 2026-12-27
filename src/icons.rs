@@ -26,6 +26,11 @@ pub fn path(symbol: char) -> Option<(&'static str, bool)> {
         '\u{E946}' => "O12 12 9 M12 11 V16.5 M12 7.5 V8", // info
         '\u{E9E9}' => "M3.5 7 H12.5 M17.5 7 H20.5 M3.5 17 H6.5 M11.5 17 H20.5 O15 7 2.5 O9 17 2.5", // sliders
         '\u{E70F}' => "M4 20 L5 15.5 L16 4.5 L19.5 8 L8.5 19 Z M13.5 7 L17 10.5", // pencil
+        '\u{E722}' => "M3 8 H7 L9 5 H15 L17 8 H21 V19 H3 Z O12 13 3.5", // camera
+        '\u{E74F}' => "M3 9 H7 L12 5 V19 L7 15 H3 Z M16 9 L22 15 M22 9 L16 15", // no sound
+        '\u{E767}' => "M3 9 H7 L12 5 V19 L7 15 H3 Z M15.5 9 C17 10.5 17 13.5 15.5 15 M18.5 6.5 C22 9.5 22 14.5 18.5 17.5", // sound
+        '\u{E7F4}' => "R3 4 18 12 2 M8 20 H16 M12 16 V20", // the PC
+        '\u{E720}' => "R9 3 6 11 3 M5.5 11 C5.5 19.5 18.5 19.5 18.5 11 M12 17.5 V21", // microphone
         _ => return None,
     };
     Some((path, symbol == '\u{E768}'))

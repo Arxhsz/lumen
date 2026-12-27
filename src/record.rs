@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const STOP_EVENT: PCWSTR = w!("SnipTextStopRecording");
+const STOP_EVENT: PCWSTR = w!("LumenStopRecording");
 
 static KEYS_READY: AtomicBool = AtomicBool::new(false);
 static STOP_CLICKED: AtomicBool = AtomicBool::new(false);
@@ -101,8 +101,14 @@ fn strip_to_nv12(bgra: &[u8], width: usize, luma: &mut [u8], chroma: &mut [u8]) 
 }
 
 /// One way of getting the screen into the file.
-/// Adds an AAC sound track (160 kbps) fed with 48 kHz stereo samples.
-pub fn add_sound(writer: &IMFSinkWriter) -> Result<u32> {
+/// The size of each kind of sound track, in bytes a second. Windows lists a
+/// file's tracks in no useful order, so this is also how they are told apart.
+pub const MIXED: u32 = 20_000;
+pub const PC_ONLY: u32 = 24_000;
+pub const MIC_ONLY: u32 = 16_000;
+
+/// Adds an AAC sound track fed with 48 kHz stereo samples.
+pub fn add_sound(writer: &IMFSinkWriter, bytes: u32) -> Result<u32> {
     unsafe {
         let track = |format: &windows::core::GUID, bytes: u32| -> Result<IMFMediaType> {
             let media = MFCreateMediaType()?;
@@ -114,7 +120,7 @@ pub fn add_sound(writer: &IMFSinkWriter) -> Result<u32> {
             media.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes)?;
             Ok(media)
         };
-        let audio = writer.AddStream(&track(&MFAudioFormat_AAC, 20_000)?)?;
+        let audio = writer.AddStream(&track(&MFAudioFormat_AAC, bytes)?)?;
         let samples = track(&MFAudioFormat_PCM, crate::sound::RATE * 4)?;
         samples.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
         writer.SetInputMediaType(audio, &samples, None)?;
@@ -292,7 +298,7 @@ impl Video {
                 input
             };
             writer.SetInputMediaType(stream, &input, None)?;
-            let audio = if sound { Some(add_sound(&writer)?) } else { None };
+            let audio = if sound { Some(add_sound(&writer, MIXED)?) } else { None };
             writer.BeginWriting()?;
             Ok((Video { writer, stream, audio, width: width as usize, height: height as usize }, input))
         }
@@ -413,7 +419,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 fn badge(class: PCWSTR, x: i32, y: i32, width: i32, height: i32) -> Result<HWND> {
     unsafe {
         let window = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, class, w!("SnipText recording"), WS_POPUP,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, class, w!("Lumen recording"), WS_POPUP,
             x, y, width, height, None, None, Some(GetModuleHandleW(None)?.into()), None,
         )?;
         SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE)?;
@@ -474,7 +480,7 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
-            lpszClassName: w!("SnipTextStop"),
+            lpszClassName: w!("LumenStop"),
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             hCursor: LoadCursorW(None, IDC_HAND)?,
             ..Default::default()
