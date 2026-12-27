@@ -39,12 +39,15 @@ clip key (F8 unless you change it; you can have up to three) saves it.
   looks at the picture; it does not touch the game. It will miss kills that show
   no matching text.
 
-The clip window plays the chosen part. Closing it without saving keeps the
-whole clip. Kill clips are always 30 seconds and are marked **Kill**.
+The clip records the window you are using. The clip window plays the chosen
+part, with a playhead you can drag, and lets you keep the PC sound, the
+microphone, both or neither. Closing it without saving keeps the whole clip.
+Kill clips are always 30 seconds and are marked **Kill**.
 
 Clips are listed under *Clips*, where they can be trimmed again, renamed, given
-a nickname, and shared like videos. Expect up to about
-600 MB of memory while clipping a busy game.
+a nickname, and shared like videos. They use the frame rate, codec and bitrate
+from *General*. At 32 Mbps the last 3 minutes can take about 750 MB of memory
+while a game is busy; a lower bitrate takes less.
 
 ## Sharing
 
