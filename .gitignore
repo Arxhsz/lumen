@@ -2,3 +2,4 @@ target/
 *.exe
 *.log
 *.mp4
+/dist

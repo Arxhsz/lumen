@@ -104,7 +104,7 @@ The installer offers Install, Update or Reinstall, a start-at-sign-in switch, an
 
 The version is shown beside the name in the app. Lumen checks the GitHub releases when it starts and twice a day, and asks before updating. **Automatic updates** (Settings, More) installs a new version by itself while you are away from the PC. The download is checked against the SHA-256 published with the release.
 
-To publish a release, tag it `vX.Y.Z`, attach `LumenSetup.exe` and `LumenSetup.exe.sha256`, and mark it latest.
+To publish a release, run `release.ps1`, tag it `vX.Y.Z`, attach the two files from `dist\`, and mark it latest.
 
 ## Build
 
