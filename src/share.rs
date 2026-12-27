@@ -197,6 +197,8 @@ fn remember(list: &[(String, u64)]) -> Result<()> {
 fn set_up(login: &str, who: &str) -> Result<bool> {
     let repo = format!("repos/{login}/{REPOSITORY}");
     if api("GET", &format!("{repo}/pages"), None, ".status").is_ok() {
+        // An old page still opens links, so failing here is no reason to stop.
+        let _ = bring_up_to_date(&repo, who);
         return Ok(true);
     }
     match api("GET", &repo, None, ".description") {
@@ -238,6 +240,28 @@ fn set_up(login: &str, who: &str) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Replaces page files that have changed since they were uploaded.
+fn bring_up_to_date(repo: &str, who: &str) -> Result<()> {
+    if api("GET", repo, None, ".description")? != DESCRIPTION {
+        return Ok(());
+    }
+    for (name, contents) in PAGE {
+        if ![".html", ".js", ".css"].iter().any(|end| name.ends_with(end)) {
+            continue;
+        }
+        let path = format!("{repo}/contents/{name}");
+        let ours: Vec<u8> = contents.iter().copied().filter(|&b| b != b'\r').collect();
+        let ours = base64(&ours, false);
+        let theirs: String = api("GET", &path, None, ".content")?.split_whitespace().collect();
+        if theirs != ours {
+            let sha = api("GET", &path, None, ".sha")?;
+            let body = format!("{{\"message\":\"Share page\",\"content\":\"{ours}\",\"sha\":\"{sha}\",\"author\":{who},\"committer\":{who}}}");
+            api("PUT", &path, Some(&body), ".content.sha")?;
+        }
+    }
+    Ok(())
 }
 
 struct Upload {
