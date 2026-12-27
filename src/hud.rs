@@ -33,24 +33,23 @@ pub fn raise(window: HWND) {
     }
 }
 
-/// Where a showing pop-up should rest: next to the nearest one between it and
-/// the edge it stacks from, or at that edge once nothing is.
-fn resting(me: HWND, screen: RECT, y: i32, h: i32, gap: i32, high: bool) -> i32 {
-    let mut rest = if high { screen.top } else { screen.bottom - h - gap };
+/// Where a showing pop-up should rest: just above the nearest one under it, or
+/// at the bottom once nothing is.
+fn resting(me: HWND, screen: RECT, y: i32, h: i32, gap: i32) -> i32 {
+    let mut rest = screen.bottom - h - gap;
     for title in TITLES() {
         let mut after = None;
         while let Ok(window) = unsafe { FindWindowExW(None, after, w!("STATIC"), title) } {
             after = Some(window);
             let mut other = RECT::default();
             let showing = window != me && unsafe { IsWindowVisible(window).as_bool() && GetWindowRect(window, &mut other).is_ok() };
-            let past = if high { other.top < y } else { other.top > y };
-            let ahead = past || (other.top == y && window.0 as usize > me.0 as usize);
-            if showing && ahead && other.right > screen.left && other.left < screen.right && other.bottom <= screen.bottom {
-                rest = if high { rest.max(other.bottom + gap / 2) } else { rest.min(other.top - h - gap / 2) };
+            let under = other.top > y || (other.top == y && window.0 as usize > me.0 as usize);
+            if showing && under && other.right > screen.left && other.left < screen.right && other.bottom <= screen.bottom {
+                rest = rest.min(other.top - h - gap / 2);
             }
         }
     }
-    rest.clamp(screen.top, (screen.bottom - h).max(screen.top))
+    rest.max(screen.top)
 }
 
 /// Where cards go: the main screen's free area. Tests can send them to another
@@ -82,8 +81,8 @@ fn open_lumen(page: usize) {
 
 /// Where the next pop-up of height `h` goes: at the bottom of `screen`, or just
 /// above the ones already showing there (they may belong to other processes).
-pub fn free_spot(screen: RECT, h: i32, gap: i32, high: bool) -> i32 {
-    let mut y = if high { screen.top } else { screen.bottom - h - gap };
+pub fn free_spot(screen: RECT, h: i32, gap: i32) -> i32 {
+    let mut y = screen.bottom - h - gap;
     for title in TITLES() {
         let mut after = None;
         while let Ok(window) = unsafe { FindWindowExW(None, after, w!("STATIC"), title) } {
@@ -91,11 +90,11 @@ pub fn free_spot(screen: RECT, h: i32, gap: i32, high: bool) -> i32 {
             let mut other = RECT::default();
             let showing = unsafe { IsWindowVisible(window).as_bool() && GetWindowRect(window, &mut other).is_ok() };
             if showing && other.right > screen.left && other.left < screen.right && other.bottom <= screen.bottom {
-                y = if high { y.max(other.bottom + gap / 2) } else { y.min(other.top - h - gap / 2) };
+                y = y.min(other.top - h - gap / 2);
             }
         }
     }
-    y.clamp(screen.top, (screen.bottom - h).max(screen.top))
+    y.max(screen.top)
 }
 
 pub struct Card {
@@ -104,7 +103,6 @@ pub struct Card {
     pub painter: Painter,
     at: Cell<POINT>,
     screen: RECT,
-    high: bool, // stacked from the top, over a game
     stacks: bool, // falls into place when the one under it goes
     pub scale: f32,
 }
@@ -117,7 +115,7 @@ impl Card {
         }
         let mut at = self.at.get();
         let gap = (16.0 * self.scale) as i32;
-        let rest = resting(self.window, self.screen, at.y, self.dib.height, gap, self.high);
+        let rest = resting(self.window, self.screen, at.y, self.dib.height, gap);
         if rest == at.y {
             return false;
         }
@@ -201,21 +199,9 @@ impl Card {
             let scale = GetDpiForSystem() as f32 / 96.0;
             let (w, h) = ((width * scale) as i32, (height * scale) as i32);
             let gap = (16.0 * scale) as i32;
-            let high = crate::quiet::gaming() || crate::quiet::filling();
-            // At the top, keep clear of the clipping logo if it is up there.
-            let mut right = screen.right - gap;
-            let mut logo = RECT::default();
-            let found = FindWindowW(w!("LumenBadge"), None).is_ok_and(|l| IsWindowVisible(l).as_bool() && GetWindowRect(l, &mut logo).is_ok());
-            if high && found && logo.right > right - w && logo.left < screen.right && logo.top < screen.top + 3 * h {
-                right = logo.left - gap / 2;
-            }
             let at = POINT {
-                x: right - w,
-                y: match (top, high) {
-                    (true, true) => screen.top,
-                    (true, false) => screen.top + gap,
-                    _ => free_spot(screen, h, gap, high),
-                },
+                x: screen.right - w - gap,
+                y: if top { screen.top + gap } else { free_spot(screen, h, gap) },
             };
             let window = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | style,
@@ -223,7 +209,7 @@ impl Card {
                 at.x, at.y, w, h, None, None, None, None,
             )?;
             let stacks = !top;
-            Ok(Card { window, dib: Dib::new(w, h)?, painter: Painter::new(true)?, at: Cell::new(at), screen, stacks, high, scale })
+            Ok(Card { window, dib: Dib::new(w, h)?, painter: Painter::new(true)?, at: Cell::new(at), screen, stacks, scale })
         }
     }
 
@@ -231,9 +217,7 @@ impl Card {
     fn present(&self, shown: f32, slide: f32) -> Result<()> {
         let ease = 1.0 - (1.0 - shown.clamp(0.0, 1.0)).powi(3);
         let rest = self.at.get();
-        // Cards at the top come down into place, the others rise.
-        let from = if self.high { -slide } else { slide };
-        let at = POINT { x: rest.x, y: rest.y + ((1.0 - ease) * from * self.scale) as i32 };
+        let at = POINT { x: rest.x, y: rest.y + ((1.0 - ease) * slide * self.scale) as i32 };
         let size = SIZE { cx: self.dib.width, cy: self.dib.height };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
