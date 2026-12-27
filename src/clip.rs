@@ -231,13 +231,11 @@ pub fn run() -> Result<()> {
         let keyboard = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: window };
         RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32)?;
 
-        // Said once per start. The fresh starts clipping makes on its own
-        // (a screen change, new settings) are not news.
-        let started = announce();
+        // The logo alone says clipping is on; no words.
         crate::badge::show();
         let mut failures = 0;
         while WaitForSingleObject(stop, 0) != WAIT_OBJECT_0 {
-            match session(stop, &started) {
+            match session(stop) {
                 Ok(()) => failures = 0,
                 // A screen that went to sleep or a driver restart: start again shortly.
                 Err(error) => {
@@ -256,23 +254,20 @@ pub fn run() -> Result<()> {
     }
 }
 
-/// "Clipping is starting", then "Clipping started" once told it has.
-fn announce() -> SyncSender<()> {
-    let (send, receive) = sync_channel(1);
-    std::thread::spawn(move || {
-        let starting = hud::notice("Clipping is starting", "One moment").ok();
-        let up = receive.recv_timeout(Duration::from_secs(20)).is_ok();
-        drop(starting);
-        if !up {
-            return; // the trouble is reported by whoever is trying
+/// Held while the screen is really being recorded, so the logos can show it.
+struct Writing(HANDLE);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
         }
-        let key = config::load().ok().and_then(|s| s.clip_keys.first().map(|k| key_name(k.0, k.1)));
-        let detail = format!("Press {} to keep what just happened", key.unwrap_or_else(|| "F8".into()));
-        if let Ok(notice) = hud::notice("Clipping started", &detail) {
-            notice.linger(Duration::from_secs(3));
-        }
-    });
-    send
+    }
+}
+
+/// True while clipping is running and keeping the screen.
+pub fn writing() -> bool {
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("LumenClipWriting")).map(|m| CloseHandle(m)).is_ok() }
 }
 
 /// The screen with the window in front, and its rectangle.
@@ -390,7 +385,7 @@ fn reader(words: Vec<String>, kills: std::sync::mpsc::Sender<()>) -> SyncSender<
 
 /// Keeps clipping until told to stop or something changes that needs a fresh
 /// start (another screen, new settings).
-fn session(stop: HANDLE, announced: &SyncSender<()>) -> Result<()> {
+fn session(stop: HANDLE) -> Result<()> {
     let mut settings = config::load()?;
     listen_for(&settings.clip_keys);
     let monitor = front_screen().0;
@@ -435,8 +430,8 @@ fn session(stop: HANDLE, announced: &SyncSender<()>) -> Result<()> {
     let mut quiet_until = Instant::now(); // no new kill clips before this
     WANTED.store(false, Ordering::Relaxed);
 
-    let _ = announced.try_send(()); // the screen is being watched
     let timer = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)? };
+    let mut writing = None; // set once pictures are going in
     let result = loop {
         let mut message = MSG::default();
         unsafe {
@@ -474,6 +469,9 @@ fn session(stop: HANDLE, announced: &SyncSender<()>) -> Result<()> {
         }
         if let Err(error) = card.picture(now - current_start, 10_000_000 / fps as i64) {
             break Err(error);
+        }
+        if writing.is_none() {
+            writing = unsafe { CreateMutexW(None, false, w!("LumenClipWriting")).ok().map(Writing) };
         }
         if let Some(sound) = sound.as_mut().filter(|s| s.working()) {
             if let Some((pc, mic, time, _)) = sound.apart(now - 1_500_000) {
@@ -659,7 +657,9 @@ fn save(pieces: &VecDeque<Piece>, sounds: &VecDeque<Heard>, now: i64, settings: 
             }
             Ok(path)
         });
-        if saved.is_ok() {
+        // While a video is being recorded, clipping keeps quiet: one at a time.
+        let quiet = crate::record::running();
+        if saved.is_ok() && !quiet {
             crate::chime::play(crate::chime::Chime::Clip);
         }
         match saved {
@@ -668,6 +668,7 @@ fn save(pieces: &VecDeque<Piece>, sounds: &VecDeque<Heard>, now: i64, settings: 
                     let _ = std::process::Command::new(exe).arg("--trim").arg(&path).spawn();
                 }
             }
+            Ok(_) if quiet => {}
             Ok(_) => {
                 let title = if by_kill { "Kill clipped (30 seconds)" } else { "Clip saved" };
                 if let Ok(notice) = hud::notice(title, "It is under Clips in Lumen") {

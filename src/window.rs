@@ -22,6 +22,11 @@ const WHITE: u32 = 0xFFFFFF;
 const TITLE: f32 = 40.0; // height of the title bar
 const GLYPHS: [&str; 6] = ["\u{E8C8}", "\u{E8B9}", "\u{E7A8}", "\u{E838}", "\u{E722}", "\u{E8A9}"]; // copy, picture, crop, folder, camera, grid
 const BUTTONS: [&str; 6] = ["Copy text", "Copy image", "Crop", "Folder", "New snip", "Open Lumen"];
+// What each button does, shown once the mouse rests on it. The last three are the title bar's.
+const TIPS: [&str; 9] = [
+    "All of it, or what you highlight", "Copy the picture", "Keep just a part", "Show the file", "Take another",
+    "All your screenshots", "Minimise", "Maximise", "Close",
+];
 const EM_GETSEL: u32 = 0x00B0;
 
 struct State {
@@ -32,6 +37,7 @@ struct State {
     brush: HBRUSH,
     font: HFONT,
     hover: Option<usize>,
+    rested: bool, // the mouse has stayed on that button
     pressed: Option<usize>,
     done: Option<usize>, // button that last succeeded
     again: bool,
@@ -171,13 +177,24 @@ impl State {
             let done = self.done == Some(i);
             let glyph = if done { "\u{E73E}" } else { GLYPHS[i] };
             let label = if done { "Copied" } else if i == 2 && self.cropping { "Drag on it" } else { BUTTONS[i] };
-            let left = D2D_RECT_F { left: area.left + 1.0 * s, right: area.left + 25.0 * s, ..*area };
+            // The icon and its words are centred together.
+            let start = (area.left + area.right - 24.0 * s - painter.width(label, &font)) / 2.0;
+            let left = D2D_RECT_F { left: start, right: start + 20.0 * s, ..*area };
             painter.text(glyph, left, &glyphs, true, ink, 1.0)?;
-            painter.text(label, D2D_RECT_F { left: left.right, ..*area }, &font, false, ink, 1.0)?;
+            painter.text(label, D2D_RECT_F { left: start + 24.0 * s, ..*area }, &font, false, ink, 1.0)?;
         }
 
         painter.fill(l.text, 8.0 * s, CARD, 1.0)?;
         painter.logo(14.0 * s, 11.0 * s, 18.0 * s)?;
+        if let Some(i) = self.hover.filter(|_| self.rested && self.from.is_none()) {
+            let area = l.buttons.iter().chain(&l.caption).nth(i).copied().unwrap_or_default();
+            let small = painter.font(11.0 * s, false)?;
+            let wide = painter.width(TIPS[i], &small) + 18.0 * s;
+            let x = ((area.left + area.right - wide) / 2.0).clamp(6.0 * s, client.right as f32 - wide - 6.0 * s);
+            let tip = rect(x, area.bottom + 3.0 * s, wide, 20.0 * s);
+            painter.fill(tip, 6.0 * s, 0x2A2A2A, 1.0)?;
+            painter.text(TIPS[i], tip, &small, true, WHITE, 1.0)?;
+        }
         painter.end()?;
         unsafe { BitBlt(dc, 0, 0, client.right, client.bottom, Some(dib.dc), 0, 0, SRCCOPY) }
     }
@@ -306,6 +323,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let now = button_at(window, lparam);
                 if now != state.hover {
                     state.hover = now;
+                    state.rested = false;
+                    if now.is_some() {
+                        SetTimer(Some(window), 1, 500, None);
+                    }
                     let _ = InvalidateRect(Some(window), None, false);
                 }
                 let mut track = TRACKMOUSEEVENT {
@@ -315,6 +336,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     dwHoverTime: 0,
                 };
                 let _ = TrackMouseEvent(&mut track);
+            }
+            WM_TIMER => {
+                let _ = KillTimer(Some(window), 1);
+                state.rested = true;
+                let _ = InvalidateRect(Some(window), None, false);
             }
             // Alt+Tab or a prompt took the mouse: forget the half drawn box.
             WM_CAPTURECHANGED => {
@@ -484,6 +510,7 @@ pub fn show(shot: Shot, path: String, fresh: bool) -> Result<bool> {
                 brush: CreateSolidBrush(COLORREF(bgr(CARD))),
                 font,
                 hover: None,
+                rested: false,
                 pressed: None,
                 done: None,
                 again: false,

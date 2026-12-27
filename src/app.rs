@@ -172,6 +172,7 @@ enum Action {
     Clip,
     ClipSeconds(u32),
     ClipAuto(bool),
+    Instant(bool), // the clip key saves all 3 minutes without asking
     BindKey(usize),
     RemoveKey(usize),
     Tab(usize),
@@ -224,7 +225,8 @@ struct State {
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
-    shine: Instant, // the logo glints every few seconds
+    shine: Instant, // the drifting light round the search box
+    length_before: u32, // the clip length to go back to after "Save 3 min"
     viewer: Option<Viewer>, // the video being watched
     full: bool,             // it covers the whole screen
     seeking: bool,
@@ -261,7 +263,7 @@ fn find(folder: &str, extension: &str) -> Vec<Item> {
         let Ok(entries) = std::fs::read_dir(folder) else { return };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 if deeper {
                     read(&path, extension, false, into);
                 }
@@ -286,7 +288,7 @@ fn find(folder: &str, extension: &str) -> Vec<Item> {
 
 /// Nicknames, and which renamed files were kill clips: "path<TAB>name<TAB>kill".
 fn names() -> HashMap<String, (String, bool)> {
-    let file = setup::install_folder().map(|f| f.join("names.txt"));
+    let file = config::data_folder().map(|f| f.join("names.txt"));
     let text = file.ok().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
     text.lines()
         .filter_map(|line| {
@@ -298,7 +300,7 @@ fn names() -> HashMap<String, (String, bool)> {
 }
 
 fn save_names(names: &HashMap<String, (String, bool)>) {
-    let Ok(folder) = setup::install_folder() else { return };
+    let Ok(folder) = config::data_folder() else { return };
     let text: String =
         names.iter().map(|(path, (name, kill))| format!("{path}\t{name}\t{}\n", if *kill { "kill" } else { "-" })).collect();
     let _ = std::fs::create_dir_all(&folder);
@@ -391,7 +393,8 @@ fn seconds_long(path: &str) -> Option<u32> {
 }
 
 /// The name of a button, shown when the mouse rests on it.
-fn tip(action: Action, page: usize) -> Option<&'static str> {
+fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
+    // Every button is listed, so a new one cannot be left without a name.
     Some(match action {
         Action::Close => "Close",
         Action::Minimise => "Minimise",
@@ -401,15 +404,63 @@ fn tip(action: Action, page: usize) -> Option<&'static str> {
         Action::Rename(_) => "Name or rename",
         Action::Trim(_) if page == 1 => "Edit video",
         Action::Trim(_) => "Edit clip",
+        Action::OpenFolder => "Open it in File Explorer",
+        Action::ChangeVideos | Action::ChangePictures => "Pick another folder",
+        Action::Fps(_) => "Frames per second",
+        Action::Rate(0) => "Lumen picks the bitrate",
+        Action::Rate(_) => "Megabits per second",
+        Action::Codec(false) => "Plays anywhere",
+        Action::Codec(true) => "Smaller files",
+        Action::Countdown => "Count down before recording",
+        Action::OpenWindow => "Skip the notification",
+        Action::Startup => "Start with Windows",
+        Action::Select if selecting => "Stop picking",
+        Action::Select => "Pick several",
+        Action::SelectAll => "Pick everything here",
+        Action::DeleteSelected => "To the Recycle Bin",
+        Action::Profile => "Open GitHub",
+        Action::Sound(0) => "No sound",
+        Action::Sound(1) => "PC sound only",
+        Action::Sound(2) => "Microphone only",
+        Action::Sound(_) => "PC and microphone",
+        Action::StopSharing => "Every link stops working",
+        Action::Clip => "Keep the last minutes ready",
+        Action::ClipSeconds(_) => "How long a clip is",
+        Action::Instant(false) => "The key opens the trim window",
+        Action::Instant(true) => "The key saves 3 minutes at once",
+        Action::ClipAuto(false) => "Trim each clip yourself",
+        Action::ClipAuto(true) => "Save without asking",
+        Action::BindKey(_) => "Press new keys",
+        Action::BindOpen => "Choose the keys",
+        Action::RemoveKey(_) | Action::ClearOpen => "Remove this key",
+        Action::Tab(0) => "Folders, video and startup",
+        Action::Tab(1) => "Clip settings",
+        Action::Tab(_) => "Search, sounds and sharing",
+        Action::CancelEdit | Action::CancelBind => "Cancel",
+        Action::SaveNickname => "A name shown only in Lumen",
+        Action::RenameFile => "Changes the file's name",
+        Action::AutoKill => "Clip kills by itself",
+        Action::EditWords => "Opens the list in Notepad",
         Action::PlayPause => "Play or pause (Space)",
         Action::FullScreen => "Full screen (F)",
         Action::ClosePlayer => "Close the video",
-        Action::CancelEdit | Action::CancelBind => "Cancel",
-        Action::RemoveKey(_) | Action::ClearOpen => "Remove this key",
         Action::ClearSearch => "Clear the search",
-        Action::Select => "Pick several",
-        _ => return None,
+        Action::SearchOn => "Search by words in pictures",
+        Action::ObjectsOn => "Search by things in pictures",
+        Action::SoundsOn => "Lumen's own sounds",
+        Action::Tutorial => "Show the tutorial",
+        Action::Credits => "Open the credits",
+        Action::GitHub => "For sharing videos",
+        // The sidebar, cards, timeline and search box explain themselves.
+        Action::Page(_) | Action::Open(_) | Action::Seek | Action::Search => return None,
     })
+}
+
+/// Where a key's name goes: the middle of its button, unless it is so long that
+/// it would run under the cross, and then the middle of what is left.
+fn words_in(button: D2D_RECT_F, width: f32, cross: f32) -> D2D_RECT_F {
+    let clear = (button.right - button.left + width) / 2.0 <= button.right - button.left - cross;
+    D2D_RECT_F { right: button.right - if clear { 0.0 } else { cross }, ..button }
 }
 
 fn age(modified: SystemTime) -> String {
@@ -660,7 +711,7 @@ impl State {
 
     /// New, gone or changed files show up without leaving the page.
     fn watch(&mut self) -> bool {
-        if self.page >= 3 || self.watched.elapsed().as_millis() < 700 {
+        if self.page >= 3 || self.watched.elapsed().as_millis() < 700 + self.listed.len() as u128 / 2 {
             return false;
         }
         self.watched = Instant::now();
@@ -702,6 +753,13 @@ impl State {
     /// Hands over the screenshots that have not been read or looked at yet.
     fn read_words(&mut self) {
         let (read, look) = (self.settings.search, self.settings.objects);
+        // Loaded when first searched, with whatever the background reader added.
+        if read && self.index.is_empty() {
+            self.index = search::load();
+        }
+        if look && self.sights.is_empty() {
+            self.sights = search::load_sights();
+        }
         let todo: Vec<(String, u64, bool, bool)> = self
             .listed
             .iter()
@@ -799,12 +857,20 @@ impl State {
         !self.waiting.is_empty() || self.asking
     }
 
+    /// The two halves of the switch at the top of the Clips page.
+    fn instant() -> [D2D_RECT_F; 2] {
+        [0.0, 1.0].map(|i| rect(SIDE + 190.0 + i * 127.0, 60.0, 127.0, 34.0))
+    }
+
     fn search_box() -> D2D_RECT_F {
         rect(SIDE + 190.0, 60.0, 254.0, 34.0)
     }
 
     fn searched(&mut self) {
         self.typed = Instant::now();
+        if self.query.is_empty() && !self.typing && self.waiting.is_empty() {
+            (self.index, self.sights) = Default::default();
+        }
         (self.scroll, self.target) = (0.0, 0.0);
         self.reload();
         self.read_words();
@@ -899,6 +965,9 @@ impl State {
                 areas.push((Action::ClearSearch, rect(b.right - 32.0, b.top, 32.0, 34.0)));
             }
             areas.push((Action::Search, b));
+        }
+        if self.page == 2 && !self.selecting {
+            areas.extend([false, true].into_iter().zip(Self::instant()).map(|(v, a)| (Action::Instant(v), a)));
         }
         if self.page < 3 {
             if self.selecting {
@@ -1036,7 +1105,7 @@ impl State {
         let searching = self.busy() && self.typing || self.typed.elapsed().as_secs_f32() < 0.9;
         moving |= self.page == 0 && searching;
         moving |= self.armed.is_some_and(|(_, at)| at.elapsed().as_secs_f32() < 0.25);
-        moving |= self.hover.is_some_and(|a| tip(a, self.page).is_some()) && (0.45..0.65).contains(&self.hovered.elapsed().as_secs_f32());
+        moving |= self.hover.is_some_and(|a| tip(a, self.page, self.selecting).is_some()) && (0.45..0.65).contains(&self.hovered.elapsed().as_secs_f32());
         if let Some(viewer) = &mut self.viewer {
             moving |= viewer.poll();
             return moving || self.seeking;
@@ -1056,6 +1125,13 @@ impl State {
             let thumb = thumbnail(&path);
             self.thumbs.insert(path, thumb);
             moving = true;
+            // Pictures far off screen are let go, so thousands of files cost no more than a few.
+            if self.thumbs.len() > 60 {
+                let first = self.visible().next().map_or(0, |v| v.0);
+                let near = self.items.iter().skip(first.saturating_sub(15)).take(45);
+                let near: HashSet<&str> = near.map(|item| item.path.as_str()).collect();
+                self.thumbs.retain(|path, _| near.contains(path.as_str()));
+            }
         }
         moving
     }
@@ -1138,7 +1214,12 @@ impl State {
                     painter.picture(&thumb.pixels, thumb.width, thumb.height, at(picture), self.page == 0)?;
                 }
                 if self.page == 0 {
-                    painter.text(&age(item.modified), r(a.left + 12.0, a.top + 124.0, 130.0, 22.0), &body, false, WHITE, 0.85 * shown)?;
+                    let size = match item.bytes {
+                        b if b < 1_048_576 => format!("{} KB", b.div_ceil(1024)),
+                        b => format!("{:.1} MB", b as f64 / 1_048_576.0),
+                    };
+                    let about = format!("{}  \u{00B7}  {size}", age(item.modified));
+                    painter.text(&about, r(a.left + 12.0, a.top + 124.0, a.right - a.left - 20.0, 22.0), &body, false, WHITE, 0.85 * shown)?;
                 } else {
                     let x = a.left + 132.0;
                     let name = if item.nickname.is_empty() { age(item.modified) } else { item.nickname.clone() };
@@ -1261,6 +1342,19 @@ impl State {
                 (n, _) => format!("{n} clips"),
             };
             painter.text(&count, r(SIDE, 86.0 + rise, 300.0, 20.0), &body, false, WHITE, 0.5 * shown)?;
+            if self.page == 2 && !self.selecting {
+                let both = Self::instant();
+                let whole = self.settings.clip_auto && self.settings.clip_seconds == 180;
+                painter.fill(r(both[0].left - 2.0, 58.0, 258.0, 38.0), 19.0 * s, WHITE, 0.07 * shown)?;
+                for (i, (label, area)) in ["Trim first", "Save all 3 min"].into_iter().zip(both).enumerate() {
+                    let on = if i == 0 { !self.settings.clip_auto } else { whole };
+                    if on {
+                        painter.fill(at(area), 17.0 * s, WHITE, shown)?;
+                    }
+                    let alpha = if on { 1.0 } else { 0.65 + 0.35 * glow(Action::Instant(i == 1)) };
+                    painter.text(label, at(area), &body, true, if on { 0x000000 } else { WHITE }, alpha * shown)?;
+                }
+            }
             if self.page == 0 {
                 let b = Self::search_box();
                 let time = self.shine.elapsed().as_secs_f32();
@@ -1378,7 +1472,9 @@ impl State {
                 } else {
                     self.settings.open_key.map_or_else(|| "Set a key".into(), |k| clip::key_name(k.0, k.1))
                 };
-                let words = D2D_RECT_F { right: pill.right - 20.0 * s, left: pill.left + 6.0 * s, ..pill };
+                // Room is kept for the cross only when there is one.
+                let cross_room = if self.settings.open_key.is_some() && !self.opening { 26.0 * s } else { 0.0 };
+                let words = words_in(pill, painter.width(&name, &small), cross_room);
                 painter.text(&name, words, &small, true, if self.opening { 0x000000 } else { WHITE }, shown)?;
                 if self.settings.open_key.is_some() && !self.opening {
                     let cross = D2D_RECT_F { left: pill.right - 26.0 * s, right: pill.right - 2.0 * s, ..pill };
@@ -1420,7 +1516,7 @@ impl State {
                     } else {
                         self.settings.clip_keys.get(i).map_or_else(String::new, |k| clip::key_name(k.0, k.1))
                     };
-                    let words = rect(area.left + 6.0 * s, area.top, area.right - area.left - if removable { 28.0 } else { 12.0 } * s, 32.0 * s);
+                    let words = words_in(area, painter.width(&name, &small), if removable { 26.0 * s } else { 0.0 });
                     painter.text(&name, words, &small, true, if choosing { 0x000000 } else { WHITE }, shown)?;
                     if removable {
                         let cross = rect(area.right - 26.0 * s, area.top, 24.0 * s, 32.0 * s);
@@ -1469,15 +1565,16 @@ impl State {
 
         // The name of the button under the mouse, once it has rested there.
         let named = self.hover.filter(|_| self.hovered.elapsed().as_secs_f32() > 0.45 && self.armed.is_none());
-        let named = named.and_then(|a| Some((tip(a, self.page)?, self.areas().into_iter().find(|x| x.0 == a)?.1)));
+        let named = named.and_then(|a| Some((tip(a, self.page, self.selecting)?, self.areas().into_iter().find(|x| x.0 == a)?.1)));
         let label = |painter: &Painter| -> Result<()> {
             let Some((text, b)) = named else { return Ok(()) };
-            let width = text.chars().count() as f32 * 6.4 + 18.0;
+            let small = painter.font(10.5 * s, false)?;
+            let width = painter.width(text, &small) / s + 18.0;
             let x = ((b.left + b.right - width) / 2.0).clamp(6.0, self.size.0 - width - 6.0);
             // Under the button, or over it at the bottom of the window.
             let y = if b.bottom + 26.0 > self.size.1 { b.top - 23.0 } else { b.bottom + 3.0 };
             painter.fill(r(x, y, width, 20.0), 6.0 * s, 0x2A2A2A, 1.0)?;
-            painter.text(text, r(x, y, width, 20.0), &painter.font(10.5 * s, false)?, true, WHITE, 1.0)
+            painter.text(text, r(x, y, width, 20.0), &small, true, WHITE, 1.0)
         };
 
         if self.full {
@@ -1501,7 +1598,7 @@ impl State {
         }
 
         // Sidebar.
-        painter.glare(18.0 * s, 20.0 * s, 28.0 * s, self.shine.elapsed().as_secs_f32() % 6.0)?;
+        painter.glare(18.0 * s, 20.0 * s, 28.0 * s, crate::badge::glint())?;
         painter.text("Lumen", r(52.0, 14.0, 130.0, 40.0), &painter.font(19.0 * s, true)?, false, WHITE, 1.0)?;
         painter.fill(r(10.0, 72.0 + self.marker * 46.0, 170.0, 40.0), 8.0 * s, WHITE, 0.11)?;
         painter.fill(r(10.0, 82.0 + self.marker * 46.0, 3.0, 20.0), 1.5 * s, WHITE, 1.0)?;
@@ -1629,6 +1726,13 @@ impl State {
             }
             Action::ClipSeconds(value) => self.settings.clip_seconds = value,
             Action::ClipAuto(value) => self.settings.clip_auto = value,
+            Action::Instant(true) => {
+                if !(self.settings.clip_auto && self.settings.clip_seconds == 180) {
+                    self.length_before = self.settings.clip_seconds;
+                }
+                (self.settings.clip_auto, self.settings.clip_seconds) = (true, 180);
+            }
+            Action::Instant(false) => (self.settings.clip_auto, self.settings.clip_seconds) = (false, self.length_before),
             Action::BindKey(slot) => self.binding = Some(slot),
             Action::RemoveKey(slot) => {
                 if self.settings.clip_keys.len() > 1 && slot < self.settings.clip_keys.len() {
@@ -1740,7 +1844,7 @@ impl State {
             Action::Page(_) | Action::ChangeVideos | Action::ChangePictures => {}
         }
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
-            | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::RemoveKey(_) | Action::AutoKill
+            | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::Instant(_) | Action::RemoveKey(_) | Action::AutoKill
             | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn) {
             let _ = self.settings.save();
         }
@@ -2196,6 +2300,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             hovered: Instant::now(),
             turned: Instant::now(),
             shine: Instant::now(),
+            length_before: 30,
             viewer: None,
             full: false,
             seeking: false,
@@ -2206,11 +2311,11 @@ pub fn show(page: Option<usize>) -> Result<()> {
             query: String::new(),
             typing: false,
             typed: Instant::now() - std::time::Duration::from_secs(9),
-            index: search::load(),
+            index: Default::default(),
             worker: None,
             waiting: HashSet::new(),
             left: (0, 0),
-            sights: search::load_sights(),
+            sights: Default::default(),
             asked: None,
             others: Vec::new(),
             asking: false,
@@ -2266,7 +2371,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             moving = !IsIconic(window).as_bool()
                 && STATE.with(|cell| {
                     cell.borrow_mut().as_mut().is_some_and(|state| {
-                        let glinting = front && state.shine.elapsed().as_secs_f32() % 6.0 < 1.05;
+                        let glinting = front && crate::badge::glint() < 1.05;
                         state.tick() || glinting
                     })
                 });

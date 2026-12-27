@@ -508,7 +508,7 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
             Ok(card) => Box::new(card),
             Err(_) => Box::new(Cpu::new(&path, screen, width, height, settings.fps, settings.mbps, settings.hevc, heard)?),
         };
-        let dot = badge(class.lpszClassName, screen.right - badge_w - gap, screen.top + gap + (40.0 * scale) as i32, badge_w, badge_h)?;
+        let dot = badge(class.lpszClassName, screen.right - badge_w - gap, screen.top + gap, badge_w, badge_h)?;
         watch_keys(dot);
         let painter = Painter::new(false)?;
         let face = Dib::new(badge_w, badge_h)?;

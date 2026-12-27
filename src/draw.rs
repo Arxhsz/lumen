@@ -265,7 +265,7 @@ impl Painter {
     }
 
     /// The logo: a four-pointed spark of light, with a small second one when
-    /// there is room for it. Same drawing as logo.py.
+    /// there is room for it.
     pub fn logo(&self, x: f32, y: f32, size: f32) -> Result<()> {
         if size < 28.0 {
             return self.spark(x + size * 0.5, y + size * 0.5, size * 0.54);
@@ -293,6 +293,76 @@ impl Painter {
         self.star(cx, cy, size * (0.2 + 0.2 * swell), turn)
     }
 
+    /// The logo working: the star turns and breathes while a comet of light
+    /// circles it. It loops for as long as `time` runs.
+    pub fn loader(&self, x: f32, y: f32, size: f32, time: f32) -> Result<()> {
+        const DOTS: usize = 16;
+        let (cx, cy, reach) = (x + size / 2.0, y + size / 2.0, size * 0.44);
+        let beat = (time / 1.2).fract();
+        // A quarter turn each beat: the star looks the same after it, so no jump.
+        let turn = beat * beat * (3.0 - 2.0 * beat) * std::f32::consts::FRAC_PI_2;
+        let swell = (beat * std::f32::consts::PI).sin().powi(2);
+        self.star(cx, cy, size * (0.25 + 0.07 * swell), turn)?;
+        for n in 0..DOTS {
+            let tail = 1.0 - n as f32 / DOTS as f32;
+            let (sin, cos) = (time * 5.0 - n as f32 * 0.24).sin_cos();
+            let dot = size * (0.02 + 0.035 * tail);
+            self.fill(rect(cx + cos * reach - dot, cy + sin * reach - dot, 2.0 * dot, 2.0 * dot), dot, 0xFFFFFF, tail * tail)?;
+        }
+        Ok(())
+    }
+
+    /// Success, `t` from 0 to 1: a white disc pops out with a burst of light,
+    /// and a black tick draws itself on it.
+    pub fn finished(&self, x: f32, y: f32, size: f32, t: f32) -> Result<()> {
+        let (cx, cy) = (x + size / 2.0, y + size / 2.0);
+        let t = t.clamp(0.0, 1.0);
+        let grow = (t / 0.45).min(1.0) - 1.0;
+        // Overshoots a little, then settles.
+        let r = size * 0.42 * (1.0 + 2.7 * grow * grow * grow + 1.7 * grow * grow);
+        let burst = size * (0.42 + 0.2 * t);
+        self.ring(cx, cy, burst, size * 0.04, 0xFFFFFF, 0.6 * (1.0 - t))?;
+        self.fill(rect(cx - r, cy - r, 2.0 * r, 2.0 * r), r, 0xFFFFFF, 1.0)?;
+        let drawn = ((t - 0.35) / 0.55).clamp(0.0, 1.0);
+        let at = |px: f32, py: f32| Vector2 { X: cx + px * size, Y: cy + py * size };
+        self.stroke(at(-0.18, 0.01), at(-0.05, 0.14), size * 0.085, 0x000000, (drawn / 0.35).min(1.0))?;
+        self.stroke(at(-0.05, 0.14), at(0.2, -0.12), size * 0.085, 0x000000, ((drawn - 0.35) / 0.65).max(0.0))
+    }
+
+    /// Failure, `t` from 0 to 1: a ring fades in and a cross draws itself.
+    pub fn broken(&self, x: f32, y: f32, size: f32, t: f32) -> Result<()> {
+        let (cx, cy) = (x + size / 2.0, y + size / 2.0);
+        let t = t.clamp(0.0, 1.0);
+        self.ring(cx, cy, size * 0.42, size * 0.06, 0xFFFFFF, (t / 0.4).min(1.0))?;
+        let at = |px: f32, py: f32| Vector2 { X: cx + px * size, Y: cy + py * size };
+        self.stroke(at(-0.15, -0.15), at(0.15, 0.15), size * 0.075, 0xFFFFFF, ((t - 0.2) / 0.4).clamp(0.0, 1.0))?;
+        self.stroke(at(0.15, -0.15), at(-0.15, 0.15), size * 0.075, 0xFFFFFF, ((t - 0.6) / 0.4).clamp(0.0, 1.0))
+    }
+
+    fn ring(&self, cx: f32, cy: f32, r: f32, width: f32, rgb: u32, alpha: f32) -> Result<()> {
+        let brush = self.brush(rgb, alpha)?;
+        let circle = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
+        unsafe { self.target.DrawEllipse(&circle, &brush, width, None) };
+        Ok(())
+    }
+
+    /// A round-ended line, drawn as far as `part` of the way from `from` to `to`.
+    fn stroke(&self, from: Vector2, to: Vector2, width: f32, rgb: u32, part: f32) -> Result<()> {
+        if part <= 0.0 {
+            return Ok(());
+        }
+        let end = Vector2 { X: from.X + (to.X - from.X) * part, Y: from.Y + (to.Y - from.Y) * part };
+        let brush = self.brush(rgb, 1.0)?;
+        unsafe {
+            self.target.DrawLine(from, end, &brush, width, None);
+            for point in [from, end] {
+                let cap = D2D1_ELLIPSE { point, radiusX: width / 2.0, radiusY: width / 2.0 };
+                self.target.FillEllipse(&cap, &brush);
+            }
+        }
+        Ok(())
+    }
+
     fn spark(&self, cx: f32, cy: f32, r: f32) -> Result<()> {
         self.star(cx, cy, r, 0.0)
     }
@@ -315,6 +385,19 @@ impl Painter {
             self.target.FillGeometry(&shape, &brush, None);
         }
         Ok(())
+    }
+
+    /// How wide `text` comes out, so labels and tooltips can be centred exactly.
+    pub fn width(&self, text: &str, format: &IDWriteTextFormat) -> f32 {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let mut size = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            if let Ok(layout) = self.write.CreateTextLayout(&text, format, 2000.0, 100.0) {
+                let _ = layout.GetMetrics(&mut size);
+            }
+        }
+        size.widthIncludingTrailingWhitespace
     }
 
     pub fn text(&self, text: &str, area: D2D_RECT_F, format: &IDWriteTextFormat, center: bool, rgb: u32, alpha: f32) -> Result<()> {

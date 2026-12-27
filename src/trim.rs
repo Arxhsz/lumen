@@ -301,19 +301,19 @@ impl Trim {
             Some(_) => 72.0,
             None => 0.0,
         };
-        let lengths = if shown == 0 { 0.0 } else { shown as f32 * 54.0 + 12.0 };
-        let total = lengths + if count == 0 { 0.0 } else { sound + 10.0 } + 48.0 * 3.0 + 20.0;
+        let lengths = if shown == 0 { 0.0 } else { shown as f32 * 49.0 + 9.0 };
+        let total = lengths + if count == 0 { 0.0 } else { sound + 10.0 } + 48.0 * 3.0 + 12.0;
         let left = (WIDTH - total) / 2.0;
         let none = rect(0.0, 0.0, 0.0, 0.0);
-        let pick = |i: usize| if i < shown { rect(left + i as f32 * 54.0, 436.0, 48.0, 34.0) } else { none };
+        let pick = |i: usize| if i < shown { rect(left + i as f32 * 49.0, 436.0, 44.0, 34.0) } else { none };
         let from = left + lengths;
         let play = from + if count == 0 { 0.0 } else { sound + 10.0 };
         let mut all = vec![
             pick(0), pick(1), pick(2), pick(3), pick(4),
             rect(play, 436.0, 48.0, 34.0),
-            rect(play + 58.0, 436.0, 48.0, 34.0),
-            rect(WIDTH - 46.0, 0.0, 46.0, 36.0),
-            rect(play + 116.0, 436.0, 48.0, 34.0),
+            rect(play + 54.0, 436.0, 48.0, 34.0),
+            rect(WIDTH - 46.0, 0.0, 46.0, 40.0),
+            rect(play + 108.0, 436.0, 48.0, 34.0),
             if count == 0 { none } else { rect(from, 436.0, sound, 34.0) },
         ];
         if self.menu {
@@ -365,7 +365,7 @@ impl Trim {
         painter.fill(rect(0.0, 0.0, width as f32, height as f32), 0.0, 0x000000, 0.74)?;
         painter.logo(16.0 * s, 10.0 * s, 20.0 * s)?;
         painter.text(if self.video { "Edit video" } else { "Your clip" }, r(44.0, 0.0, 200.0, 40.0), &bold, false, 0xFFFFFF, 1.0)?;
-        painter.text("\u{E8BB}", r(WIDTH - 46.0, 0.0, 46.0, 36.0), &painter.icons(10.0 * s)?, true, 0xFFFFFF, 0.9)?;
+        painter.text("\u{E8BB}", r(WIDTH - 46.0, 0.0, 46.0, 40.0), &painter.icons(10.0 * s)?, true, 0xFFFFFF, 0.9)?;
 
         let view = r(VIEW.0, VIEW.1, VIEW.2, VIEW.3);
         painter.fill(view, 12.0 * s, 0x000000, 1.0)?;

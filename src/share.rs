@@ -24,10 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTIO
 const REPOSITORY: &str = "lumen-share";
 const DESCRIPTION: &str = "Opens encrypted, temporary clips shared from Lumen";
 const LASTS: u64 = 240; // every link works for four minutes
-const SIGN_IN: &str = "Sharing uses your own GitHub account.\n\n\
-    1. Install GitHub CLI from cli.github.com\n\
-    2. In a terminal, run: gh auth login\n\
-    3. Press share again.";
+const SIGN_IN: &str = "Sharing uses your GitHub account. Install GitHub CLI from cli.github.com, run gh auth login, then share again.";
 /// The page that opens the links, built into the program.
 const PAGE: [(&str, &[u8]); 6] = [
     ("index.html", include_bytes!("../share-page/index.html")),
@@ -92,8 +89,23 @@ pub fn sign_in() -> Result<bool> {
     Ok(done.success())
 }
 
+/// What a share is doing just now.
+pub enum Step {
+    SettingUp,
+    Preparing,
+    /// Bytes of the file that have gone up, out of how many.
+    Sending(u64, u64),
+    Finishing,
+}
+
 /// Runs `gh api` and returns what `pick` selects from the answer.
 fn api(method: &str, path: &str, body: Option<&str>, pick: &str) -> Result<String> {
+    api_watched(method, path, body, pick, &mut |_| {})
+}
+
+/// `api`, saying how much of the body has been handed over. `gh` passes it on
+/// as it reads it rather than holding it all, so this follows the upload.
+fn api_watched(method: &str, path: &str, body: Option<&str>, pick: &str, sent: &mut dyn FnMut(usize)) -> Result<String> {
     let mut command = gh();
     command.args(["api", "-X", method, path]).creation_flags(0x0800_0000); // no console window
     if !pick.is_empty() {
@@ -107,12 +119,25 @@ fn api(method: &str, path: &str, body: Option<&str>, pick: &str) -> Result<Strin
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| failed(SIGN_IN))?;
+    let mut broken = None;
     if let (Some(body), Some(mut input)) = (body, child.stdin.take()) {
-        input.write_all(body.as_bytes()).map_err(|e| failed(e.to_string()))?;
+        let mut done = 0;
+        for slice in body.as_bytes().chunks(64 * 1024) {
+            // If gh gave up early, why it did is more use than the broken pipe.
+            if let Err(error) = input.write_all(slice) {
+                broken = Some(error);
+                break;
+            }
+            done += slice.len();
+            sent(done);
+        }
     }
     let output = child.wait_with_output().map_err(|e| failed(e.to_string()))?;
     if !output.status.success() {
         return Err(failed(format!("GitHub said: {}", String::from_utf8_lossy(&output.stderr).trim())));
+    }
+    if let Some(error) = broken {
+        return Err(failed(error.to_string()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -182,7 +207,7 @@ fn seal(key: &[u8; 32], index: u32, count: u32, plain: &[u8]) -> Result<Vec<u8>>
 
 /// A smaller H.264 copy when the video is too big to share, or in a format
 /// many browsers cannot play. `None` if the file is fine as it is.
-fn web_copy(path: &str) -> Result<Option<String>> {
+fn web_copy(path: &str, progress: &mut dyn FnMut(Step)) -> Result<Option<String>> {
     let source = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.get()?;
     let profile = MediaEncodingProfile::CreateFromFileAsync(&source)?.get()?;
     let size = std::fs::metadata(path).map_err(|e| failed(e.to_string()))?.len();
@@ -199,6 +224,7 @@ fn web_copy(path: &str) -> Result<Option<String>> {
     if bitrate < 600_000 {
         return Err(failed("This video is too long to share. Trim it or record a shorter one."));
     }
+    progress(Step::Preparing);
     let wanted = MediaEncodingProfile::CreateMp4(VideoEncodingQuality::HD1080p)?;
     wanted.Video()?.SetWidth(properties.Width()?)?;
     wanted.Video()?.SetHeight(properties.Height()?)?;
@@ -235,7 +261,7 @@ fn remember(list: &[(String, u64)]) -> Result<()> {
 
 /// Makes sure the account has the page that links open on. The first time, asks
 /// before creating anything. Returns false if the person said no.
-fn set_up(login: &str, who: &str) -> Result<bool> {
+fn set_up(login: &str, who: &str, progress: &mut dyn FnMut(Step)) -> Result<bool> {
     let repo = format!("repos/{login}/{REPOSITORY}");
     if api("GET", &format!("{repo}/pages"), None, ".status").is_ok() {
         // An old page still opens links, so failing here is no reason to stop.
@@ -260,6 +286,7 @@ fn set_up(login: &str, who: &str) -> Result<bool> {
             api("POST", "user/repos", Some(&body), ".name")?;
         }
     }
+    progress(Step::SettingUp);
     for (name, contents) in PAGE {
         let path = format!("{repo}/contents/{name}");
         if api("GET", &path, None, ".sha").is_err() {
@@ -314,7 +341,7 @@ struct Upload {
 }
 
 /// Sends the file up in encrypted pieces, a few MB at a time.
-fn upload(repo: &str, path: &str, video: bool, progress: &mut dyn FnMut(u32, u32)) -> Result<Upload> {
+fn upload(repo: &str, path: &str, video: bool, progress: &mut dyn FnMut(Step)) -> Result<Upload> {
     let io = |e: std::io::Error| failed(e.to_string());
     let mut file = std::fs::File::open(path).map_err(io)?;
     let size = file.metadata().map_err(io)?.len();
@@ -330,48 +357,53 @@ fn upload(repo: &str, path: &str, video: bool, progress: &mut dyn FnMut(u32, u32
     // Piece 0 says what it is and when it ends; the rest is the file.
     let parts = size.div_ceil(CHUNK as u64) as u32;
     let count = parts + 1;
-    let send = |index: u32, plain: &[u8]| -> Result<String> {
+    let send = |index: u32, plain: &[u8], sent: &mut dyn FnMut(f64)| -> Result<String> {
         let body = format!("{{\"encoding\":\"base64\",\"content\":\"{}\"}}", base64(&seal(&key, index, count, plain)?, false));
         let path = format!("{repo}/git/blobs");
+        let mut post = || api_watched("POST", &path, Some(&body), ".sha", &mut |n| sent(n as f64 / body.len() as f64));
         // A dropped connection should not waste everything sent so far.
-        let blob = api("POST", &path, Some(&body), ".sha")
-            .or_else(|_| api("POST", &path, Some(&body), ".sha"))
-            .or_else(|_| {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                api("POST", &path, Some(&body), ".sha")
-            })?;
+        let blob = post().or_else(|_| post()).or_else(|_| {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            post()
+        })?;
         Ok(format!("{{\"path\":\"{index}\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"{blob}\"}}"))
     };
     let mut entries = Vec::new();
     let mut piece = Vec::with_capacity(CHUNK);
+    let mut done = 0;
     for index in 1..=parts {
-        progress(index, parts);
+        progress(Step::Sending(done, size));
         piece.clear();
         (&mut file).take(CHUNK as u64).read_to_end(&mut piece).map_err(io)?;
-        entries.push(send(index, &piece)?);
+        let length = piece.len() as u64;
+        // The last of a piece counts only once GitHub has said it arrived.
+        entries.push(send(index, &piece, &mut |part| progress(Step::Sending(done + (length as f64 * 0.95 * part) as u64, size)))?);
+        done += length;
     }
+    progress(Step::Sending(done, size));
+    progress(Step::Finishing);
     // Written last, so the time starts when the link is ready.
     let expires = now() + LASTS;
     let mut about = vec![video as u8];
     about.extend_from_slice(&expires.to_be_bytes());
-    entries.insert(0, send(0, &about)?);
+    entries.insert(0, send(0, &about, &mut |_| {})?);
     Ok(Upload { key, name, count, expires, entries })
 }
 
 /// Encrypts and uploads a screenshot or video. Returns the link, or `None` if
 /// the person chose not to set sharing up.
-pub fn share(path: &str, progress: &mut dyn FnMut(u32, u32)) -> Result<Option<String>> {
+pub fn share(path: &str, progress: &mut dyn FnMut(Step)) -> Result<Option<String>> {
     let user = api("GET", "user", None, ".login + \" \" + (.id|tostring)").map_err(|_| failed(SIGN_IN))?;
     let (login, id) = user.split_once(' ').ok_or_else(|| failed("Could not tell who gh is signed in as."))?;
     let repo = format!("repos/{login}/{REPOSITORY}");
     // Signed with the private GitHub address, never a personal one.
     let who = format!("{{\"name\":\"{login}\",\"email\":\"{id}+{login}@users.noreply.github.com\"}}");
-    if !set_up(login, &who)? {
+    if !set_up(login, &who, progress)? {
         return Ok(None);
     }
 
     let video = path.to_lowercase().ends_with(".mp4");
-    let smaller = if video { web_copy(path)? } else { None };
+    let smaller = if video { web_copy(path, progress)? } else { None };
     let uploaded = upload(&repo, smaller.as_deref().unwrap_or(path), video, progress);
     if let Some(copy) = &smaller {
         let _ = std::fs::remove_file(copy);

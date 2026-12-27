@@ -6,7 +6,12 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 use crate::objects::{Model, OTHERS};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetCurrentThread, ReleaseMutex, SetPriorityClass, SetThreadPriority, WaitForSingleObject,
+    PROCESS_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_LOWEST,
+};
 
 /// True for a picture kept only in the cloud: reading it would download it.
 pub fn online_only(path: &str) -> bool {
@@ -19,7 +24,7 @@ pub fn online_only(path: &str) -> bool {
 pub type Index = HashMap<String, (u64, String)>;
 
 fn file() -> Option<std::path::PathBuf> {
-    crate::setup::install_folder().ok().map(|f| f.join("search-index.txt"))
+    crate::config::data_folder().ok().map(|f| f.join("search-index.txt"))
 }
 
 pub fn load() -> Index {
@@ -33,11 +38,50 @@ pub fn load() -> Index {
         .collect()
 }
 
+/// Held while an index file is rewritten, since the app and the background
+/// reader both add to it.
+struct Turn(HANDLE);
+
+impl Turn {
+    fn take() -> Option<Turn> {
+        unsafe {
+            let lock = CreateMutexW(None, false, w!("LumenIndexFile")).ok()?;
+            WaitForSingleObject(lock, 5000);
+            Some(Turn(lock))
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Written aside and swapped in, so a reader never sees half a file.
+fn replace(file: &std::path::Path, text: String) {
+    let _ = file.parent().map(std::fs::create_dir_all);
+    let half = file.with_extension("new");
+    if std::fs::write(&half, text).is_ok() {
+        let _ = std::fs::rename(&half, file);
+    }
+}
+
 pub fn save(index: &Index) {
     let Some(file) = file() else { return };
-    let text: String = index.iter().map(|(path, (bytes, words))| format!("{path}\t{bytes}\t{words}\n")).collect();
-    let _ = file.parent().map(std::fs::create_dir_all);
-    let _ = std::fs::write(file, text);
+    let _turn = Turn::take();
+    // Added to what is already there; pictures that are gone are dropped.
+    let mut all = load();
+    all.extend(index.iter().map(|(path, entry)| (path.clone(), entry.clone())));
+    let text: String = all
+        .iter()
+        .filter(|(path, _)| std::path::Path::new(path).exists())
+        .map(|(path, (bytes, words))| format!("{path}\t{bytes}\t{words}\n"))
+        .collect();
+    replace(&file, text);
 }
 
 pub fn forget() {
@@ -50,7 +94,7 @@ pub fn forget() {
 pub type Sights = HashMap<String, (u64, Vec<f32>)>;
 
 fn sights_file() -> Option<std::path::PathBuf> {
-    crate::setup::install_folder().ok().map(|f| f.join("object-index.txt"))
+    crate::config::data_folder().ok().map(|f| f.join("object-index.txt"))
 }
 
 pub fn load_sights() -> Sights {
@@ -69,16 +113,18 @@ pub fn load_sights() -> Sights {
 
 pub fn save_sights(sights: &Sights) {
     let Some(file) = sights_file() else { return };
+    let _turn = Turn::take();
+    let mut all = load_sights();
+    all.extend(sights.iter().map(|(path, entry)| (path.clone(), entry.clone())));
     let mut text = String::new();
-    for (path, (bytes, values)) in sights {
+    for (path, (bytes, values)) in all.iter().filter(|(path, _)| std::path::Path::new(path).exists()) {
         text += &format!("{path}\t{bytes}\t");
         for v in values {
             text += &format!("{:04x}", (v * 32767.0).round() as i16 as u16);
         }
         text.push('\n');
     }
-    let _ = file.parent().map(std::fs::create_dir_all);
-    let _ = std::fs::write(file, text);
+    replace(&file, text);
 }
 
 pub fn forget_sights() {
@@ -155,14 +201,7 @@ pub fn worker() -> (Sender<Job>, Receiver<Found>) {
                 let asked: Vec<_> = [format!("a photo of a {query}"), query.clone()].iter().filter_map(|w| model.words(w).ok()).collect();
                 Found::Asked { query, asked, others: others.clone() }
             } else if let Some(Job::Picture { path, bytes, read, look }) = pictures.pop_front() {
-                let shot = crate::image::Shot::load(&path).ok();
-                let words = read.then(|| {
-                    let text = shot.as_ref().and_then(|s| s.read_text().ok()).unwrap_or_default();
-                    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
-                });
-                let sight = shot.as_ref().filter(|_| look).and_then(|s| {
-                    model.as_ref()?.0.picture(&s.pixels, s.width as usize, s.height as usize).ok()
-                });
+                let (words, sight) = study(&path, read, model.as_ref().filter(|_| look).map(|m| &m.0));
                 Found::Picture { path, bytes, words, sight }
             } else {
                 continue;
@@ -173,6 +212,94 @@ pub fn worker() -> (Sender<Job>, Receiver<Found>) {
         }
     });
     (send_job, found)
+}
+
+/// Reads the words in a picture and, given the model, looks at what is in it.
+fn study(path: &str, read: bool, model: Option<&Model>) -> (Option<String>, Option<Vec<f32>>) {
+    let shot = crate::image::Shot::load(path).ok();
+    let words = read.then(|| {
+        let text = shot.as_ref().and_then(|s| s.read_text().ok()).unwrap_or_default();
+        text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    });
+    let sight = model.and_then(|m| {
+        let s = shot.as_ref()?;
+        m.picture(&s.pixels, s.width as usize, s.height as usize).ok()
+    });
+    (words, sight)
+}
+
+/// Screenshots in the folder and one level below that could be read, with sizes.
+fn pictures(folder: &std::path::Path, deeper: bool, into: &mut Vec<(String, u64)>) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if deeper {
+                pictures(&path, false, into);
+            }
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            if let Ok(info) = entry.metadata() {
+                into.push((path.to_string_lossy().into_owned(), info.len()));
+            }
+        }
+    }
+}
+
+/// `--index`: reads screenshots that are new since last time, quietly in the
+/// background, saves what it learned and ends. Only one of these runs at once.
+pub fn background() -> windows::core::Result<()> {
+    unsafe {
+        let _only = CreateMutexW(None, false, w!("LumenIndexer"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Ok(()); // the one running looks again before it ends
+        }
+        // Low on the processor, the disk and memory: a game comes first.
+        let _ = SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
+    }
+    let mut model = None;
+    let mut tried = std::collections::HashSet::new();
+    loop {
+        let settings = crate::config::load()?;
+        let (read, look) = (settings.search, settings.objects);
+        if !read && !look {
+            return Ok(());
+        }
+        let mut found = Vec::new();
+        pictures(std::path::Path::new(&settings.pictures), true, &mut found);
+        let (mut index, mut sights) = (load(), load_sights());
+        let todo: Vec<(String, u64, bool, bool)> = found
+            .into_iter()
+            .map(|(path, bytes)| {
+                let unread = read && index.get(&path).is_none_or(|e| e.0 != bytes);
+                let unseen = look && sights.get(&path).is_none_or(|e| e.0 != bytes);
+                (path, bytes, unread, unseen)
+            })
+            .filter(|t| (t.2 || t.3) && !tried.contains(&t.0) && !online_only(&t.0))
+            .take(20) // saved in batches, and the settings looked at again between
+            .collect();
+        if todo.is_empty() {
+            return Ok(());
+        }
+        if look && model.is_none() {
+            model = Model::load().ok();
+        }
+        for (path, bytes, unread, unseen) in todo {
+            let (words, sight) = study(&path, unread, model.as_ref().filter(|_| unseen));
+            if let Some(words) = words {
+                index.insert(path.clone(), (bytes, words));
+            }
+            if let Some(sight) = sight {
+                sights.insert(path.clone(), (bytes, sight));
+            }
+            tried.insert(path);
+        }
+        if read {
+            save(&index);
+        }
+        if look {
+            save_sights(&sights);
+        }
+    }
 }
 
 /// True when every word asked for is somewhere in `text`.

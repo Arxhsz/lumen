@@ -3,9 +3,11 @@ use crate::draw::{rect, Dib, Painter};
 use crate::image::Shot;
 use std::cell::Cell;
 use std::os::windows::process::CommandExt;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::DirectWrite::{DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_WORD_WRAPPING_WRAP};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITOR_DEFAULTTONULL, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
@@ -226,10 +228,10 @@ impl Card {
     }
 }
 
-/// A slim "Recording in 3" pill at the top of the screen. False if cancelled.
+/// The logo and 3, 2, 1 at the top of the screen. False if cancelled.
 pub fn countdown(screen: RECT, stop: HANDLE) -> Result<bool> {
     const TOTAL: f32 = 2.4;
-    let card = Card::new("Lumen countdown", screen, 188.0, 40.0, true, WS_EX_TRANSPARENT)?;
+    let card = Card::new("Lumen countdown", screen, 96.0, 40.0, true, WS_EX_TRANSPARENT)?;
     let (s, painter) = (card.scale, &card.painter);
     let (width, height) = (card.dib.width as f32, card.dib.height as f32);
     let started = Instant::now();
@@ -242,8 +244,7 @@ pub fn countdown(screen: RECT, stop: HANDLE) -> Result<bool> {
         painter.begin(&card.dib, &card.dib.bounds())?;
         unsafe { painter.target.Clear(None) };
         painter.fill(rect(0.0, 0.0, width, height), height / 2.0, 0x0A0A0A, 0.94)?;
-        painter.fill(rect(16.0 * s, height / 2.0 - 4.5 * s, 9.0 * s, 9.0 * s), 4.5 * s, 0xFFFFFF, 1.0)?;
-        painter.text("Recording in", rect(34.0 * s, 0.0, 110.0 * s, height), &painter.font(13.0 * s, false)?, false, 0xFFFFFF, 0.85)?;
+        painter.logo(16.0 * s, height / 2.0 - 9.0 * s, 18.0 * s)?;
         painter.text(&number.to_string(), rect(width - 44.0 * s, 0.0, 28.0 * s, height), &painter.font(16.0 * s, true)?, true, 0xFFFFFF, 1.0)?;
         // A hairline that runs out as the time does.
         let line = (width - 40.0 * s) * (1.0 - time / TOTAL);
@@ -318,10 +319,6 @@ pub struct Notice {
 }
 
 impl Notice {
-    pub fn window(&self) -> HWND {
-        self.card.window
-    }
-
     /// `glint` runs from 0 to 1 as light passes over the logo.
     fn draw(&self, glint: f32, hover: bool) -> Result<()> {
         let (s, painter, card) = (self.card.scale, &self.card.painter, &self.card);
@@ -362,6 +359,179 @@ pub fn notice(title: &str, detail: &str) -> Result<Notice> {
     notice.draw(0.0, false)?;
     notice.card.enter()?;
     Ok(notice)
+}
+
+/// News of a share from the thread doing it.
+pub enum Update {
+    Status(&'static str, &'static str),
+    /// How much of the file has gone up, from 0 to 1.
+    Fraction(f32),
+    Link(String),
+    Cancelled,
+    Failed(String),
+}
+
+/// One line of at most what fits on the card; the whole reason is in the log.
+fn shorten(reason: &str) -> String {
+    let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(125) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None => line,
+    }
+}
+
+#[derive(PartialEq)]
+enum Stage {
+    Working,
+    Done,
+    Failed,
+}
+
+/// The one card a share keeps from start to finish. Clicking it, or anything
+/// else, does not stop the upload; other cards stack above it. Once the link is
+/// ready `copy` puts it on the clipboard, and a click opens Lumen on `page`.
+pub fn sharing(news: Receiver<Update>, page: usize, copy: impl Fn(HWND, &str) -> Result<()>) -> Result<()> {
+    const FRAME: Duration = Duration::from_millis(33);
+    const FINALE: f32 = 0.9; // how long the last animation takes
+    let mut work = RECT::default();
+    corner(&mut work)?;
+    let card = Card::new("Lumen notice", work, 340.0, 88.0, false, WINDOW_EX_STYLE(0))?;
+    let (s, painter) = (card.scale, &card.painter);
+    let (width, height) = (card.dib.width as f32, card.dib.height as f32);
+    let (title_font, detail_font, small) = (painter.font(13.5 * s, true)?, painter.font(11.5 * s, false)?, painter.font(11.0 * s, true)?);
+    // Reasons for failing can be long, so they run from the top over three lines.
+    let reason_font = painter.font(11.5 * s, false)?;
+    unsafe {
+        reason_font.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+        reason_font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+    }
+
+    let draw = |stage: &Stage, title: &str, detail: &str, fraction: Option<f32>, time: f32, hover: bool| -> Result<()> {
+        painter.begin(&card.dib, &card.dib.bounds())?;
+        unsafe { painter.target.Clear(None) };
+        painter.fill(rect(0.0, 0.0, width, height), 14.0 * s, if hover { CARD_HOVER } else { CARD }, 0.97)?;
+        let (x, y, size) = (12.0 * s, height / 2.0 - 16.0 * s, 32.0 * s);
+        match stage {
+            Stage::Working => painter.loader(x, y, size, time)?,
+            Stage::Done => painter.finished(x, y, size, time / FINALE)?,
+            Stage::Failed => painter.broken(x, y, size, time / FINALE)?,
+        }
+        let left = 56.0 * s;
+        painter.text(title, rect(left, 12.0 * s, width - left - 52.0 * s, 22.0 * s), &title_font, false, 0xFFFFFF, 1.0)?;
+        if *stage == Stage::Failed {
+            painter.text(detail, rect(left, 36.0 * s, width - left - 12.0 * s, 47.0 * s), &reason_font, false, 0xFFFFFF, 0.85)?;
+        } else {
+            painter.text(detail, rect(left, 35.0 * s, width - left - 12.0 * s, 20.0 * s), &detail_font, false, 0xFFFFFF, 0.6)?;
+        }
+        if let (Some(fraction), false) = (fraction, *stage == Stage::Failed) {
+            let long = width - left - 16.0 * s;
+            painter.fill(rect(left, 68.0 * s, long, 3.0 * s), 1.5 * s, 0xFFFFFF, 0.14)?;
+            painter.fill(rect(left, 68.0 * s, long * fraction, 3.0 * s), 1.5 * s, 0xFFFFFF, 0.95)?;
+            // Never says 100 before the link is there.
+            let percent = if *stage == Stage::Done { 100 } else { ((fraction * 100.0) as u32).min(99) };
+            painter.text(&format!("{percent}%"), rect(width - 50.0 * s, 12.0 * s, 40.0 * s, 22.0 * s), &small, true, 0xFFFFFF, 0.85)?;
+        }
+        painter.end()
+    };
+
+    let (mut title, mut detail) = ("Getting ready to share".to_string(), String::new());
+    let (mut real, mut shown) = (None::<f32>, 0.0f32);
+    let mut stage = Stage::Working;
+    let started = Instant::now();
+    // A frame that cannot be drawn (the screen locking, say) must not end the
+    // upload, so those failures are passed over until there is a result.
+    let _ = draw(&stage, &title, &detail, None, 0.0, false);
+    let _ = card.enter();
+    while stage == Stage::Working {
+        let frame = Instant::now();
+        loop {
+            match news.try_recv() {
+                Ok(Update::Status(new_title, new_detail)) => (title, detail) = (new_title.into(), new_detail.into()),
+                // The bar only fills once the link is there.
+                Ok(Update::Fraction(fraction)) => real = Some(fraction.clamp(0.0, 0.99)),
+                Ok(Update::Link(link)) => {
+                    // Copied at once: the link's few minutes are already running.
+                    match copy(card.window, &link) {
+                        Ok(()) => {
+                            stage = Stage::Done;
+                            (title, detail) = ("Link copied".into(), "Anyone with it can view for 4 minutes".into());
+                        }
+                        Err(error) => {
+                            stage = Stage::Failed;
+                            (title, detail) = ("Sharing failed".into(), format!("Could not copy the link: {}", error.message()));
+                        }
+                    }
+                }
+                Ok(Update::Failed(reason)) => {
+                    stage = Stage::Failed;
+                    (title, detail) = ("Sharing failed".into(), shorten(&reason));
+                }
+                Ok(Update::Cancelled) => return card.leave(),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if stage == Stage::Working {
+                        stage = Stage::Failed;
+                        (title, detail) = ("Sharing failed".into(), "It stopped unexpectedly".into());
+                    }
+                    break;
+                }
+            }
+            if stage != Stage::Working {
+                break;
+            }
+        }
+        if stage != Stage::Working {
+            break;
+        }
+        // The bar glides up to what has really been sent, never past it. After
+        // a dropped connection it goes straight back.
+        if let Some(real) = real {
+            shown = if real < shown { real } else { shown + (real - shown) * 0.25 };
+        }
+        let _ = draw(&stage, &title, &detail, real.map(|_| shown), started.elapsed().as_secs_f32(), false);
+        card.fall();
+        let _ = card.present(1.0, 0.0);
+        unsafe {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                if !matches!(message.message, WM_LBUTTONUP | WM_CLOSE) {
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+        std::thread::sleep(FRAME.saturating_sub(frame.elapsed()));
+    }
+
+    let full = (stage == Stage::Done).then_some(1.0);
+    let ended = Instant::now();
+    loop {
+        let time = ended.elapsed().as_secs_f32().min(FINALE);
+        // The bar runs the rest of the way as the tick draws itself.
+        let bar = full.map(|_| shown + (1.0 - shown) * (time / 0.3).min(1.0));
+        let _ = draw(&stage, &title, &detail, bar, time, false);
+        card.fall();
+        let _ = card.present(1.0, 0.0);
+        if time >= FINALE {
+            break;
+        }
+        std::thread::sleep(FRAME);
+    }
+    // Clicks made while it was still working are not meant for the result.
+    unsafe {
+        let mut message = MSG::default();
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            if !matches!(message.message, WM_LBUTTONUP | WM_CLOSE) {
+                DispatchMessageW(&message);
+            }
+        }
+    }
+    let wait = Duration::from_secs(if stage == Stage::Done { 5 } else { 10 });
+    let clicked = card.hold(wait, |_, _, hover| draw(&stage, &title, &detail, full, FINALE, hover))?.is_some();
+    card.leave()?;
+    if clicked && stage == Stage::Done {
+        open_lumen(page);
+    }
+    Ok(())
 }
 
 /// A one-line pill such as "Text copied". A click opens Lumen.

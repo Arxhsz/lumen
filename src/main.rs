@@ -180,28 +180,50 @@ fn held(key: u32) -> bool {
     true
 }
 
-/// Uploads one clip, with a card in the corner saying how it is going.
+/// Uploads one clip. One card in the corner stays up until it is done or has
+/// failed, while the work goes on in the background.
 fn share_file(path: String) -> Result<()> {
-    let asking = hud::notice("Checking your GitHub sign-in", "A window opens if you need to sign in")?;
-    let signed_in = share::sign_in();
-    drop(asking);
-    if !signed_in? {
-        return Ok(());
-    }
-    let waiting = hud::notice("Encrypting and uploading...", "This can take a while for videos")?;
-    let mut card = Some(waiting);
-    let link = share::share(&path, &mut |part, parts| {
-        if parts > 1 {
-            card = None;
-            card = hud::notice(&format!("Uploading part {part} of {parts}"), "Encrypted before it leaves this PC").ok();
+    let page = usize::from(path.to_lowercase().ends_with(".mp4"));
+    let (tell, news) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || upload(&path, &tell));
+    let shown = hud::sharing(news, page, image::copy_text);
+    // Closing the program now would cut the upload off.
+    let _ = worker.join();
+    shown
+}
+
+/// The slow part of sharing, saying how it is going as it goes.
+fn upload(path: &str, tell: &std::sync::mpsc::Sender<hud::Update>) {
+    use hud::Update;
+    // Making a smaller copy of a video needs this on each thread that does it.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let say = |update| {
+        let _ = tell.send(update);
+    };
+    say(Update::Status("Checking your GitHub sign-in", "A window opens if you need to sign in"));
+    let link = share::sign_in().and_then(|signed_in| {
+        if !signed_in {
+            return Ok(None);
+        }
+        say(Update::Status("Getting ready to share", "Encrypted before it leaves this PC"));
+        share::share(path, &mut |step| match step {
+            share::Step::SettingUp => say(Update::Status("Setting up sharing", "Only the first time; a few minutes")),
+            share::Step::Preparing => say(Update::Status("Making a smaller copy", "This can take a while")),
+            share::Step::Sending(done, total) => {
+                say(Update::Status("Encrypting and uploading", "Encrypted before it leaves this PC"));
+                say(Update::Fraction(done as f32 / total as f32));
+            }
+            share::Step::Finishing => say(Update::Status("Finishing", "Making your link")),
+        })
+    });
+    say(match link {
+        Ok(Some(link)) => Update::Link(link),
+        Ok(None) => Update::Cancelled,
+        Err(error) => {
+            log(&format!("share: {}", error.message()));
+            Update::Failed(error.message())
         }
     });
-    drop(card);
-    let Some(link) = link? else { return Ok(()) };
-    let holder = hud::notice("Link copied", "Anyone with it can view for 4 minutes")?;
-    image::copy_text(holder.window(), &link)?;
-    holder.linger(std::time::Duration::from_secs(5));
-    Ok(())
 }
 
 fn unshare() -> Result<()> {
@@ -244,6 +266,7 @@ fn snip(text_only: bool) -> Result<()> {
     if text_only {
         shot.save_png(&path)?;
         let text = shot.read_text()?;
+        index_soon();
         return toast::show(&text);
     }
     // Save in the background so the notification appears at once.
@@ -256,10 +279,18 @@ fn snip(text_only: bool) -> Result<()> {
     if let Ok(Err(error)) = saving.join() {
         return Err(error);
     }
+    index_soon();
     if open && window::show(shot, path, true)? {
         start(None);
     }
     Ok(())
+}
+
+/// Has the new screenshot read for search, in a process of its own.
+fn index_soon() {
+    if config::load().is_ok_and(|s| s.search || s.objects) {
+        start(Some("--index"));
+    }
 }
 
 /// The whole screen at once, without getting in the way of anything.
@@ -272,12 +303,14 @@ fn full() -> Result<()> {
     if let Ok(Err(error)) = saving.join() {
         return Err(error);
     }
+    index_soon();
     Ok(())
 }
 
 /// A screenshot chosen in the app.
 fn open(path: String) -> Result<()> {
     let shot = image::Shot::load(&path)?;
+    index_soon(); // a crop arrives this way
     if window::show(shot, path, false)? {
         start(None);
     }
@@ -302,6 +335,7 @@ fn main() {
         Some("--listen") => listen(),
         Some("--full") => full(),
         Some("--text") => snip(true),
+        Some("--index") => search::background(),
         Some("--record") => record(),
         Some("--app") => app::show(std::env::args().nth(2).and_then(|p| p.parse().ok())),
         Some("--share") => std::env::args().nth(2).map_or(Ok(()), share_file),

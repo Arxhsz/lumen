@@ -128,3 +128,12 @@ impl Settings {
         format!("{} Clips", self.videos.trim_end_matches('\\'))
     }
 }
+
+/// Where Lumen keeps what it has learned about your files. Tests that point
+/// `LUMEN_SETTINGS` elsewhere keep theirs beside it, and leave the real ones alone.
+pub fn data_folder() -> Result<std::path::PathBuf> {
+    match std::env::var_os("LUMEN_SETTINGS").and_then(|f| std::path::Path::new(&f).parent().map(Into::into)) {
+        Some(folder) => Ok(folder),
+        None => crate::setup::install_folder(),
+    }
+}

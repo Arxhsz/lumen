@@ -1,80 +1,108 @@
+<div align="center">
+
+<img src="logo.png" alt="Lumen logo" width="96">
+
 # Lumen
 
-A small, fast screenshot and screen recording tool for Windows 11, written in Rust.
+**Screenshots, copyable text, screen recording and clipping for Windows.**
 
-- **PrtScn**: drag to capture. A notification opens the text recognised in it.
-- **Hold PrtScn**: record the screen. Press it again, or click the dot, to stop.
-- Recording goes through the graphics card (Windows.Graphics.Capture and the hardware encoder), with H.264 or HEVC.
-- The Lumen window lists screenshots and videos, deletes to the Recycle Bin and holds the settings.
+![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
+![Windows 11](https://img.shields.io/badge/Windows_11-000000?style=for-the-badge)
+![No account to capture](https://img.shields.io/badge/No_account_to_capture-000000?style=for-the-badge)
 
-## Build
+[Screenshots](#screenshots) &nbsp;|&nbsp; [Recording](#recording) &nbsp;|&nbsp; [Clipping](#clipping) &nbsp;|&nbsp; [Search](#search) &nbsp;|&nbsp; [Sharing](#sharing) &nbsp;|&nbsp; [Keys](#keys) &nbsp;|&nbsp; [Install](#install)
 
-Needs Rust and the Visual Studio C++ build tools.
+<img src="tutorial/screenshots.png" alt="The Screenshots page" width="760">
 
-    cargo build --release
+</div>
 
-Run `target\release\lumen.exe` under a file name containing "setup" (for example `LumenSetup.exe`) to install.
-
-Made by Arxhsz.
-
-## Sound
-
-Videos carry what the PC plays and the microphone, mixed. Choose Off, PC, Mic or Both in Settings.
+---
 
 ## Screenshots
 
-PrtScn: drag a box. Shift + PrtScn: the whole screen, without any overlay.
-Ctrl + PrtScn: copy the text in a box. Click a screenshot to **Crop** it.
+Press **PrtScn** and drag a box. The picture is saved and copied, and its text can be copied from the same window.
+
+<img src="tutorial/words.png" alt="A screenshot with its text ready to copy" width="640">
+
+- Copy all of the text, or only what you highlight.
+- Crop, copy the picture, show the file, or take another.
+
+## Recording
+
+**Hold PrtScn** to record the screen. Press it again, or click the white stop button, to finish.
+
+<img src="tutorial/videos.png" alt="The Videos page" width="640">
+
+- Uses the graphics card (Windows.Graphics.Capture and the hardware encoder), with H.264 or HEVC.
+- Records what the PC plays, the microphone, both, or neither.
+- Watch, trim, rename and delete inside Lumen.
 
 ## Clipping
 
-Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last 3
-minutes of the screen and sound in memory (nothing is written to disk) and the
-clip key (F8 unless you change it; you can have up to three) saves it.
+Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last 3 minutes of screen and sound in memory, not on disk, and the clip key (F8 to begin with, up to three keys) saves it.
 
-- **Let me choose**: a window opens to trim from 5 seconds to 3 minutes.
-- **Save right away**: the chosen length is saved at once.
-- **Auto clip kills (beta, off by default)**: reads kill messages on screen in
-  popular shooters and a few other games. Add games and phrases with *Kill words and games*. It only
-  looks at the picture; it does not touch the game. It will miss kills that show
-  no matching text.
+<img src="tutorial/setup.png" alt="Clipping settings" width="640">
 
-The clip records the window you are using. The clip window plays the chosen
-part, with a playhead you can drag, and lets you keep the PC sound, the
-microphone, both or neither. Closing it without saving keeps the whole clip.
-Kill clips are always 30 seconds and are marked **Kill**.
+<img src="tutorial/trim.png" alt="The clip window" width="480">
 
-Clips are listed under *Clips*, where they can be trimmed again, renamed, given
-a nickname, and shared like videos. They use the frame rate, codec and bitrate
-from *General*. At 32 Mbps the last 3 minutes can take about 750 MB of memory
-while a game is busy; a lower bitrate takes less.
+- **Let me choose:** a window opens to keep from 5 seconds to 3 minutes.
+- **Save right away:** your chosen length is saved at once.
+- The switch at the top of the Clips page sets the key to save all 3 minutes without asking.
+- **Auto clip kills (beta, off by default):** reads kill messages on screen in popular shooters and a few other games. It only looks at the picture and never touches the game, so it misses kills that show no matching text. Add games and phrases under *Kill words and games*.
+- A faint logo in the corner glints, together with the one in the app, while clipping is really recording. If it stops glinting, clipping has stopped. The corner logo never appears in your recordings.
+- At 32 Mbps, 3 busy minutes can take about 750 MB of memory. A lower bitrate takes less.
+
+<img src="tutorial/clips.png" alt="The Clips page" width="640">
+
+## Search
+
+Find screenshots by their names or the words in them. Turn on **Find objects** (*Settings > More*) to also search for things, like "car" or "city". A small model built into Lumen does it on your PC, using the processor, so no graphics card is needed. New screenshots are read quietly in the background as they are saved, and large folders cost little memory.
 
 ## Sharing
 
-The share button on a screenshot or video makes a link that works for **4 minutes**. The file is encrypted on your PC (AES-256-GCM, a new key each time) before it is uploaded, and the key is only in the link. Videos up to 400 MB go up as they are, in pieces; bigger ones are made smaller first.
+The share button makes a link that works for **4 minutes**. The file is encrypted on your PC (AES-256-GCM, a new key each time) before it is uploaded, and the key is only in the link.
 
-Everyone shares through their **own** GitHub account. One-time setup:
+Everyone shares through their **own** GitHub account. Set it up once:
 
 1. Install [GitHub CLI](https://cli.github.com).
-2. Run `gh auth login` and sign in.
-3. Press share. Lumen asks before creating a public `lumen-share` repository on your account, turns on GitHub Pages for it, and gives you the link. The first time takes a minute or two.
+2. In Lumen, open *Settings > More* and press **Sign in** beside GitHub.
+3. Press share. A card shows the progress until the link is ready. Lumen asks before creating a public `lumen-share` repository on your account, then gives you the link. The first time takes a minute or two.
 
-Others can see when you share and how big the file is, not what it is. Expired clips are removed while Lumen is running; the page refuses them on time either way. After "Stop all links", links can keep loading for about 5 minutes because of GitHub's cache. GitHub is not a file host, so keep sharing modest.
+Others can see when you share and how big the file is, not what it is. Videos up to 400 MB go up as they are; bigger ones are made smaller first. Expired links are refused on time, and the files are removed while Lumen is running. After **Stop all links**, a link can keep loading for about 5 minutes because of GitHub's cache. GitHub is not a file host, so keep sharing modest.
+
+## Keys
+
+| Key | What it does |
+|---|---|
+| PrtScn | Screenshot of a box |
+| Shift + PrtScn | Screenshot of the whole screen |
+| Ctrl + PrtScn | Copy the text in a box |
+| Hold PrtScn | Start recording; press again to stop |
+| F8 | Save a clip (changeable) |
+
+You can also set a key that opens your clips, under *Settings > Clipping*.
+
+## Install
+
+1. Build it (below).
+2. Copy `target/release/lumen.exe` to `LumenSetup.exe` and open it.
+
+The installer offers Install, Update or Reinstall, a start-at-sign-in switch, and Uninstall, which puts the Snipping Tool key back.
 
 ## Build
 
-    cargo build --release
+Needs [Rust](https://rustup.rs) and the [Visual Studio C++ build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/).
 
-Copy `target/release/lumen.exe` to `LumenSetup.exe` and run it to install.
+```
+cargo build --release
+```
 
-## More
+The app is written in Rust. The page that opens a shared link is HTML and JavaScript, because it runs in a browser.
 
-- **Watch inside Lumen:** click a video or clip to play it, with full screen (F), space to pause and the arrow keys to jump.
-- **Live lists:** new screenshots, videos and clips appear while the page is open.
-- **Clipping indicator:** a small logo shows while clipping is on. Clicks pass through it, and it is left out of recordings.
-- **Search:** find screenshots by the words in them or their names. Turn on **Find objects** (Settings, then More) to also search for things, like "car" or "city". A small model built into Lumen does it on your PC, run by Windows itself; it gives its memory back after a minute of rest.
-- **Sounds, tooltips and a key for Clips:** soft sounds you can turn off, button names on hover, and your own shortcut that opens Lumen on Clips.
-- **Quit Lumen** (tray menu) closes everything and stops clipping.
-- **Installer:** offers Install, Update or Reinstall, a start-at-sign-in switch, and Uninstall.
+---
 
-Pictures in the tutorial come from free games; see [CREDITS.md](CREDITS.md).
+<div align="center">
+
+Made by [Arxhsz](https://github.com/Arxhsz) &nbsp;|&nbsp; Pictures use art from free games: [credits](CREDITS.md)
+
+</div>
