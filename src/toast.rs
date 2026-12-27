@@ -31,7 +31,7 @@ fn notice(text: &str) -> Result<()> {
         let painter = Painter::new(true)?;
         painter.begin(&dib, &dib.bounds())?;
         let area = rect(0.0, 0.0, size.cx as f32, size.cy as f32);
-        painter.fill(area, size.cy as f32 / 2.0, 0x000000, 0.9)?;
+        painter.fill(area, 14.0 * scale, crate::hud::CARD, 0.97)?;
         let tick = if text.is_empty() { "\u{E946}" } else { "\u{E73E}" };
         painter.text(tick, rect(14.0 * scale, 0.0, 24.0 * scale, size.cy as f32), &painter.icons(14.0 * scale)?, true, 0xFFFFFF, 1.0)?;
         painter.text(message, area, &painter.font(14.0 * scale, false)?, true, 0xFFFFFF, 1.0)?;
@@ -39,7 +39,7 @@ fn notice(text: &str) -> Result<()> {
 
         let mut work = RECT::default();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut work as *mut RECT).cast()), Default::default())?;
-        let position = POINT { x: work.right - size.cx - (16.0 * scale) as i32, y: work.bottom - size.cy - (16.0 * scale) as i32 };
+        let position = POINT { x: work.right - size.cx - (16.0 * scale) as i32, y: crate::hud::free_spot(work, size.cy, (16.0 * scale) as i32) };
         // `t` runs from 0 (hidden) to 1 (in place).
         let draw = |t: f32| {
             let ease = 1.0 - (1.0 - t).powi(3);

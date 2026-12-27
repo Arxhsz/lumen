@@ -6,23 +6,31 @@ def box(x, y, left, top, right, bottom, r):
     qy = abs(y - (top + bottom) / 2) - ((bottom - top) / 2 - r)
     return math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - r
 
-def shapes(size):
-    """The white parts as (left, top, right, bottom, radius), on whole pixels."""
-    inset = round(size * (.14 if size <= 24 else .2))
-    g = size - 2 * inset
-    thick, arm, middle = max(2, round(g * .13)), round(g * .34), round(g * .34)
-    if (g - middle) % 2:
-        middle += 1
-    out = []
-    for right in (0, 1):
-        for bottom in (0, 1):
-            x, y = inset + right * (g - arm), inset + bottom * (g - thick)
-            out.append((x, y, x + arm, y + thick, 0))
-            x, y = inset + right * (g - thick), inset + bottom * (g - arm)
-            out.append((x, y, x + thick, y + arm, 0))
-    at = inset + (g - middle) // 2
-    out.append((at, at, at + middle, at + middle, int(middle * .22)))
+def spark(cx, cy, r):
+    """The same four curves the app draws, as a polygon."""
+    k = r * .16
+    at, out = (0, -r), []
+    for control, end in (((k, -k), (r, 0)), ((k, k), (0, r)), ((-k, k), (-r, 0)), ((-k, -k), (0, -r))):
+        for i in range(24):
+            t = i / 24
+            out.append(tuple(c + (1 - t) ** 2 * a + 2 * (1 - t) * t * b + t * t * e
+                             for c, a, b, e in zip((cx, cy), at, control, end)))
+        at = end
     return out
+
+def inside(x, y, shape):
+    hit = False
+    for (ax, ay), (bx, by) in zip(shape, shape[1:] + shape[:1]):
+        if (ay > y) != (by > y) and x < ax + (y - ay) / (by - ay) * (bx - ax):
+            hit = not hit
+    return hit
+
+def shapes(size):
+    inset = size * (.1 if size <= 24 else .17)
+    g = size - 2 * inset
+    if size < 28:
+        return [spark(size / 2, size / 2, g * .54)]
+    return [spark(inset + g * .42, inset + g * .58, g * .44), spark(inset + g * .82, inset + g * .18, g * .2)]
 
 def png(size):
     n = 4 if size >= 128 else 6
@@ -35,14 +43,14 @@ def png(size):
             for i in range(n):
                 for j in range(n):
                     x, y = px + (i + .5) / n, py + (j + .5) / n
-                    d = box(x, y, 0, 0, size, size, size * .22)
+                    d = box(x, y, 0, 0, size, size, size * .24)
                     if d > 0:
                         continue
                     cover += 1
-                    if any(box(x, y, *s) < 0 for s in white):
+                    if any(inside(x, y, s) for s in white):
                         total += 255
                     else:   # black tile with a thin rim so it shows on dark taskbars
-                        total += 70 if d > -max(1, size / 64) else 16
+                        total += 70 if d > -max(1, size / 64) else 14
             g = round(total / cover) if cover else 0
             rows += bytes((g, g, g, round(255 * cover / n / n)))
     def chunk(kind, data):

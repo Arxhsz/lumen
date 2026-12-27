@@ -14,6 +14,28 @@ use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Every pop-up in the bottom corner looks the same.
+pub const CARD: u32 = 0x0C0C0C;
+pub const CARD_HOVER: u32 = 0x1C1C1C;
+
+/// Where the next pop-up of height `h` goes: at the bottom of `screen`, or just
+/// above the ones already showing there (they may belong to other processes).
+pub fn free_spot(screen: RECT, h: i32, gap: i32) -> i32 {
+    let mut y = screen.bottom - h - gap;
+    for title in [w!("SnipText shot"), w!("SnipText saved"), w!("Lumen notice"), w!("SnipText notice")] {
+        let mut after = None;
+        while let Ok(window) = unsafe { FindWindowExW(None, after, w!("STATIC"), title) } {
+            after = Some(window);
+            let mut other = RECT::default();
+            let showing = unsafe { IsWindowVisible(window).as_bool() && GetWindowRect(window, &mut other).is_ok() };
+            if showing && other.right > screen.left && other.left < screen.right && other.bottom <= screen.bottom {
+                y = y.min(other.top - h - gap / 2);
+            }
+        }
+    }
+    y.max(screen.top)
+}
+
 struct Card {
     window: HWND,
     dib: Dib,
@@ -79,7 +101,7 @@ impl Card {
             let gap = (16.0 * scale) as i32;
             let at = POINT {
                 x: screen.right - w - gap,
-                y: if top { screen.top + gap } else { screen.bottom - h - gap },
+                y: if top { screen.top + gap } else { free_spot(screen, h, gap) },
             };
             let window = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | style,
@@ -173,7 +195,7 @@ pub fn captured(shot: &Shot, path: &str) -> Result<bool> {
     let draw = |hover: bool| -> Result<()> {
         painter.begin(&card.dib, &card.dib.bounds())?;
         unsafe { painter.target.Clear(None) };
-        painter.fill(rect(0.0, 0.0, width, height), 14.0 * s, if hover { 0x1C1C1C } else { 0x0C0C0C }, 0.97)?;
+        painter.fill(rect(0.0, 0.0, width, height), 14.0 * s, if hover { CARD_HOVER } else { CARD }, 0.97)?;
         let frame = rect(12.0 * s, 12.0 * s, 124.0 * s, 84.0 * s);
         painter.fill(frame, 8.0 * s, 0xFFFFFF, 0.08)?;
         painter.picture(&shot.pixels, shot.width, shot.height, frame, false)?;
@@ -220,7 +242,7 @@ pub fn notice(title: &str, detail: &str) -> Result<Notice> {
     let (width, height) = (card.dib.width as f32, card.dib.height as f32);
     painter.begin(&card.dib, &card.dib.bounds())?;
     unsafe { painter.target.Clear(None) };
-    painter.fill(rect(0.0, 0.0, width, height), 14.0 * s, 0x0C0C0C, 0.97)?;
+    painter.fill(rect(0.0, 0.0, width, height), 14.0 * s, CARD, 0.97)?;
     painter.logo(18.0 * s, 23.0 * s, 20.0 * s)?;
     painter.text(title, rect(52.0 * s, 12.0 * s, width - 60.0 * s, 22.0 * s), &painter.font(13.5 * s, true)?, false, 0xFFFFFF, 1.0)?;
     painter.text(detail, rect(52.0 * s, 35.0 * s, width - 60.0 * s, 18.0 * s), &painter.font(11.5 * s, false)?, false, 0xFFFFFF, 0.6)?;
@@ -266,7 +288,7 @@ pub fn saved(screen: RECT, path: &str, mic_missing: bool) -> Result<()> {
     let draw = |hover: bool, over_button: bool| -> Result<()> {
         painter.begin(&card.dib, &card.dib.bounds())?;
         unsafe { painter.target.Clear(None) };
-        painter.fill(rect(0.0, 0.0, width, height), 16.0 * s, if hover { 0x1A1A1A } else { 0x0A0A0A }, 0.96)?;
+        painter.fill(rect(0.0, 0.0, width, height), 14.0 * s, if hover { CARD_HOVER } else { CARD }, 0.97)?;
         painter.fill(rect(14.0 * s, 16.0 * s, 40.0 * s, 40.0 * s), 20.0 * s, 0xFFFFFF, if hover { 1.0 } else { 0.12 })?;
         let ink = if hover { 0x000000 } else { 0xFFFFFF };
         painter.text("\u{E768}", rect(14.0 * s, 16.0 * s, 40.0 * s, 40.0 * s), &painter.icons(15.0 * s)?, true, ink, 1.0)?;

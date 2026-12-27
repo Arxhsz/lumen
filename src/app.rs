@@ -56,6 +56,79 @@ struct Drag {
     before: HashSet<String>, // what was already selected
 }
 
+/// "Made by": free to be picked up and thrown around the window.
+struct Bubble {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    held: Option<Held>,
+}
+
+struct Held {
+    from: (f32, f32),
+    grip: (f32, f32), // where on the bubble it was picked up
+    moved: bool,
+    at: Instant,
+}
+
+const BUBBLE: (f32, f32) = (164.0, 36.0);
+
+impl Bubble {
+    fn area(&self) -> D2D_RECT_F {
+        rect(self.x, self.y, BUBBLE.0, BUBBLE.1)
+    }
+
+    fn keep_inside(&mut self) {
+        let (right, bottom) = (WIDTH - BUBBLE.0 - 8.0, HEIGHT - BUBBLE.1 - 8.0);
+        if self.x < 8.0 || self.x > right {
+            self.x = self.x.clamp(8.0, right);
+            self.vx = -self.vx * 0.75;
+        }
+        if self.y < 44.0 || self.y > bottom {
+            self.y = self.y.clamp(44.0, bottom);
+            self.vy = -self.vy * 0.75;
+        }
+    }
+
+    fn carry(&mut self, x: f32, y: f32) {
+        let Some(held) = self.held.as_mut() else { return };
+        held.moved |= (x - held.from.0).abs() > 5.0 || (y - held.from.1).abs() > 5.0;
+        if !held.moved {
+            return;
+        }
+        let time = held.at.elapsed().as_secs_f32().max(0.008);
+        held.at = Instant::now();
+        let (nx, ny) = (x - held.grip.0, y - held.grip.1);
+        (self.vx, self.vy) = (((nx - self.x) / time).clamp(-2500.0, 2500.0), ((ny - self.y) / time).clamp(-2500.0, 2500.0));
+        (self.x, self.y) = (nx, ny);
+        self.keep_inside();
+    }
+
+    /// Lets go. True if it had been dragged, so it was not a click.
+    fn drop_it(&mut self) -> bool {
+        let Some(held) = self.held.take() else { return false };
+        // Held still before letting go: it stays where it was put.
+        if held.at.elapsed().as_millis() > 80 {
+            (self.vx, self.vy) = (0.0, 0.0);
+        }
+        held.moved
+    }
+
+    fn glide(&mut self, dt: f32) -> bool {
+        if self.held.is_some() || self.vx.abs() + self.vy.abs() < 40.0 {
+            return false;
+        }
+        self.x += self.vx * dt;
+        self.y += self.vy * dt;
+        let slow = (-2.6 * dt).exp();
+        self.vx *= slow;
+        self.vy *= slow;
+        self.keep_inside();
+        true
+    }
+}
+
 struct Thumb {
     width: u32,
     height: u32,
@@ -103,6 +176,8 @@ struct State {
     chosen: HashSet<String>,
     sure: Option<Instant>, // "delete selected" clicked once
     drag: Option<Drag>,
+    bubble: Bubble,
+    last: Instant, // the previous animation step
     sharing: Option<(usize, Instant)>, // share clicked once
     anim: [f32; 7],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
@@ -306,9 +381,9 @@ impl State {
             (Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0)),
             (Action::Minimise, rect(WIDTH - 92.0, 0.0, 46.0, 40.0)),
         ];
-        areas.push((Action::Profile, rect(20.0, HEIGHT - 56.0, 180.0, 36.0)));
+        areas.push((Action::Profile, self.bubble.area()));
         for i in 0..PAGES.len() {
-            areas.push((Action::Page(i), rect(20.0, 52.0 + i as f32 * 46.0, 180.0, 40.0)));
+            areas.push((Action::Page(i), rect(20.0, 72.0 + i as f32 * 46.0, 180.0, 40.0)));
         }
         if self.page < 2 {
             if self.selecting {
@@ -357,11 +432,15 @@ impl State {
 
     /// One animation step. True if the window needs repainting.
     fn tick(&mut self) -> bool {
-        let mut moving = self.turned.elapsed().as_secs_f32() < 0.3 || self.hovered.elapsed().as_secs_f32() < 0.2;
+        let dt = self.last.elapsed().as_secs_f32().min(0.05);
+        self.last = Instant::now();
+        let ease = |rate: f32| 1.0 - (-rate * dt).exp();
+        let flying = self.bubble.glide(dt);
+        let mut moving = flying || self.turned.elapsed().as_secs_f32() < 0.3 || self.hovered.elapsed().as_secs_f32() < 0.2;
         for (value, goal) in [(&mut self.scroll, self.target), (&mut self.marker, self.page as f32)] {
             let gap = goal - *value;
             if gap.abs() > 0.004 {
-                *value += gap * 0.24;
+                *value += gap * ease(17.0);
                 moving = true;
             } else if gap != 0.0 {
                 *value = goal;
@@ -380,7 +459,7 @@ impl State {
         for (value, goal) in self.anim.iter_mut().zip(goals) {
             let gap = goal - *value;
             if gap != 0.0 {
-                *value = if gap.abs() > 0.01 { *value + gap * 0.28 } else { goal };
+                *value = if gap.abs() > 0.01 { *value + gap * ease(20.0) } else { goal };
                 moving = true;
             }
         }
@@ -390,7 +469,7 @@ impl State {
         }
         // Dragging past the top or bottom scrolls the list.
         if let Some((x, y)) = self.drag.as_ref().filter(|d| d.moved).map(|d| (d.to.0, d.pointer)) {
-            let speed = if y > HEIGHT - 30.0 { 12.0 } else if y < TOP + 16.0 { -12.0 } else { 0.0 };
+            let speed = if y > HEIGHT - 30.0 { 750.0 * dt } else if y < TOP + 16.0 { -750.0 * dt } else { 0.0 };
             if speed != 0.0 {
                 self.target = (self.scroll + speed).clamp(0.0, self.most_scroll());
                 self.scroll = self.target;
@@ -467,7 +546,7 @@ impl State {
                 if self.selecting {
                     let picked = self.chosen.contains(&item.path);
                     let mark = if self.page == 0 {
-                        rect(a.left + 12.0, a.top + 12.0, 22.0, 22.0)
+                        rect(a.left + 16.0, a.top + 16.0, 22.0, 22.0)
                     } else {
                         rect(a.right - 40.0, a.top + 27.0, 22.0, 22.0)
                     };
@@ -611,19 +690,24 @@ impl State {
         }
 
         // Sidebar.
-        painter.logo(37.0 * s, 11.0 * s, 18.0 * s)?;
-        painter.text("Lumen", r(68.0, 0.0, 130.0, 40.0), &painter.font(13.0 * s, true)?, false, WHITE, 1.0)?;
-        painter.fill(r(20.0, 52.0 + self.marker * 46.0, 180.0, 40.0), 8.0 * s, WHITE, 0.11)?;
-        painter.fill(r(20.0, 62.0 + self.marker * 46.0, 3.0, 20.0), 1.5 * s, WHITE, 1.0)?;
+        painter.logo(32.0 * s, 20.0 * s, 28.0 * s)?;
+        painter.text("Lumen", r(68.0, 14.0, 130.0, 40.0), &painter.font(19.0 * s, true)?, false, WHITE, 1.0)?;
+        painter.fill(r(20.0, 72.0 + self.marker * 46.0, 180.0, 40.0), 8.0 * s, WHITE, 0.11)?;
+        painter.fill(r(20.0, 82.0 + self.marker * 46.0, 3.0, 20.0), 1.5 * s, WHITE, 1.0)?;
         for (i, (glyph, label)) in PAGES.iter().enumerate() {
-            let y = 52.0 + i as f32 * 46.0;
+            let y = 72.0 + i as f32 * 46.0;
             painter.fill(r(20.0, y, 180.0, 40.0), 8.0 * s, WHITE, 0.06 * glow(Action::Page(i)))?;
             painter.text(glyph, r(32.0, y, 28.0, 40.0), &icons, true, WHITE, 0.95)?;
             painter.text(label, r(68.0, y, 124.0, 40.0), &body, false, WHITE, if self.page == i { 1.0 } else { 0.72 })?;
         }
         let over = glow(Action::Profile);
-        painter.fill(r(20.0, HEIGHT - 56.0, 180.0, 36.0), 18.0 * s, WHITE, 0.06 + 0.1 * over)?;
-        painter.text("Made by Arxhsz", r(20.0, HEIGHT - 56.0, 180.0, 36.0), &small, true, WHITE, 0.65 + 0.35 * over)?;
+        let (x, y, w, h) = (self.bubble.x, self.bubble.y, BUBBLE.0, BUBBLE.1);
+        for (grow, alpha) in [(7.0, 0.025), (3.0, 0.05)] {
+            painter.fill(r(x - grow, y - grow, w + 2.0 * grow, h + 2.0 * grow), (h / 2.0 + grow) * s, WHITE, alpha + 0.02 * over)?;
+        }
+        painter.fill(r(x, y, w, h), h / 2.0 * s, 0x202020, 0.96)?;
+        painter.fill(r(x, y, w, h), h / 2.0 * s, WHITE, 0.06 + 0.1 * over)?;
+        painter.text("Made by Arxhsz", r(x, y, w, h), &small, true, WHITE, 0.75 + 0.25 * over)?;
         painter.text(PAGES[self.page].1, r(SIDE, 52.0 + rise, 400.0, 34.0), &heading, false, WHITE, shown)?;
         for (action, glyph, x) in [(Action::Minimise, "\u{E921}", WIDTH - 92.0), (Action::Close, "\u{E8BB}", WIDTH - 46.0)] {
             let over = glow(action);
@@ -741,6 +825,12 @@ impl State {
     /// Starts watching for a drag if the press was on the list.
     fn press(&mut self, lparam: LPARAM) -> bool {
         let (x, y) = self.pointer(lparam);
+        if self.hit(lparam) == Some(Action::Profile) {
+            let grip = (x - self.bubble.x, y - self.bubble.y);
+            (self.bubble.vx, self.bubble.vy) = (0.0, 0.0);
+            self.bubble.held = Some(Held { from: (x, y), grip, moved: false, at: Instant::now() });
+            return true;
+        }
         if self.page >= 2 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
             return false;
         }
@@ -822,11 +912,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let _ = EndPaint(window, &paint);
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
-            WM_TIMER => {
-                if !IsIconic(window).as_bool() && state.tick() {
-                    redraw(window);
-                }
-            }
             WM_NCHITTEST => {
                 let mut at = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
                 let _ = ScreenToClient(window, &mut at);
@@ -846,8 +931,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     SetCapture(window);
                 }
             }
-            WM_CAPTURECHANGED => state.drag = None,
+            WM_CAPTURECHANGED => {
+                state.drag = None;
+                state.bubble.held = None;
+            }
             WM_MOUSEMOVE => {
+                if state.bubble.held.is_some() {
+                    let (x, y) = state.pointer(lparam);
+                    state.bubble.carry(x, y);
+                    redraw(window);
+                }
                 if state.drag.is_some() {
                     let (x, y) = state.pointer(lparam);
                     state.drag_to(x, y);
@@ -868,7 +961,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_LBUTTONUP => {
                 // Letting go after a drag only finishes the drag.
-                let dragged = state.drag.take().is_some_and(|d| d.moved);
+                let dragged = state.drag.take().is_some_and(|d| d.moved) | state.bubble.drop_it();
                 let _ = ReleaseCapture();
                 redraw(window);
                 if let Some(action) = state.hit(lparam).filter(|_| !dragged) {
@@ -971,6 +1064,8 @@ pub fn show() -> Result<()> {
             chosen: HashSet::new(),
             sure: None,
             drag: None,
+            bubble: Bubble { x: 24.0, y: HEIGHT - 60.0, vx: 0.0, vy: 0.0, held: None },
+            last: Instant::now(),
             sharing: None,
             anim: [0.0; 7],
             hovered: Instant::now(),
@@ -993,14 +1088,36 @@ pub fn show() -> Result<()> {
         let mut client = RECT::default();
         GetClientRect(window, &mut client)?;
         SetWindowPos(window, None, 0, 0, 2 * width - client.right, 2 * height - client.bottom, SWP_NOMOVE | SWP_NOZORDER)?;
-        SetTimer(Some(window), 1, 10, None);
+        SetTimer(Some(window), 1, 100, None); // wakes the loop for timeouts
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
 
+        // While something moves, draw one frame per screen refresh; otherwise sleep.
         let mut message = MSG::default();
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
+        let mut moving = true;
+        'run: loop {
+            if moving {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    if message.message == WM_QUIT {
+                        break 'run;
+                    }
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            } else {
+                if !GetMessageW(&mut message, None, 0, 0).as_bool() {
+                    break;
+                }
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            moving = !IsIconic(window).as_bool()
+                && STATE.with(|cell| cell.borrow_mut().as_mut().is_some_and(State::tick));
+            if moving {
+                redraw(window);
+                let _ = UpdateWindow(window);
+                let _ = DwmFlush();
+            }
         }
         Ok(())
     }

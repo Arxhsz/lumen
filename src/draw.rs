@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 pub struct Dib {
     pub dc: HDC,
@@ -151,7 +151,7 @@ impl Painter {
     }
 
     pub fn font(&self, size: f32, bold: bool) -> Result<IDWriteTextFormat> {
-        self.font_named(w!("Segoe UI Variable Text"), size, bold)
+        self.font_named(w!("Bahnschrift"), size, bold)
     }
 
     /// Windows 11's built-in icon set.
@@ -209,23 +209,32 @@ impl Painter {
         unsafe { self.target.PopAxisAlignedClip() }
     }
 
-    /// The logo: four thick crop corners around a solid square. Every edge is on
-    /// a whole pixel so it stays sharp when small. Same drawing as logo.py.
+    /// The logo: a four-pointed spark of light, with a small second one when
+    /// there is room for it. Same drawing as logo.py.
     pub fn logo(&self, x: f32, y: f32, size: f32) -> Result<()> {
-        let (x, y, size) = (x.round(), y.round(), size.round());
-        let thick = (size * 0.13).round().max(2.0);
-        let arm = (size * 0.34).round();
-        let mut middle = (size * 0.34).round();
-        if (size - middle) % 2.0 != 0.0 {
-            middle += 1.0;
+        if size < 28.0 {
+            return self.spark(x + size * 0.5, y + size * 0.5, size * 0.54);
         }
-        let bar = |l: f32, t: f32, w: f32, h: f32| self.fill(rect(x + l, y + t, w, h), 0.0, 0xFFFFFF, 1.0);
-        for (right, bottom) in [(false, false), (true, false), (false, true), (true, true)] {
-            bar(if right { size - arm } else { 0.0 }, if bottom { size - thick } else { 0.0 }, arm, thick)?;
-            bar(if right { size - thick } else { 0.0 }, if bottom { size - arm } else { 0.0 }, thick, arm)?;
+        self.spark(x + size * 0.42, y + size * 0.58, size * 0.44)?;
+        self.spark(x + size * 0.82, y + size * 0.18, size * 0.2)
+    }
+
+    fn spark(&self, cx: f32, cy: f32, r: f32) -> Result<()> {
+        let pinch = r * 0.16;
+        let point = |x: f32, y: f32| Vector2 { X: cx + x, Y: cy + y };
+        let brush = self.brush(0xFFFFFF, 1.0)?;
+        unsafe {
+            let shape = self.target.GetFactory()?.CreatePathGeometry()?;
+            let sink = shape.Open()?;
+            sink.BeginFigure(point(0.0, -r), D2D1_FIGURE_BEGIN_FILLED);
+            for (px, py, x, y) in [(pinch, -pinch, r, 0.0), (pinch, pinch, 0.0, r), (-pinch, pinch, -r, 0.0), (-pinch, -pinch, 0.0, -r)] {
+                sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: point(px, py), point2: point(x, y) });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.target.FillGeometry(&shape, &brush, None);
         }
-        let at = (size - middle) / 2.0;
-        self.fill(rect(x + at, y + at, middle, middle), (middle * 0.22).floor(), 0xFFFFFF, 1.0)
+        Ok(())
     }
 
     pub fn text(&self, text: &str, area: D2D_RECT_F, format: &IDWriteTextFormat, center: bool, rgb: u32, alpha: f32) -> Result<()> {
@@ -233,7 +242,16 @@ impl Painter {
         let text: Vec<u16> = text.encode_utf16().collect();
         unsafe {
             format.SetTextAlignment(if center { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING })?;
-            self.target.DrawText(&text, format, &area, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            let draw = |at: &D2D_RECT_F| {
+                self.target.DrawText(&text, format, at, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL)
+            };
+            draw(&area);
+            if text.first().is_some_and(|c| (0xE000..0xF900).contains(c)) {
+                let step = format.GetFontSize() * 0.035;
+                for (x, y) in [(step, 0.0), (0.0, step)] {
+                    draw(&rect(area.left + x, area.top + y, area.right - area.left, area.bottom - area.top));
+                }
+            }
         }
         Ok(())
     }
