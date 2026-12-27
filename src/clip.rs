@@ -35,7 +35,9 @@ pub const LENGTHS: [u32; 6] = [5, 15, 30, 60, 120, 180];
 pub const LABELS: [&str; 6] = ["5s", "15s", "30s", "1m", "2m", "3m"];
 const KEEP: i64 = 180 * 10_000_000; // the longest a clip can be
 // Windows leaves a few handles behind for every piece it writes, so pieces are not short.
-const PIECE: i64 = 120_000_000; // 12 s in 100 ns units
+// Each piece gets a new hardware encoder, and the graphics driver keeps a few
+// handles from every one, so there are no more pieces than needed.
+const PIECE: i64 = 300_000_000; // 30 s in 100 ns units
 const STOP: PCWSTR = w!("LumenClipStop");
 const RUNNING: PCWSTR = w!("LumenClipper");
 
