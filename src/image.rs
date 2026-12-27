@@ -68,6 +68,23 @@ impl Shot {
         }
     }
 
+    /// A picture built into the program.
+    pub fn decode(data: &[u8]) -> Result<Shot> {
+        unsafe {
+            let factory = wic()?;
+            let stream = factory.CreateStream()?;
+            stream.InitializeFromMemory(data)?;
+            let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+            let converter = factory.CreateFormatConverter()?;
+            converter.Initialize(&decoder.GetFrame(0)?, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            let (mut width, mut height) = (0, 0);
+            converter.GetSize(&mut width, &mut height)?;
+            let mut pixels = vec![0u8; width as usize * height as usize * 4];
+            converter.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+            Ok(Shot { width, height, pixels })
+        }
+    }
+
     pub fn save_png(&self, path: &str) -> Result<()> {
         unsafe {
             let factory = wic()?;

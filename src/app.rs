@@ -27,11 +27,10 @@ const TOP: f32 = 116.0; // where the scrolling part starts
 const INNER: f32 = WIDTH - SIDE - 20.0;
 const RADIUS: f32 = 10.0;
 const WHITE: u32 = 0xFFFFFF;
-const PAGES: [(&str, &str); 5] = [
+const PAGES: [(&str, &str); 4] = [
     ("\u{E8B9}", "Screenshots"),
     ("\u{E714}", "Videos"),
     ("\u{E8C6}", "Clips"),
-    ("\u{E9E9}", "Clip setup"),
     ("\u{E713}", "Settings"),
 ];
 const FPS: [u32; 3] = [15, 30, 60];
@@ -171,6 +170,7 @@ enum Action {
     ClipSeconds(u32),
     ClipAuto(bool),
     BindKey,
+    Tab(usize),
     CancelBind,
     Trim(usize),
     Rename(usize),
@@ -201,6 +201,7 @@ struct State {
     last: Instant, // the previous animation step
     sharing: Option<(usize, Instant)>, // share clicked once
     editing: Option<(String, String)>, // file being named, and the text
+    tab: usize, // which half of Settings
     binding: bool, // waiting for the new clip key
     anim: [f32; 11],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
@@ -429,6 +430,10 @@ impl State {
         rect(b.left - width - 6.0, b.top, width, b.bottom - b.top)
     }
 
+    fn tab_area(i: usize) -> D2D_RECT_F {
+        rect(WIDTH - 20.0 - 2.0 * 100.0 + i as f32 * 100.0, 60.0, 100.0, 30.0)
+    }
+
     /// Left of the share button, on videos and clips.
     fn rename_button(&self, area: D2D_RECT_F) -> D2D_RECT_F {
         let b = self.share_button(area);
@@ -528,6 +533,9 @@ impl State {
         for i in 0..PAGES.len() {
             areas.push((Action::Page(i), rect(10.0, 72.0 + i as f32 * 46.0, 170.0, 40.0)));
         }
+        if self.page == 3 {
+            areas.extend((0..2).map(|i| (Action::Tab(i), Self::tab_area(i))));
+        }
         if let Some(i) = self.edited() {
             let [_, nickname, file, cross] = Self::editor(self.place(i));
             areas.push((Action::SaveNickname, nickname));
@@ -555,7 +563,7 @@ impl State {
                 }
                 areas.push((Action::Open(i), area));
             }
-        } else if self.page == 3 {
+        } else if self.tab == 1 {
             areas.push((Action::Clip, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
             areas.extend(MODES.iter().zip(Self::modes()).map(|(m, a)| (Action::ClipAuto(m.1), a)));
             areas.extend(clip::LENGTHS.iter().zip(Self::segments(2, 6)).map(|(&v, a)| (Action::ClipSeconds(v), a)));
@@ -809,7 +817,7 @@ impl State {
                 let empty = match self.page {
                     0 => "No screenshots yet. Press PrtScn.",
                     1 => "No videos yet. Hold PrtScn to record.",
-                    _ => "No clips yet. Turn clipping on under Clip setup.",
+                    _ => "No clips yet. Turn clipping on under Settings.",
                 };
                 painter.text(empty, r(SIDE, 280.0, INNER, 30.0), &painter.font(14.0 * s, false)?, true, WHITE, 0.55 * shown)?;
             }
@@ -870,7 +878,7 @@ impl State {
                 painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(action)) * shown)?;
                 painter.text(label, b, &body, true, WHITE, shown)
             };
-            if self.page == 3 {
+            if self.tab == 1 {
                 row(0, "Always-on clipping", "Keeps the last 3 minutes ready to save")?;
                 row(1, "When I press the key", "Pick the length, or save at once")?;
                 let auto = self.settings.clip_auto;
@@ -933,6 +941,20 @@ impl State {
             for (i, action) in [Action::Countdown, Action::OpenWindow, Action::Startup].into_iter().enumerate() {
                 toggle(6 + i, action, self.anim[3 + i])?;
             }
+            }
+        }
+
+        if self.page == 3 {
+            let first = Self::tab_area(0);
+            painter.fill(r(first.left - 2.0, 58.0, 204.0, 34.0), 17.0 * s, WHITE, 0.07)?;
+            for (i, label) in ["General", "Clipping"].iter().enumerate() {
+                let a = Self::tab_area(i);
+                let on = self.tab == i;
+                if on {
+                    painter.fill(at(a), 15.0 * s, WHITE, 1.0)?;
+                }
+                let alpha = if on { 1.0 } else { 0.65 + 0.35 * glow(Action::Tab(i)) };
+                painter.text(label, at(a), &body, true, if on { 0x000000 } else { WHITE }, alpha)?;
             }
         }
 
@@ -1013,6 +1035,13 @@ impl State {
             Action::ClipSeconds(value) => self.settings.clip_seconds = value,
             Action::ClipAuto(value) => self.settings.clip_auto = value,
             Action::BindKey => self.binding = true,
+            Action::Tab(tab) => {
+                if tab != self.tab {
+                    self.tab = tab;
+                    self.binding = false;
+                    self.turned = Instant::now();
+                }
+            }
             Action::CancelBind => self.binding = false,
             Action::Trim(i) => {
                 if let Some(item) = self.items.get(i) {
@@ -1383,6 +1412,7 @@ pub fn show() -> Result<()> {
             last: Instant::now(),
             sharing: None,
             editing: None,
+            tab: 0,
             binding: false,
             anim: [0.0; 11],
             hovered: Instant::now(),

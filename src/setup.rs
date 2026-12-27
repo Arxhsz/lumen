@@ -1,6 +1,6 @@
 //! The installer: the same program, run under a name containing "setup".
 use crate::draw::{rect, Dib, Painter};
-use crate::image::known_folder;
+use crate::image::{known_folder, Shot};
 use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -22,16 +22,46 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const SNIP_KEY: PCWSTR = w!("Control Panel\\Keyboard");
 const SNIP_VALUE: PCWSTR = w!("PrintScreenKeyForSnippingEnabled");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const WIDTH: f32 = 440.0;
-const HEIGHT: f32 = 500.0;
+const WIDTH: f32 = 600.0;
+const HEIGHT: f32 = 640.0;
 
-/// (icon, title, lines)
-const PAGES: [(&str, &str, [&str; 4]); 4] = [
-    ("\u{E7A8}", "Screenshot", ["Tap PrtScn, or Ctrl + Alt + S", "Drag a box around what you want", "It saves and copies by itself", "Esc or right click cancels"]),
-    ("\u{E8C8}", "Copy text", ["Press Ctrl + PrtScn, or Ctrl + Alt + C", "Drag a box around the words", "The text is copied, ready to paste", "No window opens"]),
-    ("\u{E714}", "Record video", ["Hold PrtScn or Ctrl + Alt + S", "A 3-2-1 countdown, then a red dot shows it", "Press the key again, or click the dot, to stop", "Everything is in Lumen, by the clock"]),
-    ("\u{E8A7}", "The window buttons", ["Click the screenshot notification to open", "Copy text: all of it, or what you highlight", "Copy image: the picture again", "Open folder: where it is saved"]),
+/// (picture, title, lines). The pictures show made-up screenshots and clips.
+const PAGES: [(&[u8], &str, [&str; 3]); 6] = [
+    (include_bytes!("../tutorial/screenshots.png"), "Screenshot", [
+        "Tap PrtScn, or Ctrl + Alt + S",
+        "Drag a box around what you want",
+        "It saves, copies, and lands in Lumen",
+    ]),
+    (include_bytes!("../tutorial/words.png"), "Copy text", [
+        "Ctrl + PrtScn copies the words in a box you drag",
+        "Or click a screenshot's notification",
+        "and copy all of it, or just what you highlight",
+    ]),
+    (include_bytes!("../tutorial/videos.png"), "Record video", [
+        "Hold PrtScn to record the whole screen",
+        "Press it again, or click the red dot, to stop",
+        "Trim, rename or share it from Videos",
+    ]),
+    (include_bytes!("../tutorial/setup.png"), "Set up clipping", [
+        "Turn it on under Settings, then Clipping",
+        "Lumen keeps the last 3 minutes ready",
+        "Pick your key, the sound, and auto kill clips",
+    ]),
+    (include_bytes!("../tutorial/trim.png"), "Clip what just happened", [
+        "Press your clip key (F8 to begin with)",
+        "Pick 5 seconds to 3 minutes, then Play or Save",
+        "Close the window and the whole clip is kept",
+    ]),
+    (include_bytes!("../tutorial/clips.png"), "Your clips", [
+        "Kill clips are 30 seconds and marked Kill",
+        "Give them nicknames, rename or trim them",
+        "Share makes a link that lasts 1 hour (needs GitHub)",
+    ]),
 ];
+
+/// Where the main button and the link under it sit.
+const BUTTON: f32 = 560.0;
+const LINK: f32 = 608.0;
 
 pub fn install_folder() -> Result<PathBuf> {
     Ok(PathBuf::from(known_folder(&FOLDERID_Profile)?).join("SnipText"))
@@ -195,6 +225,7 @@ struct State {
     page: Option<usize>, // the tutorial page being shown
     turned: std::time::Instant, // when it last changed, for the fade
     message: String,
+    pictures: Vec<Shot>,
     hover: Option<usize>,
 }
 
@@ -203,10 +234,10 @@ thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) 
 /// 0 = main button, 1 = uninstall link, 2 = close.
 fn areas(scale: f32) -> [D2D_RECT_F; 4] {
     [
-        rect(40.0 * scale, 400.0 * scale, 360.0 * scale, 42.0 * scale),
-        rect(150.0 * scale, 454.0 * scale, 140.0 * scale, 26.0 * scale),
+        rect(120.0 * scale, BUTTON * scale, 360.0 * scale, 42.0 * scale),
+        rect(230.0 * scale, LINK * scale, 140.0 * scale, 26.0 * scale),
         rect((WIDTH - 46.0) * scale, 0.0, 46.0 * scale, 40.0 * scale),
-        rect(150.0 * scale, 230.0 * scale, 140.0 * scale, 22.0 * scale), // Made by
+        rect(230.0 * scale, 307.0 * scale, 140.0 * scale, 22.0 * scale), // Made by
     ]
 }
 
@@ -225,22 +256,25 @@ impl State {
         }
         painter.text("\u{E8BB}", close, &painter.icons(10.0 * s)?, true, 0xFFFFFF, 1.0)?;
         if let Some(page) = self.page {
-            let (icon, title, lines) = PAGES[page];
-            painter.fill(rect(172.0 * s, 62.0 * s, 96.0 * s, 96.0 * s), 24.0 * s, 0xFFFFFF, 0.08)?;
-            painter.text(icon, rect(172.0 * s, 62.0 * s, 96.0 * s, 96.0 * s), &painter.icons(42.0 * s)?, true, 0xFFFFFF, 1.0)?;
-            painter.text(title, line(176.0, 36.0), &painter.font(24.0 * s, true)?, true, 0xFFFFFF, 1.0)?;
-            painter.fill(rect(40.0 * s, 232.0 * s, 360.0 * s, 132.0 * s), 8.0 * s, 0xFFFFFF, 0.07)?;
+            let (_, title, lines) = PAGES[page];
+            painter.text(title, line(40.0, 36.0), &painter.font(24.0 * s, true)?, true, 0xFFFFFF, 1.0)?;
+            let frame = rect(30.0 * s, 88.0 * s, 540.0 * s, 364.0 * s);
+            painter.fill(frame, 12.0 * s, 0xFFFFFF, 0.07)?;
+            if let Some(picture) = self.pictures.get(page) {
+                let inside = rect(38.0 * s, 96.0 * s, 524.0 * s, 348.0 * s);
+                painter.picture(&picture.pixels, picture.width, picture.height, inside, false)?;
+            }
             let font = painter.font(13.0 * s, false)?;
             for (i, text) in lines.iter().enumerate() {
-                painter.text(text, line(238.0 + i as f32 * 30.0, 30.0), &font, true, 0xFFFFFF, 0.92)?;
+                painter.text(text, line(462.0 + i as f32 * 24.0, 24.0), &font, true, 0xFFFFFF, 0.92)?;
             }
             for dot in 0..PAGES.len() {
-                let x = (220.0 - 8.0 * PAGES.len() as f32 + dot as f32 * 16.0 + 4.0) * s;
-                painter.fill(rect(x, 378.0 * s, 8.0 * s, 8.0 * s), 4.0 * s, 0xFFFFFF, if dot == page { 1.0 } else { 0.3 })?;
+                let x = (WIDTH / 2.0 - 8.0 * PAGES.len() as f32 + dot as f32 * 16.0 + 4.0) * s;
+                painter.fill(rect(x, 542.0 * s, 8.0 * s, 8.0 * s), 4.0 * s, 0xFFFFFF, if dot == page { 1.0 } else { 0.3 })?;
             }
             // Fade the new page in out of the dark.
             let t = (self.turned.elapsed().as_secs_f32() / 0.28).min(1.0);
-            painter.fill(rect(0.0, 44.0 * s, client.right as f32, 326.0 * s), 0.0, 0x000000, (1.0 - t) * (1.0 - t))?;
+            painter.fill(rect(0.0, 36.0 * s, client.right as f32, 496.0 * s), 0.0, 0x000000, (1.0 - t) * (1.0 - t))?;
             painter.fill(main, 6.0 * s, 0xFFFFFF, if self.hover == Some(0) { 0.86 } else { 1.0 })?;
             let label = if page + 1 == PAGES.len() { "Start using Lumen" } else { "Next" };
             painter.text(label, main, &painter.font(14.0 * s, true)?, true, 0x000000, 1.0)?;
@@ -250,10 +284,10 @@ impl State {
             painter.end()?;
             return unsafe { BitBlt(dc, 0, 0, client.right, client.bottom, Some(dib.dc), 0, 0, SRCCOPY) };
         }
-        painter.text("Lumen", line(168.0, 36.0), &painter.font(26.0 * s, true)?, true, 0xFFFFFF, 1.0)?;
-        painter.text("Screenshots, text and screen recording", line(204.0, 22.0), &painter.font(13.0 * s, false)?, true, 0xFFFFFF, 0.6)?;
+        painter.text("Lumen", line(248.0, 36.0), &painter.font(26.0 * s, true)?, true, 0xFFFFFF, 1.0)?;
+        painter.text("Screenshots, text and screen recording", line(284.0, 22.0), &painter.font(13.0 * s, false)?, true, 0xFFFFFF, 0.6)?;
 
-        painter.fill(rect(40.0 * s, 244.0 * s, 360.0 * s, 138.0 * s), 8.0 * s, 0xFFFFFF, 0.07)?;
+        painter.fill(rect(120.0 * s, 350.0 * s, 360.0 * s, 138.0 * s), 8.0 * s, 0xFFFFFF, 0.07)?;
         let icons = painter.icons(15.0 * s)?;
         let font = painter.font(13.0 * s, false)?;
         let points = [
@@ -263,21 +297,21 @@ impl State {
             ("\u{E713}", "Turns off the Snipping Tool PrtScn key"),
         ];
         for (i, (glyph, text)) in points.iter().enumerate() {
-            let y = (253.0 + i as f32 * 30.0) * s;
-            painter.text(glyph, rect(54.0 * s, y, 26.0 * s, 30.0 * s), &icons, true, 0xFFFFFF, 0.9)?;
-            painter.text(text, rect(92.0 * s, y, 300.0 * s, 30.0 * s), &font, false, 0xFFFFFF, 0.92)?;
+            let y = (359.0 + i as f32 * 30.0) * s;
+            painter.text(glyph, rect(134.0 * s, y, 26.0 * s, 30.0 * s), &icons, true, 0xFFFFFF, 0.9)?;
+            painter.text(text, rect(172.0 * s, y, 300.0 * s, 30.0 * s), &font, false, 0xFFFFFF, 0.92)?;
         }
 
-        painter.text("Made by Arxhsz", line(232.0, 16.0), &painter.font(11.0 * s, false)?, true, 0xFFFFFF, if self.hover == Some(3) { 1.0 } else { 0.5 })?;
+        painter.text("Made by Arxhsz", line(310.0, 16.0), &painter.font(11.0 * s, false)?, true, 0xFFFFFF, if self.hover == Some(3) { 1.0 } else { 0.5 })?;
         painter.fill(main, 6.0 * s, 0xFFFFFF, if self.hover == Some(0) { 0.86 } else { 1.0 })?;
         let label = if self.finished { "Done" } else if self.installed { "Reinstall" } else { "Install" };
         painter.text(label, main, &painter.font(14.0 * s, true)?, true, 0x000000, 1.0)?;
         if !self.message.is_empty() {
-            painter.text(&self.message, line(454.0, 26.0), &font, true, 0xFFFFFF, 0.9)?;
+            painter.text(&self.message, line(LINK, 26.0), &font, true, 0xFFFFFF, 0.9)?;
         } else if self.installed {
             painter.text("Uninstall", link, &font, true, 0xFFFFFF, if self.hover == Some(1) { 1.0 } else { 0.55 })?;
         }
-        painter.logo((client.right as f32 - 96.0 * s) / 2.0, 58.0 * s, 96.0 * s)?;
+        painter.logo((client.right as f32 - 96.0 * s) / 2.0, 144.0 * s, 96.0 * s)?;
         painter.end()?;
         unsafe {
             BitBlt(dc, 0, 0, client.right, client.bottom, Some(dib.dc), 0, 0, SRCCOPY)
@@ -422,6 +456,7 @@ pub fn show(tutorial: bool) -> Result<()> {
                 finished: false,
                 page: tutorial.then_some(0),
                 turned: std::time::Instant::now(),
+                pictures: PAGES.iter().filter_map(|p| Shot::decode(p.0).ok()).collect(),
                 message: String::new(),
                 hover: None,
             });

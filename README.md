@@ -23,7 +23,7 @@ Videos carry what the PC plays and the microphone, mixed. Choose Off, PC, Mic or
 
 ## Clipping
 
-Turn on **Always-on clipping** under *Clip setup*. Lumen keeps the last 3
+Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last 3
 minutes of the screen and sound in memory (nothing is written to disk) and the
 clip key (F8 unless you change it) saves it.
 
