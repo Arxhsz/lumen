@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use windows::core::Result;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 pub const RATE: u32 = 48_000; // frames a second, stereo, 16 bit
 
@@ -12,6 +13,9 @@ struct Source {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     waiting: VecDeque<i16>,
+    /// How far into the future the device stamps its sound. Some speakers report
+    /// when a sound will be heard instead of when it was made.
+    ahead: i64,
 }
 
 impl Source {
@@ -34,27 +38,50 @@ impl Source {
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 5_000_000, 0, &format, None)?;
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
-            Ok(Source { client, capture, waiting: VecDeque::new() })
+            Ok(Source { client, capture, waiting: VecDeque::new(), ahead: 0 })
         }
     }
 
-    /// Takes everything the device has ready. A device that was unplugged
-    /// simply stops adding.
-    fn read(&mut self) {
+    /// Takes everything the device has ready and puts it where it belongs on the
+    /// recording's clock: `waiting` starts at frame `given`, and `base` is when
+    /// frame 0 was. A device that was unplugged simply stops adding.
+    fn read(&mut self, base: i64, given: u64) {
+        let mut packets = Vec::new();
         unsafe {
             while self.capture.GetNextPacketSize().is_ok_and(|frames| frames > 0) {
-                let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
-                if self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
-                    return;
+                let (mut data, mut frames, mut flags, mut at) = (std::ptr::null_mut(), 0, 0, 0u64);
+                if self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut at)).is_err() {
+                    break;
                 }
                 let count = frames as usize * 2;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    self.waiting.extend(std::iter::repeat_n(0, count));
+                let pcm = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                    vec![0; count]
                 } else {
-                    self.waiting.extend(std::slice::from_raw_parts(data as *const i16, count));
-                }
+                    std::slice::from_raw_parts(data as *const i16, count).to_vec()
+                };
+                packets.push((at as i64, pcm));
                 let _ = self.capture.ReleaseBuffer(frames);
             }
+        }
+        // Nothing can have been captured after now. The newest packet is the
+        // freshest, so it shows how far ahead the stamps are.
+        if let Some((at, pcm)) = packets.last() {
+            let ends = at + (pcm.len() / 2) as i64 * 10_000_000 / RATE as i64;
+            self.ahead = self.ahead.max(ends - clock());
+        }
+        for (at, pcm) in packets {
+            let end = given as i64 + (self.waiting.len() / 2) as i64;
+            let mut start = (at - self.ahead - base) * RATE as i64 / 10_000_000;
+            // Packets that follow on from each other are joined up exactly.
+            if (start - end).abs() < RATE as i64 / 50 {
+                start = end;
+            }
+            // Nothing was captured in between: that is silence.
+            if start > end {
+                self.waiting.extend(std::iter::repeat_n(0, (start - end) as usize * 2));
+            }
+            let skip = ((end - start).max(0) as usize * 2).min(pcm.len());
+            self.waiting.extend(&pcm[skip..]);
         }
     }
 }
@@ -70,7 +97,18 @@ impl Drop for Source {
 pub struct Sound {
     sources: Vec<Source>,
     given: u64, // frames handed out so far
+    base: i64,  // the performance counter at frame 0, in 100 ns
     pub mic_missing: bool,
+}
+
+/// The performance counter in 100 ns units, the clock the devices stamp with.
+fn clock() -> i64 {
+    let (mut now, mut per_second) = (0, 1);
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut now);
+        let _ = QueryPerformanceFrequency(&mut per_second);
+    }
+    (now as i128 * 10_000_000 / per_second as i128) as i64
 }
 
 fn id(device: &IMMDevice) -> String {
@@ -109,7 +147,12 @@ impl Sound {
                 }
             }
         }
-        (!sources.is_empty() || mic_missing).then_some(Sound { sources, given: 0, mic_missing })
+        (!sources.is_empty() || mic_missing).then_some(Sound { sources, given: 0, base: clock(), mic_missing })
+    }
+
+    /// Call as the first picture is taken, so both start from the same moment.
+    pub fn begin(&mut self) {
+        self.base = clock();
     }
 
     pub fn devices(&self) -> usize {
@@ -124,7 +167,7 @@ impl Sound {
     /// the samples, their start and their length.
     pub fn mix(&mut self, until: i64) -> Option<(Vec<i16>, i64, i64)> {
         for source in &mut self.sources {
-            source.read();
+            source.read(self.base, self.given);
         }
         let due = (until.max(0) as u64) * RATE as u64 / 10_000_000;
         let frames = due.saturating_sub(self.given);
@@ -135,12 +178,6 @@ impl Sound {
         for source in &mut self.sources {
             for (total, sample) in mixed.iter_mut().zip(source.waiting.drain(..source.waiting.len().min(frames as usize * 2))) {
                 *total += sample as i32;
-            }
-            // A device clock running fast must not make its sound lag further and further.
-            let most = RATE as usize; // half a second of stereo
-            if source.waiting.len() > most {
-                let extra = (source.waiting.len() - most) & !1;
-                source.waiting.drain(..extra);
             }
         }
         let time = (self.given * 10_000_000 / RATE as u64) as i64;

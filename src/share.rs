@@ -9,20 +9,37 @@
 //! GitHub is only ever reached through `gh`, so this program never handles the
 //! sign-in token.
 use crate::setup::install_folder;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows::core::{h, Result, HSTRING};
+use windows::core::{h, w, Result, HSTRING};
 use windows::Media::MediaProperties::{MediaEncodingProfile, VideoEncodingQuality};
 use windows::Media::Transcoding::MediaTranscoder;
 use windows::Storage::{CreationCollisionOption, StorageFile, StorageFolder};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Security::Cryptography::*;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO};
 
 const REPOSITORY: &str = "lumen-share";
+const DESCRIPTION: &str = "Opens encrypted, temporary clips shared from Lumen";
+const LASTS: u64 = 3600; // every link works for one hour
+const SIGN_IN: &str = "Sharing uses your own GitHub account.\n\n\
+    1. Install GitHub CLI from cli.github.com\n\
+    2. In a terminal, run: gh auth login\n\
+    3. Press share again.";
+/// The page that opens the links, built into the program.
+const PAGE: [(&str, &[u8]); 6] = [
+    ("index.html", include_bytes!("../share-page/index.html")),
+    ("view.js", include_bytes!("../share-page/view.js")),
+    ("style.css", include_bytes!("../share-page/style.css")),
+    ("logo.png", include_bytes!("../share-page/logo.png")),
+    ("README.md", include_bytes!("../share-page/README.md")),
+    (".nojekyll", include_bytes!("../share-page/.nojekyll")),
+];
 const CHUNK: usize = 16 * 1024 * 1024;
-const LARGEST: u64 = 90 * 1024 * 1024;
+/// Bigger files are shrunk first. Anything up to this goes up as it is, in pieces.
+const LARGEST: u64 = 400 * 1024 * 1024;
 
 fn failed(message: impl AsRef<str>) -> windows::core::Error {
     windows::core::Error::new(E_FAIL, message.as_ref())
@@ -46,7 +63,7 @@ fn api(method: &str, path: &str, body: Option<&str>, pick: &str) -> Result<Strin
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| failed("Sharing needs the GitHub CLI (gh), signed in to your account."))?;
+        .map_err(|_| failed(SIGN_IN))?;
     if let (Some(body), Some(mut input)) = (body, child.stdin.take()) {
         input.write_all(body.as_bytes()).map_err(|e| failed(e.to_string()))?;
     }
@@ -173,25 +190,70 @@ fn remember(list: &[(String, u64)]) -> Result<()> {
     std::fs::write(path, text).map_err(|e| failed(e.to_string()))
 }
 
-/// Encrypts and uploads a screenshot or video. Returns the link.
-pub fn share(path: &str, hours: u32) -> Result<String> {
-    let video = path.to_lowercase().ends_with(".mp4");
-    let smaller = if video { web_copy(path)? } else { None };
-    let data = std::fs::read(smaller.as_deref().unwrap_or(path)).map_err(|e| failed(e.to_string()));
-    if let Some(copy) = &smaller {
-        let _ = std::fs::remove_file(copy);
+/// Makes sure the account has the page that links open on. The first time, asks
+/// before creating anything. Returns false if the person said no.
+fn set_up(login: &str, who: &str) -> Result<bool> {
+    let repo = format!("repos/{login}/{REPOSITORY}");
+    if api("GET", &format!("{repo}/pages"), None, ".status").is_ok() {
+        return Ok(true);
     }
-    let data = data?;
-    if data.len() as u64 > LARGEST {
+    match api("GET", &repo, None, ".description") {
+        // Never publish a repository that is there for something else.
+        Ok(description) if description != DESCRIPTION => {
+            return Err(failed("You already have a repository called lumen-share that Lumen did not make. Rename it to share."));
+        }
+        Ok(_) => {}
+        Err(_) => {
+            let question = HSTRING::from(format!(
+                "To share, Lumen will create a public repository called lumen-share on your GitHub account ({login}).\n\n\
+                 Clips are encrypted before they leave this PC. Others can see when you share and how big it is, not what it is.\n\nCreate it?"
+            ));
+            if unsafe { MessageBoxW(None, &question, w!("Lumen"), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) } != IDYES {
+                return Ok(false);
+            }
+            let body = format!("{{\"name\":\"{REPOSITORY}\",\"description\":\"{DESCRIPTION}\"}}");
+            api("POST", "user/repos", Some(&body), ".name")?;
+        }
+    }
+    for (name, contents) in PAGE {
+        let path = format!("{repo}/contents/{name}");
+        if api("GET", &path, None, ".sha").is_err() {
+            let body = format!(
+                "{{\"message\":\"Share page\",\"content\":\"{}\",\"author\":{who},\"committer\":{who}}}",
+                base64(contents, false)
+            );
+            api("PUT", &path, Some(&body), ".content.sha")?;
+        }
+    }
+    let branch = api("GET", &repo, None, ".default_branch")?;
+    let source = format!("{{\"source\":{{\"branch\":\"{branch}\",\"path\":\"/\"}}}}");
+    api("POST", &format!("{repo}/pages"), Some(&source), ".html_url")?;
+    // The first build takes a little while; wait so the first link works.
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        if api("GET", &format!("{repo}/pages"), None, ".status").is_ok_and(|s| s == "built") {
+            break;
+        }
+    }
+    Ok(true)
+}
+
+struct Upload {
+    key: [u8; 32],
+    name: String,
+    count: u32,
+    expires: u64,
+    entries: Vec<String>,
+}
+
+/// Sends the file up in encrypted pieces, a few MB at a time.
+fn upload(repo: &str, path: &str, video: bool, progress: &mut dyn FnMut(u32, u32)) -> Result<Upload> {
+    let io = |e: std::io::Error| failed(e.to_string());
+    let mut file = std::fs::File::open(path).map_err(io)?;
+    let size = file.metadata().map_err(io)?.len();
+    if size == 0 || size > LARGEST {
         return Err(failed("This file is too big to share."));
     }
-
-    let user = api("GET", "user", None, ".login + \" \" + (.id|tostring)")?;
-    let (login, id) = user.split_once(' ').ok_or_else(|| failed("Could not tell who gh is signed in as."))?;
-    let repo = format!("repos/{login}/{REPOSITORY}");
-    api("GET", &repo, None, ".id").map_err(|_| failed("The lumen-share repository is not set up on your GitHub."))?;
-
-    let expires = now() + hours as u64 * 3600;
     let mut key = [0u8; 32];
     let mut name = [0u8; 16];
     random(&mut key)?;
@@ -199,20 +261,56 @@ pub fn share(path: &str, hours: u32) -> Result<String> {
     let name: String = name.iter().map(|b| format!("{b:02x}")).collect();
 
     // Piece 0 says what it is and when it ends; the rest is the file.
+    let parts = size.div_ceil(CHUNK as u64) as u32;
+    let count = parts + 1;
+    let send = |index: u32, plain: &[u8]| -> Result<String> {
+        let body = format!("{{\"encoding\":\"base64\",\"content\":\"{}\"}}", base64(&seal(&key, index, count, plain)?, false));
+        let path = format!("{repo}/git/blobs");
+        // A dropped connection should not waste everything sent so far.
+        let blob = api("POST", &path, Some(&body), ".sha")
+            .or_else(|_| api("POST", &path, Some(&body), ".sha"))
+            .or_else(|_| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                api("POST", &path, Some(&body), ".sha")
+            })?;
+        Ok(format!("{{\"path\":\"{index}\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"{blob}\"}}"))
+    };
+    let mut entries = Vec::new();
+    let mut piece = Vec::with_capacity(CHUNK);
+    for index in 1..=parts {
+        progress(index, parts);
+        piece.clear();
+        (&mut file).take(CHUNK as u64).read_to_end(&mut piece).map_err(io)?;
+        entries.push(send(index, &piece)?);
+    }
+    // Written last, so the hour starts when the link is ready.
+    let expires = now() + LASTS;
     let mut about = vec![video as u8];
     about.extend_from_slice(&expires.to_be_bytes());
-    let pieces: Vec<&[u8]> = std::iter::once(about.as_slice()).chain(data.chunks(CHUNK)).collect();
-    let count = pieces.len() as u32;
-    let mut entries = Vec::new();
-    for (index, piece) in pieces.into_iter().enumerate() {
-        let sealed = seal(&key, index as u32, count, piece)?;
-        let body = format!("{{\"encoding\":\"base64\",\"content\":\"{}\"}}", base64(&sealed, false));
-        let blob = api("POST", &format!("{repo}/git/blobs"), Some(&body), ".sha")?;
-        entries.push(format!("{{\"path\":\"{index}\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"{blob}\"}}"));
-    }
-    let tree = api("POST", &format!("{repo}/git/trees"), Some(&format!("{{\"tree\":[{}]}}", entries.join(","))), ".sha")?;
+    entries.insert(0, send(0, &about)?);
+    Ok(Upload { key, name, count, expires, entries })
+}
+
+/// Encrypts and uploads a screenshot or video. Returns the link, or `None` if
+/// the person chose not to set sharing up.
+pub fn share(path: &str, progress: &mut dyn FnMut(u32, u32)) -> Result<Option<String>> {
+    let user = api("GET", "user", None, ".login + \" \" + (.id|tostring)").map_err(|_| failed(SIGN_IN))?;
+    let (login, id) = user.split_once(' ').ok_or_else(|| failed("Could not tell who gh is signed in as."))?;
+    let repo = format!("repos/{login}/{REPOSITORY}");
     // Signed with the private GitHub address, never a personal one.
     let who = format!("{{\"name\":\"{login}\",\"email\":\"{id}+{login}@users.noreply.github.com\"}}");
+    if !set_up(login, &who)? {
+        return Ok(None);
+    }
+
+    let video = path.to_lowercase().ends_with(".mp4");
+    let smaller = if video { web_copy(path)? } else { None };
+    let uploaded = upload(&repo, smaller.as_deref().unwrap_or(path), video, progress);
+    if let Some(copy) = &smaller {
+        let _ = std::fs::remove_file(copy);
+    }
+    let Upload { key, name, count, expires, entries } = uploaded?;
+    let tree = api("POST", &format!("{repo}/git/trees"), Some(&format!("{{\"tree\":[{}]}}", entries.join(","))), ".sha")?;
     let commit = format!("{{\"message\":\"clip\",\"tree\":\"{tree}\",\"parents\":[],\"author\":{who},\"committer\":{who}}}");
     let commit = api("POST", &format!("{repo}/git/commits"), Some(&commit), ".sha")?;
     // Note it first, so it gets cleaned up even if something goes wrong after.
@@ -224,7 +322,7 @@ pub fn share(path: &str, hours: u32) -> Result<String> {
     api("POST", &format!("{repo}/git/refs"), Some(&reference), ".ref")?;
 
     let host = login.to_lowercase();
-    Ok(format!("https://{host}.github.io/{REPOSITORY}/#{expires}.{name}.{count}.{}", base64(&key, true)))
+    Ok(Some(format!("https://{host}.github.io/{REPOSITORY}/#{expires}.{name}.{count}.{}", base64(&key, true))))
 }
 
 pub fn any_expired() -> bool {
@@ -232,31 +330,33 @@ pub fn any_expired() -> bool {
 }
 
 /// Removes shared clips: the expired ones, or all of them. Returns how many.
+/// The branches on GitHub are the truth; each one's end time is in its name.
 pub fn remove(all: bool) -> Result<usize> {
     let list = shares();
     let due = |ends: u64| all || ends <= now();
-    if !list.iter().any(|(_, ends)| due(*ends)) {
+    if list.is_empty() || !list.iter().any(|(_, ends)| due(*ends)) {
         return Ok(0);
     }
     let login = api("GET", "user", None, ".login")?;
-    let mut kept = Vec::new();
-    let mut removed = 0;
+    let repo = format!("repos/{login}/{REPOSITORY}");
+    let branches = api("GET", &format!("{repo}/git/matching-refs/heads/s-"), None, ".[].ref")?;
+    let mut gone = Vec::new();
     let mut problem = None;
-    for (branch, ends) in list {
-        if !due(ends) {
-            kept.push((branch, ends));
+    for branch in branches.lines().filter_map(|r| r.strip_prefix("refs/heads/")) {
+        let ends = branch.split('-').nth(1).and_then(|e| e.parse().ok());
+        if !ends.is_some_and(due) {
             continue;
         }
-        match api("DELETE", &format!("repos/{login}/{REPOSITORY}/git/refs/heads/{branch}"), None, "") {
-            Ok(_) => removed += 1,
-            // Already gone is fine; anything else is tried again later.
-            Err(error) if error.message().contains("Reference does not exist") => {}
-            Err(error) => {
-                kept.push((branch, ends));
-                problem = Some(error);
-            }
+        match api("DELETE", &format!("{repo}/git/refs/heads/{branch}"), None, "") {
+            Ok(_) => gone.push(branch.to_string()),
+            Err(error) => problem = Some(error), // tried again later
         }
     }
+    // Read the list again: a share may have been made while this was running.
+    let kept: Vec<_> = shares()
+        .into_iter()
+        .filter(|(b, ends)| !gone.contains(b) && (problem.is_some() || !due(*ends)))
+        .collect();
     remember(&kept)?;
-    problem.map_or(Ok(removed), Err)
+    problem.map_or(Ok(gone.len()), Err)
 }

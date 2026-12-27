@@ -20,7 +20,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WIDTH: f32 = 920.0;
-const HEIGHT: f32 = 680.0;
+const HEIGHT: f32 = 685.0;
 const SIDE: f32 = 220.0; // where the content starts
 const TOP: f32 = 116.0; // where the scrolling part starts
 const INNER: f32 = WIDTH - SIDE - 20.0;
@@ -33,11 +33,10 @@ const CODECS: [(&str, bool); 2] = [("H.264", false), ("HEVC", true)];
 const SEGMENT: f32 = 48.0;
 const ROW_HEIGHT: f32 = 52.0;
 const SOUNDS: [&str; 4] = ["Off", "PC", "Mic", "Both"];
-const LASTS: [(&str, u32); 3] = [("1 h", 1), ("1 day", 24), ("7 days", 168)];
 
 /// Top of settings row `i`.
 fn row_at(i: usize) -> f32 {
-    98.0 + i as f32 * 57.0
+    100.0 + i as f32 * 57.0
 }
 
 struct Item {
@@ -85,7 +84,6 @@ enum Action {
     DeleteSelected,
     Profile,
     Sound(u32),
-    Lasts(u32),
     StopSharing,
     Share(usize),
 }
@@ -106,7 +104,7 @@ struct State {
     sure: Option<Instant>, // "delete selected" clicked once
     drag: Option<Drag>,
     sharing: Option<(usize, Instant)>, // share clicked once
-    anim: [f32; 8],        // where each switch and slider is on its way
+    anim: [f32; 7],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
@@ -242,7 +240,7 @@ impl State {
             1 => self.items.len() as f32 * 86.0,
             _ => 0.0,
         };
-        (content - (HEIGHT - TOP - 10.0)).max(0.0)
+        (content - (HEIGHT - TOP - 8.0)).max(0.0)
     }
 
     /// Where item `i` sits, after scrolling.
@@ -283,13 +281,13 @@ impl State {
 
     /// The choices of a segmented control, right aligned in its row.
     fn segments(row: usize, count: usize) -> impl Iterator<Item = D2D_RECT_F> {
-        let start = WIDTH - 38.0 - count as f32 * SEGMENT;
+        let start = WIDTH - 40.0 - count as f32 * SEGMENT;
         let y = row_at(row) + (ROW_HEIGHT - 28.0) / 2.0;
         (0..count).map(move |i| rect(start + i as f32 * SEGMENT, y, SEGMENT, 28.0))
     }
 
     /// The position every switch and slider is heading for.
-    fn goals(&self) -> [f32; 8] {
+    fn goals(&self) -> [f32; 7] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             FPS.iter().position(|&v| v == self.settings.fps).unwrap_or(1) as f32,
@@ -299,7 +297,6 @@ impl State {
             flag(self.settings.open_window),
             flag(starts_at_sign_in()),
             self.settings.sound as f32,
-            LASTS.iter().position(|l| l.1 == self.settings.share_hours).unwrap_or(1) as f32,
         ]
     }
 
@@ -309,9 +306,9 @@ impl State {
             (Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0)),
             (Action::Minimise, rect(WIDTH - 92.0, 0.0, 46.0, 40.0)),
         ];
-        areas.push((Action::Profile, rect(16.0, HEIGHT - 42.0, 150.0, 30.0)));
+        areas.push((Action::Profile, rect(20.0, HEIGHT - 56.0, 180.0, 36.0)));
         for i in 0..PAGES.len() {
-            areas.push((Action::Page(i), rect(12.0, 52.0 + i as f32 * 46.0, 186.0, 40.0)));
+            areas.push((Action::Page(i), rect(20.0, 52.0 + i as f32 * 46.0, 180.0, 40.0)));
         }
         if self.page < 2 {
             if self.selecting {
@@ -332,7 +329,7 @@ impl State {
             }
         } else {
             for (i, action) in [Action::ChangeVideos, Action::ChangePictures].into_iter().enumerate() {
-                areas.push((action, rect(WIDTH - 130.0, row_at(i) + 12.0, 94.0, 32.0)));
+                areas.push((action, rect(WIDTH - 132.0, row_at(i) + 10.0, 94.0, 32.0)));
             }
             areas.extend(FPS.iter().zip(Self::segments(2, 3)).map(|(&v, a)| (Action::Fps(v), a)));
             areas.extend(RATES.iter().zip(Self::segments(3, 5)).map(|(&v, a)| (Action::Rate(v), a)));
@@ -341,9 +338,7 @@ impl State {
                 areas.push((action, rect(WIDTH - 80.0, row_at(6 + i) + 15.0, 42.0, 22.0)));
             }
             areas.extend((0..4).zip(Self::segments(5, 4)).map(|(v, a)| (Action::Sound(v), a)));
-            let stop_room = 3.0 * SEGMENT + 110.0;
-            areas.push((Action::StopSharing, rect(WIDTH - 38.0 - stop_room, row_at(9) + 12.0, 96.0, 28.0)));
-            areas.extend(LASTS.iter().zip(Self::segments(9, 3)).map(|(&(_, v), a)| (Action::Lasts(v), a)));
+            areas.push((Action::StopSharing, rect(WIDTH - 142.0, row_at(9) + 12.0, 104.0, 28.0)));
         }
         areas
     }
@@ -565,8 +560,8 @@ impl State {
             let row = |i: usize, label: &str, hint: &str| -> Result<()> {
                 let y = row_at(i) + rise;
                 painter.fill(r(SIDE, y, INNER, ROW_HEIGHT), RADIUS * s, WHITE, 0.05 * shown)?;
-                painter.text(label, r(SIDE + 18.0, y + 8.0, 420.0, 20.0), &title, false, WHITE, shown)?;
-                painter.text(hint, r(SIDE + 18.0, y + 30.0, 420.0, 18.0), &small, false, WHITE, 0.45 * shown)
+                painter.text(label, r(SIDE + 18.0, y + 7.0, 420.0, 20.0), &title, false, WHITE, shown)?;
+                painter.text(hint, r(SIDE + 18.0, y + 27.0, 420.0, 18.0), &small, false, WHITE, 0.45 * shown)
             };
             row(0, "Video folder", &self.settings.videos)?;
             row(1, "Screenshot folder", &self.settings.pictures)?;
@@ -574,12 +569,12 @@ impl State {
             row(3, "Video bitrate (Mbps)", "Higher is sharper")?;
             row(4, "Video codec", "H.264 is fastest and plays anywhere. HEVC makes smaller files")?;
             row(5, "Sound in videos", "What the PC plays, your microphone, or both")?;
-            row(9, "Share links last", "After that the link stops working")?;
+            row(9, "Share links", "Every link works for 1 hour, then stops")?;
             row(6, "Countdown before recording", "A short 3, 2, 1 in the corner")?;
             row(7, "Open the window right away", "Off: a notification you can click")?;
             row(8, "Start when I sign in", "Keeps the screenshot keys ready")?;
             for (i, action) in [Action::ChangeVideos, Action::ChangePictures].into_iter().enumerate() {
-                let b = r(WIDTH - 130.0, row_at(i) + 12.0 + rise, 94.0, 32.0);
+                let b = r(WIDTH - 132.0, row_at(i) + 10.0 + rise, 94.0, 32.0);
                 painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(action)) * shown)?;
                 painter.text("Change", b, &body, true, WHITE, shown)?;
             }
@@ -602,8 +597,7 @@ impl State {
             slider(3, &rates, &RATES.map(Action::Rate), self.anim[1])?;
             slider(4, &CODECS.map(|c| c.0.to_string()), &CODECS.map(|c| Action::Codec(c.1)), self.anim[2])?;
             slider(5, &SOUNDS.map(String::from), &[0, 1, 2, 3].map(Action::Sound), self.anim[6])?;
-            slider(9, &LASTS.map(|l| l.0.to_string()), &LASTS.map(|l| Action::Lasts(l.1)), self.anim[7])?;
-            let stop = r(WIDTH - 38.0 - 3.0 * SEGMENT - 110.0, row_at(9) + 12.0 + rise, 96.0, 28.0);
+            let stop = r(WIDTH - 142.0, row_at(9) + 12.0 + rise, 104.0, 28.0);
             painter.fill(stop, 14.0 * s, WHITE, (0.08 + 0.1 * glow(Action::StopSharing)) * shown)?;
             painter.text("Stop all links", stop, &small, true, WHITE, shown)?;
             for (i, action) in [Action::Countdown, Action::OpenWindow, Action::Startup].into_iter().enumerate() {
@@ -617,19 +611,19 @@ impl State {
         }
 
         // Sidebar.
-        painter.logo(14.0 * s, 11.0 * s, 18.0 * s)?;
-        painter.text("Lumen", r(42.0, 0.0, 130.0, 40.0), &painter.font(13.0 * s, true)?, false, WHITE, 1.0)?;
-        painter.fill(r(12.0, 52.0 + self.marker * 46.0, 186.0, 40.0), 8.0 * s, WHITE, 0.11)?;
-        painter.fill(r(12.0, 62.0 + self.marker * 46.0, 3.0, 20.0), 1.5 * s, WHITE, 1.0)?;
+        painter.logo(37.0 * s, 11.0 * s, 18.0 * s)?;
+        painter.text("Lumen", r(68.0, 0.0, 130.0, 40.0), &painter.font(13.0 * s, true)?, false, WHITE, 1.0)?;
+        painter.fill(r(20.0, 52.0 + self.marker * 46.0, 180.0, 40.0), 8.0 * s, WHITE, 0.11)?;
+        painter.fill(r(20.0, 62.0 + self.marker * 46.0, 3.0, 20.0), 1.5 * s, WHITE, 1.0)?;
         for (i, (glyph, label)) in PAGES.iter().enumerate() {
             let y = 52.0 + i as f32 * 46.0;
-            painter.fill(r(12.0, y, 186.0, 40.0), 8.0 * s, WHITE, 0.06 * glow(Action::Page(i)))?;
-            painter.text(glyph, r(24.0, y, 28.0, 40.0), &icons, true, WHITE, 0.95)?;
-            painter.text(label, r(60.0, y, 130.0, 40.0), &body, false, WHITE, if self.page == i { 1.0 } else { 0.72 })?;
+            painter.fill(r(20.0, y, 180.0, 40.0), 8.0 * s, WHITE, 0.06 * glow(Action::Page(i)))?;
+            painter.text(glyph, r(32.0, y, 28.0, 40.0), &icons, true, WHITE, 0.95)?;
+            painter.text(label, r(68.0, y, 124.0, 40.0), &body, false, WHITE, if self.page == i { 1.0 } else { 0.72 })?;
         }
         let over = glow(Action::Profile);
-        painter.fill(r(16.0, HEIGHT - 42.0, 150.0, 30.0), 15.0 * s, WHITE, 0.06 + 0.1 * over)?;
-        painter.text("Made by Arxhsz", r(16.0, HEIGHT - 42.0, 150.0, 30.0), &small, true, WHITE, 0.65 + 0.35 * over)?;
+        painter.fill(r(20.0, HEIGHT - 56.0, 180.0, 36.0), 18.0 * s, WHITE, 0.06 + 0.1 * over)?;
+        painter.text("Made by Arxhsz", r(20.0, HEIGHT - 56.0, 180.0, 36.0), &small, true, WHITE, 0.65 + 0.35 * over)?;
         painter.text(PAGES[self.page].1, r(SIDE, 52.0 + rise, 400.0, 34.0), &heading, false, WHITE, shown)?;
         for (action, glyph, x) in [(Action::Minimise, "\u{E921}", WIDTH - 92.0), (Action::Close, "\u{E8BB}", WIDTH - 46.0)] {
             let over = glow(action);
@@ -681,7 +675,6 @@ impl State {
             Action::DeleteSelected => self.sure = (!self.chosen.is_empty()).then(Instant::now),
             Action::Codec(hevc) => self.settings.hevc = hevc,
             Action::Sound(value) => self.settings.sound = value,
-            Action::Lasts(hours) => self.settings.share_hours = hours,
             Action::StopSharing => crate::start(Some("--unshare")),
             // The second click is handled by the caller, which does the deleting.
             Action::Delete(i) => self.armed = Some((i, Instant::now())),
@@ -733,7 +726,7 @@ impl State {
             }
             Action::Page(_) | Action::ChangeVideos | Action::ChangePictures => {}
         }
-        if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Lasts(_) | Action::Countdown | Action::OpenWindow) {
+        if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow) {
             let _ = self.settings.save();
         }
         false
@@ -979,7 +972,7 @@ pub fn show() -> Result<()> {
             sure: None,
             drag: None,
             sharing: None,
-            anim: [0.0; 8],
+            anim: [0.0; 7],
             hovered: Instant::now(),
             turned: Instant::now(),
         };

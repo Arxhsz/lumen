@@ -126,32 +126,28 @@ fn held(key: u32) -> bool {
 
 /// Uploads one clip, with a card in the corner saying how it is going.
 fn share_file(path: String) -> Result<()> {
-    let hours = config::load()?.share_hours;
     let waiting = hud::notice("Encrypting and uploading...", "This can take a while for videos")?;
-    let link = share::share(&path, hours);
-    drop(waiting);
-    let link = link?;
-    let holder = hud::notice("Link copied", &format!("Anyone with it can view for {}", lasts(hours)))?;
+    let mut card = Some(waiting);
+    let link = share::share(&path, &mut |part, parts| {
+        if parts > 1 {
+            card = None;
+            card = hud::notice(&format!("Uploading part {part} of {parts}"), "Encrypted before it leaves this PC").ok();
+        }
+    });
+    drop(card);
+    let Some(link) = link? else { return Ok(()) };
+    let holder = hud::notice("Link copied", "Anyone with it can view for 1 hour")?;
     image::copy_text(holder.window(), &link)?;
     holder.linger(std::time::Duration::from_secs(5));
     Ok(())
-}
-
-fn lasts(hours: u32) -> String {
-    match hours {
-        1 => "1 hour".into(),
-        24 => "1 day".into(),
-        168 => "7 days".into(),
-        n => format!("{n} hours"),
-    }
 }
 
 fn unshare() -> Result<()> {
     let removed = share::remove(true)?;
     let detail = match removed {
         0 => "Nothing was being shared".to_string(),
-        1 => "1 link stopped working".to_string(),
-        n => format!("{n} links stopped working"),
+        1 => "1 link stops within 5 minutes".to_string(),
+        n => format!("{n} links stop within 5 minutes"),
     };
     hud::notice("Sharing stopped", &detail)?.linger(std::time::Duration::from_secs(4));
     Ok(())
@@ -237,7 +233,7 @@ fn main() {
     });
     if let Err(error) = result {
         unsafe {
-            MessageBoxW(None, &HSTRING::from(error.to_string()), w!("Lumen"), MB_ICONERROR);
+            MessageBoxW(None, &HSTRING::from(error.message()), w!("Lumen"), MB_ICONERROR);
         }
     }
 }

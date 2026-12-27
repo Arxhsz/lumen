@@ -481,6 +481,9 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
         let face = Dib::new(badge_w, badge_h)?;
 
         let started = Instant::now();
+        if let Some(sound) = sound.as_mut() {
+            sound.begin();
+        }
         let mut written = 0i64;
         let fps = settings.fps;
         let tick = 10_000_000 / fps as i64;
