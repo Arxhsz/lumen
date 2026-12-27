@@ -1,0 +1,179 @@
+//! The captured picture: save it, copy it, read its text.
+use windows::core::{Result, GUID, HSTRING, PWSTR};
+use windows::Globalization::Language;
+use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+use windows::Media::Ocr::OcrEngine;
+use windows::Storage::Streams::DataWriter;
+use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE, HANDLE, HWND};
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+
+/// BGRA pixels, top row first, fully opaque.
+#[derive(Clone)]
+pub struct Shot {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Where Windows keeps one of the user's folders.
+pub fn known_folder(id: &GUID) -> Result<String> {
+    unsafe {
+        let raw: PWSTR = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
+        let path = raw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(raw.0 as _));
+        Ok(path)
+    }
+}
+
+/// Pictures\Screenshots\Snip_<date>_<time>.png
+pub fn new_path() -> Result<String> {
+    let folder = crate::config::load()?.pictures;
+    unsafe {
+        std::fs::create_dir_all(&folder).map_err(|_| windows::core::Error::from(E_FAIL))?;
+        let t = GetLocalTime();
+        Ok(format!(
+            "{folder}\\Snip_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}-{:03}.png",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+        ))
+    }
+}
+
+fn wic() -> Result<IWICImagingFactory> {
+    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+}
+
+impl Shot {
+    /// A saved screenshot, back in memory.
+    pub fn load(path: &str) -> Result<Shot> {
+        unsafe {
+            let factory = wic()?;
+            let decoder = factory.CreateDecoderFromFilename(
+                &HSTRING::from(path), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+            )?;
+            let converter = factory.CreateFormatConverter()?;
+            converter.Initialize(&decoder.GetFrame(0)?, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            let (mut width, mut height) = (0, 0);
+            converter.GetSize(&mut width, &mut height)?;
+            let mut pixels = vec![0u8; width as usize * height as usize * 4];
+            converter.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+            Ok(Shot { width, height, pixels })
+        }
+    }
+
+    pub fn save_png(&self, path: &str) -> Result<()> {
+        unsafe {
+            let factory = wic()?;
+            let stream = factory.CreateStream()?;
+            stream.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
+            let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut frame = None;
+            let mut options = None;
+            encoder.CreateNewFrame(&mut frame, &mut options)?;
+            let frame = frame.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            frame.Initialize(None)?;
+            frame.SetSize(self.width, self.height)?;
+            let mut format = GUID_WICPixelFormat32bppBGRA;
+            frame.SetPixelFormat(&mut format)?;
+            frame.WritePixels(self.height, self.width * 4, &self.pixels)?;
+            frame.Commit()?;
+            encoder.Commit()
+        }
+    }
+
+    /// Enlarged copy with a margin: small text reads much better that way.
+    fn for_reading(&self, max: u32) -> Result<(u32, u32, Vec<u8>)> {
+        let scale = (max as f32 / self.width.max(self.height) as f32).min(3.0);
+        let width = ((self.width as f32 * scale) as u32).max(1);
+        let height = ((self.height as f32 * scale) as u32).max(1);
+        let mut scaled = vec![0u8; (width * height * 4) as usize];
+        unsafe {
+            let factory = wic()?;
+            let source = factory.CreateBitmapFromMemory(
+                self.width, self.height, &GUID_WICPixelFormat32bppBGRA, self.width * 4, &self.pixels,
+            )?;
+            let scaler = factory.CreateBitmapScaler()?;
+            scaler.Initialize(&source, width, height, WICBitmapInterpolationModeHighQualityCubic)?;
+            scaler.CopyPixels(std::ptr::null(), width * 4, &mut scaled)?;
+        }
+        let pad = if width.max(height) + 40 > max { 0 } else { 20 };
+        let (full_width, full_height) = (width + 2 * pad, height + 2 * pad);
+        let mut full = self.pixels[..4].repeat((full_width * full_height) as usize);
+        for row in 0..height {
+            let from = (row * width * 4) as usize;
+            let to = (((row + pad) * full_width + pad) * 4) as usize;
+            let length = (width * 4) as usize;
+            full[to..to + length].copy_from_slice(&scaled[from..from + length]);
+        }
+        Ok((full_width, full_height, full))
+    }
+
+    /// Text found in the picture, one line per line. Empty if there is none.
+    pub fn read_text(&self) -> Result<String> {
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+            .or_else(|_| OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from("en-US"))?))?;
+        let (width, height, pixels) = self.for_reading(OcrEngine::MaxImageDimension()?)?;
+        let writer = DataWriter::new()?;
+        writer.WriteBytes(&pixels)?;
+        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+            &writer.DetachBuffer()?, BitmapPixelFormat::Bgra8, width as i32, height as i32,
+        )?;
+        let result = engine.RecognizeAsync(&bitmap)?.get()?;
+        let mut lines = Vec::new();
+        for line in result.Lines()? {
+            lines.push(line.Text()?.to_string());
+        }
+        Ok(lines.join("\r\n"))
+    }
+
+    pub fn copy(&self, owner: HWND) -> Result<()> {
+        // A clipboard bitmap is stored bottom row first.
+        let header = [40u32, self.width, self.height, 1 | (32 << 16), 0, self.width * self.height * 4, 0, 0, 0, 0];
+        let mut data: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for row in self.pixels.chunks_exact(self.width as usize * 4).rev() {
+            data.extend_from_slice(row);
+        }
+        set_clipboard(owner, CF_DIB, &data)
+    }
+}
+
+pub fn copy_text(owner: HWND, text: &str) -> Result<()> {
+    let data: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    set_clipboard(owner, CF_UNICODETEXT, &data)
+}
+
+fn set_clipboard(owner: HWND, format: u32, data: &[u8]) -> Result<()> {
+    unsafe {
+        // Another program may be holding the clipboard for a moment.
+        let mut opened = OpenClipboard(Some(owner));
+        for _ in 0..10 {
+            if opened.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            opened = OpenClipboard(Some(owner));
+        }
+        opened?;
+        let result = (|| {
+            EmptyClipboard()?;
+            let memory = GlobalAlloc(GMEM_MOVEABLE, data.len())?;
+            let target = GlobalLock(memory);
+            if target.is_null() {
+                return Err(E_FAIL.into());
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), target.cast(), data.len());
+            let _ = GlobalUnlock(memory);
+            SetClipboardData(format, Some(HANDLE(memory.0))).map(|_| ())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
