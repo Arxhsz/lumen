@@ -78,6 +78,7 @@ struct Trim {
     screen: HWND, // where the video plays, over the preview
     starting: bool,
     playing: bool,
+    since: std::time::Instant, // when playing last began
     head: i64,            // where playback is, or will start
     scrub: Option<bool>,  // dragging the playhead; true to play on letting go
 }
@@ -228,12 +229,13 @@ impl Trim {
                 let ready = player.GetDuration(&MFP_POSITIONTYPE_100NS).is_ok();
                 if ready && player.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(self.start_at())).is_ok() && player.Play().is_ok() {
                     (self.starting, self.playing) = (false, true);
+                    self.since = std::time::Instant::now();
                     let _ = ShowWindow(self.screen, SW_SHOWNA);
                     return true;
                 }
             } else if self.playing {
                 let at = player.GetPosition(&MFP_POSITIONTYPE_100NS).ok().and_then(|p| i64::try_from(&p).ok());
-                let ended = player.GetState().is_ok_and(|s| s == MFP_MEDIAPLAYER_STATE_STOPPED);
+                let ended = self.since.elapsed().as_millis() > 700 && player.GetState().is_ok_and(|s| s == MFP_MEDIAPLAYER_STATE_STOPPED);
                 if ended || at.is_some_and(|at| at >= self.to) {
                     self.halt();
                     self.head = self.from;
@@ -407,15 +409,15 @@ impl Trim {
 /// takes a moment and loses nothing. Starts on the nearest second.
 /// Which of a file's streams is which.
 #[derive(Clone, Copy, Default)]
-struct Streams {
-    video: Option<u32>,
-    mix: Option<u32>,
-    pc: Option<u32>,
-    mic: Option<u32>,
+pub struct Streams {
+    pub video: Option<u32>,
+    pub mix: Option<u32>,
+    pub pc: Option<u32>,
+    pub mic: Option<u32>,
 }
 
 impl Streams {
-    fn of(reader: &IMFSourceReader) -> Streams {
+    pub fn of(reader: &IMFSourceReader) -> Streams {
         let mut found = Streams::default();
         for index in 0..6u32 {
             let Ok(kind) = (unsafe { reader.GetNativeMediaType(index, 0) }) else { break };
@@ -434,7 +436,7 @@ impl Streams {
 
     /// The sound to play or keep for one of `choices`; `None` means the mix,
     /// or whatever single track there is.
-    fn heard(&self, only: Option<u32>) -> Option<u32> {
+    pub fn heard(&self, only: Option<u32>) -> Option<u32> {
         match only {
             Some(0) => None,
             Some(2) => self.pc,
@@ -781,6 +783,7 @@ pub fn show(path: &str) -> Result<()> {
             screen: HWND::default(),
             starting: false,
             playing: false,
+            since: std::time::Instant::now(),
             head: 0,
             scrub: None,
         };

@@ -16,6 +16,7 @@ mod hud;
 mod icons;
 mod image;
 mod overlay;
+mod player;
 mod record;
 mod setup;
 mod share;

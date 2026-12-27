@@ -1,5 +1,6 @@
 //! Lumen: saved screenshots, saved videos and settings.
 use crate::clip;
+use crate::player::{Viewer, SECOND};
 use crate::draw::{rect, Dib, Painter};
 use crate::{config, hud, setup};
 use std::cell::RefCell;
@@ -181,6 +182,10 @@ enum Action {
     AutoKill,
     EditWords,
     Share(usize),
+    PlayPause,
+    FullScreen,
+    ClosePlayer,
+    Seek,
 }
 
 struct State {
@@ -208,6 +213,11 @@ struct State {
     hovered: Instant,
     turned: Instant,
     shine: Instant, // the logo glints every few seconds
+    viewer: Option<Viewer>, // the video being watched
+    full: bool,             // it covers the whole screen
+    seeking: bool,
+    size: (f32, f32),   // of the window, in unscaled units
+    watched: Instant,   // when the folder was last looked at
 }
 
 const MODES: [(&str, bool); 2] = [("Let me choose", false), ("Save right away", true)];
@@ -536,12 +546,96 @@ impl State {
         ]
     }
 
+    /// New, gone or changed files show up without leaving the page.
+    fn watch(&mut self) -> bool {
+        if self.page >= 3 || self.watched.elapsed().as_millis() < 700 {
+            return false;
+        }
+        self.watched = Instant::now();
+        if self.editing.is_some() || self.armed.is_some() || self.sure.is_some() || self.drag.is_some() {
+            return false;
+        }
+        let now = find(&self.folder(), if self.page == 0 { "png" } else { "mp4" });
+        let same = now.len() == self.items.len()
+            && now.iter().zip(&self.items).all(|(a, b)| a.path == b.path && a.bytes == b.bytes);
+        if same {
+            return false;
+        }
+        // A file still being written had no picture yet; try it again.
+        for item in &now {
+            if self.items.iter().all(|old| old.path != item.path || old.bytes != item.bytes) {
+                self.thumbs.remove(&item.path);
+            }
+        }
+        self.reload();
+        true
+    }
+
+    fn folder(&self) -> String {
+        match self.page {
+            0 => self.settings.pictures.clone(),
+            1 => self.settings.videos.clone(),
+            _ => self.settings.clips(),
+        }
+    }
+
+    /// Where the video goes.
+    fn picture_area(&self) -> D2D_RECT_F {
+        if self.full {
+            rect(0.0, 0.0, self.size.0, self.size.1 - 76.0)
+        } else {
+            rect(SIDE, 112.0, INNER, INNER * 9.0 / 16.0)
+        }
+    }
+
+    /// Play, the timeline, the time, full screen and close.
+    fn controls(&self) -> [D2D_RECT_F; 5] {
+        let v = self.picture_area();
+        let (left, right, y) = if self.full { (24.0, self.size.0 - 24.0, self.size.1 - 55.0) } else { (v.left, v.right, v.bottom + 16.0) };
+        [
+            rect(left, y, 48.0, 34.0),
+            rect(left + 64.0, y, right - left - 64.0 - 208.0, 34.0),
+            rect(right - 200.0, y, 96.0, 34.0),
+            rect(right - 100.0, y, 48.0, 34.0),
+            rect(right - 48.0, y, 48.0, 34.0),
+        ]
+    }
+
+    fn lay_out(&self) {
+        if let Some(viewer) = &self.viewer {
+            let (a, s) = (self.picture_area(), self.scale);
+            viewer.place((a.left * s) as i32, (a.top * s) as i32, ((a.right - a.left) * s) as i32, ((a.bottom - a.top) * s) as i32);
+        }
+    }
+
+    fn seek_to(&mut self, x: f32) {
+        let bar = self.controls()[1];
+        if let Some(viewer) = &mut self.viewer {
+            viewer.seek((x - bar.left) / (bar.right - bar.left));
+        }
+    }
+
     /// Everything clickable, in unscaled units. Earlier entries win.
     fn areas(&self) -> Vec<(Action, D2D_RECT_F)> {
         let mut areas = vec![
             (Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0)),
             (Action::Minimise, rect(WIDTH - 92.0, 0.0, 46.0, 40.0)),
         ];
+        if self.viewer.is_some() {
+            let [play, bar, _, full, close] = self.controls();
+            let mut own = vec![
+                (Action::PlayPause, play),
+                (Action::Seek, bar),
+                (Action::FullScreen, full),
+                (Action::ClosePlayer, close),
+                (Action::PlayPause, self.picture_area()),
+            ];
+            if !self.full {
+                own.extend(areas);
+                own.extend((0..PAGES.len()).map(|i| (Action::Page(i), rect(10.0, 72.0 + i as f32 * 46.0, 170.0, 40.0))));
+            }
+            return own;
+        }
         areas.push((Action::Profile, self.bubble.area()));
         for i in 0..PAGES.len() {
             areas.push((Action::Page(i), rect(10.0, 72.0 + i as f32 * 46.0, 170.0, 40.0)));
@@ -669,6 +763,11 @@ impl State {
                 moving = true;
             }
         }
+        moving |= self.watch();
+        if let Some(viewer) = &mut self.viewer {
+            moving |= viewer.poll();
+            return moving || self.seeking;
+        }
         // One missing picture per step, so scrolling never stalls.
         let missing = self.visible().map(|(i, _)| self.items[i].path.clone()).find(|p| !self.thumbs.contains_key(p));
         if let Some(path) = missing {
@@ -706,9 +805,34 @@ impl State {
         let rise = (1.0 - shown) * 14.0;
 
         painter.begin(&dib, &dib.bounds())?;
-        painter.fill(rect(0.0, 0.0, client.right as f32, client.bottom as f32), 0.0, 0x000000, 0.72)?;
+        let backdrop = if self.full { 1.0 } else { 0.72 };
+        painter.fill(rect(0.0, 0.0, client.right as f32, client.bottom as f32), 0.0, 0x000000, backdrop)?;
 
-        if self.page < 3 {
+        if let Some(viewer) = &self.viewer {
+            let [play, bar, time, full, close] = self.controls();
+            painter.fill(at(self.picture_area()), 0.0, 0x000000, 1.0)?;
+            if viewer.failed {
+                painter.text("This video cannot be played here", at(self.picture_area()), &body, true, WHITE, 0.6)?;
+            }
+            for (b, glyph, action) in [
+                (play, if viewer.playing { "\u{E769}" } else { "\u{E768}" }, Action::PlayPause),
+                (full, if self.full { "\u{E73F}" } else { "\u{E740}" }, Action::FullScreen),
+                (close, "\u{E8BB}", Action::ClosePlayer),
+            ] {
+                painter.fill(at(b), 17.0 * s, WHITE, 0.11 + 0.14 * glow(action))?;
+                painter.text(glyph, at(b), &icons, true, WHITE, 1.0)?;
+            }
+            let part = viewer.head as f32 / viewer.length.max(1) as f32;
+            let reach = (bar.right - bar.left) * part.clamp(0.0, 1.0);
+            painter.fill(r(bar.left, bar.top + 15.0, bar.right - bar.left, 4.0), 2.0 * s, WHITE, 0.18)?;
+            painter.fill(r(bar.left, bar.top + 15.0, reach, 4.0), 2.0 * s, WHITE, 1.0)?;
+            painter.fill(r(bar.left + reach - 7.0, bar.top + 10.0, 14.0, 14.0), 7.0 * s, WHITE, 1.0)?;
+            let clock = |t: i64| format!("{}:{:02}", t / (60 * SECOND), t % (60 * SECOND) / SECOND);
+            painter.text(&format!("{} / {}", clock(viewer.head), clock(viewer.length)), at(time), &body, true, WHITE, 0.75)?;
+            if !self.full {
+                painter.text(&viewer.name, r(SIDE, 86.0, INNER, 20.0), &body, false, WHITE, 0.5)?;
+            }
+        } else if self.page < 3 {
             // Rows scroll away under the heading.
             painter.clip(r(0.0, TOP - 4.0, WIDTH, HEIGHT));
             for (i, area) in self.visible() {
@@ -966,6 +1090,11 @@ impl State {
             }
         }
 
+        if self.full {
+            painter.end()?;
+            return unsafe { BitBlt(dc, 0, 0, client.right, client.bottom, Some(dib.dc), 0, 0, SRCCOPY) };
+        }
+
         if self.page == 3 {
             let first = Self::tab_area(0);
             painter.fill(r(first.left - 2.0, 58.0, 204.0, 34.0), 17.0 * s, WHITE, 0.07)?;
@@ -1021,6 +1150,14 @@ impl State {
                 }
             }
             Action::Profile => hud::play(PROFILE),
+            Action::PlayPause => {
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.toggle();
+                }
+            }
+            // Pressing already moved there; the window changes size in the caller.
+            Action::Seek | Action::FullScreen => {}
+            Action::ClosePlayer => self.viewer = None,
             Action::Select => {
                 self.selecting = !self.selecting;
                 self.chosen.clear();
@@ -1093,6 +1230,7 @@ impl State {
                 let _ = ShowWindowAsync(window, SW_MINIMIZE);
             },
             Action::Page(page) if page != self.page => {
+                self.viewer = None;
                 self.page = page;
                 self.editing = None;
                 self.binding = None;
@@ -1109,7 +1247,16 @@ impl State {
                             let _ = std::process::Command::new(exe).arg("--open").arg(&item.path).spawn();
                         }
                     } else {
-                        hud::play(&item.path);
+                        let name = if item.nickname.is_empty() { item.name.clone() } else { item.nickname.clone() };
+                        match Viewer::open(window, &item.path, name) {
+                            Ok(viewer) => {
+                                self.viewer = Some(viewer);
+                                self.selecting = false;
+                                self.editing = None;
+                                self.lay_out();
+                            }
+                            Err(_) => hud::play(&item.path),
+                        }
                     }
                 }
             }
@@ -1140,6 +1287,8 @@ impl State {
                     }
                 }
             }
+            // Clicking the page you are on goes back from the video to the list.
+            Action::Page(_) if self.viewer.is_some() => self.viewer = None,
             Action::Page(_) | Action::ChangeVideos | Action::ChangePictures => {}
         }
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
@@ -1158,6 +1307,13 @@ impl State {
     /// Starts watching for a drag if the press was on the list.
     fn press(&mut self, lparam: LPARAM) -> bool {
         let (x, y) = self.pointer(lparam);
+        if self.viewer.is_some() {
+            self.seeking = self.hit(lparam) == Some(Action::Seek);
+            if self.seeking {
+                self.seek_to(x);
+            }
+            return self.seeking;
+        }
         if self.hit(lparam) == Some(Action::Profile) {
             let grip = (x - self.bubble.x, y - self.bubble.y);
             (self.bubble.vx, self.bubble.vy) = (0.0, 0.0);
@@ -1232,6 +1388,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         _ => {}
     }
     let mut close = false;
+    let mut fill = None; // into or out of full screen
     let mut browse = None;
     let mut remove = None;
     let handled = STATE.with(|cell| {
@@ -1239,6 +1396,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         let state = borrow.as_mut()?;
         match message {
             GO_TO if wparam.0 < PAGES.len() => {
+                state.viewer = None;
+                if state.full {
+                    fill = Some(false);
+                }
                 if wparam.0 == state.page {
                     state.reload();
                 } else {
@@ -1256,7 +1417,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_NCHITTEST => {
                 let mut at = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
                 let _ = ScreenToClient(window, &mut at);
-                let title = (at.y as f32) < 40.0 * state.scale && (at.x as f32) < (WIDTH - 92.0) * state.scale;
+                let title = !state.full && (at.y as f32) < 40.0 * state.scale && (at.x as f32) < (WIDTH - 92.0) * state.scale;
                 return Some(LRESULT(if title { HTCAPTION } else { HTCLIENT } as isize));
             }
             WM_ACTIVATE if wparam.0 & 0xFFFF != 0 => {
@@ -1275,11 +1436,17 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_CAPTURECHANGED => {
                 state.drag = None;
                 state.bubble.held = None;
+                state.seeking = false;
             }
             WM_MOUSEMOVE => {
                 if state.bubble.held.is_some() {
                     let (x, y) = state.pointer(lparam);
                     state.bubble.carry(x, y);
+                    redraw(window);
+                }
+                if state.seeking {
+                    let (x, _) = state.pointer(lparam);
+                    state.seek_to(x);
                     redraw(window);
                 }
                 if state.drag.is_some() {
@@ -1302,7 +1469,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_LBUTTONUP => {
                 // Letting go after a drag only finishes the drag.
-                let dragged = state.drag.take().is_some_and(|d| d.moved) | state.bubble.drop_it();
+                let dragged = state.drag.take().is_some_and(|d| d.moved) | state.bubble.drop_it() | std::mem::take(&mut state.seeking);
                 let _ = ReleaseCapture();
                 redraw(window);
                 if let Some(action) = state.hit(lparam).filter(|_| !dragged) {
@@ -1318,8 +1485,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         state.sure = None;
                     } else if matches!(action, Action::ChangeVideos | Action::ChangePictures) {
                         browse = Some(action);
+                    } else if action == Action::FullScreen {
+                        fill = Some(!state.full);
                     } else {
                         close = state.click(window, action);
+                        // Leaving the video also leaves full screen.
+                        if state.full && state.viewer.is_none() {
+                            fill = Some(false);
+                        }
                     }
                     redraw(window);
                 }
@@ -1359,6 +1532,27 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
                 redraw(window);
             }
+            // Space plays, F is full screen, the arrows jump 5 seconds.
+            WM_KEYDOWN if state.viewer.is_some() => match wparam.0 as u32 {
+                0x20 => {
+                    state.click(window, Action::PlayPause);
+                    redraw(window);
+                }
+                0x46 => fill = Some(!state.full),
+                0x1B if state.full => fill = Some(false),
+                0x1B => {
+                    state.viewer = None;
+                    redraw(window);
+                }
+                key @ (0x25 | 0x27) => {
+                    if let Some(viewer) = &mut state.viewer {
+                        let step = if key == 0x25 { -5 } else { 5 } * SECOND;
+                        viewer.seek((viewer.head + step) as f32 / viewer.length.max(1) as f32);
+                    }
+                    redraw(window);
+                }
+                _ => return None,
+            },
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => close = true,
             _ => return None,
         }
@@ -1397,10 +1591,50 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             redraw(window);
         }
     }
+    // Changing the window sends messages of its own, so the state is free here.
+    if let Some(on) = fill {
+        fill_screen(window, on);
+    }
     if close {
         let _ = DestroyWindow(window);
     }
     handled.unwrap_or_else(|| DefWindowProcW(window, message, wparam, lparam))
+}
+
+/// Covers the screen the window is on, or goes back to how it was.
+fn fill_screen(window: HWND, on: bool) {
+    thread_local!(static BEFORE: std::cell::Cell<RECT> = const { std::cell::Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) });
+    if STATE.with(|c| c.borrow().as_ref().is_none_or(|s| s.full == on)) {
+        return;
+    }
+    STATE.with(|c| {
+        if let Some(state) = c.borrow_mut().as_mut() {
+            state.full = on;
+        }
+    });
+    unsafe {
+        let (area, style) = if on {
+            let mut now = RECT::default();
+            let _ = GetWindowRect(window, &mut now);
+            BEFORE.set(now);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut info);
+            (info.rcMonitor, WS_POPUP)
+        } else {
+            (BEFORE.get(), WS_CAPTION | WS_MINIMIZEBOX)
+        };
+        SetWindowLongW(window, GWL_STYLE, (style | WS_CLIPCHILDREN | WS_VISIBLE).0 as i32);
+        let _ = SetWindowPos(window, None, area.left, area.top, area.right - area.left, area.bottom - area.top, SWP_FRAMECHANGED | SWP_NOZORDER);
+        let mut client = RECT::default();
+        let _ = GetClientRect(window, &mut client);
+        STATE.with(|c| {
+            if let Some(state) = c.borrow_mut().as_mut() {
+                state.size = (client.right as f32 / state.scale, client.bottom as f32 / state.scale);
+                state.lay_out();
+            }
+        });
+    }
+    redraw(window);
 }
 
 const GO_TO: u32 = WM_APP + 7; // another process asks for a page
@@ -1460,6 +1694,11 @@ pub fn show(page: Option<usize>) -> Result<()> {
             hovered: Instant::now(),
             turned: Instant::now(),
             shine: Instant::now(),
+            viewer: None,
+            full: false,
+            seeking: false,
+            size: (WIDTH, HEIGHT),
+            watched: Instant::now(),
         };
         state.page = page.unwrap_or(0);
         state.marker = state.page as f32;
@@ -1467,7 +1706,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
         state.anim = state.goals();
         STATE.with(|cell| *cell.borrow_mut() = Some(state));
         let window = CreateWindowExW(
-            WINDOW_EX_STYLE(0), class.lpszClassName, w!("Lumen"), WS_CAPTION | WS_MINIMIZEBOX,
+            WINDOW_EX_STYLE(0), class.lpszClassName, w!("Lumen"), WS_CAPTION | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
             (GetSystemMetrics(SM_CXSCREEN) - width) / 2, (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
             width, height, None, None, Some(instance), None,
         )?;
@@ -1518,6 +1757,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
                 let _ = DwmFlush();
             }
         }
+        STATE.with(|cell| *cell.borrow_mut() = None);
         Ok(())
     }
 }
