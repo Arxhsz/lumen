@@ -25,7 +25,7 @@ fn failed(why: impl std::fmt::Display) -> Error {
 fn curl(protocol: &str, rest: &[&str]) -> Result<String> {
     let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let done = Command::new(format!("{system}\\System32\\curl.exe"))
-        .args(["--silent", "--show-error", "--fail", "--proto", protocol, "--proto-redir", protocol, "--connect-timeout", "20", "--max-time", "600"])
+        .args(["-q", "--silent", "--show-error", "--fail", "--proto", protocol, "--proto-redir", protocol, "--connect-timeout", "20", "--max-time", "600"])
         .args(rest)
         .creation_flags(CREATE_NO_WINDOW.0)
         .output()

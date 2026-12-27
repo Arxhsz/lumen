@@ -667,6 +667,9 @@ pub fn show(tutorial: bool) -> Result<()> {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        // Let go of the drawing surfaces now: left to the program's exit, they
+        // are torn down after Direct2D has gone and Windows records a crash.
+        STATE.with(|cell| *cell.borrow_mut() = None);
         Ok(())
     }
 }
