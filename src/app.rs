@@ -369,11 +369,39 @@ fn rename_file(path: &str, to: &str) -> Option<String> {
     Some(new.to_string_lossy().into_owned())
 }
 
-/// The picture Explorer would show for the file, as solid pixels.
+/// Every few pixels of a picture, so it is at most about `wide` across.
+fn small_picture(shot: &crate::image::Shot, wide: u32) -> (u32, u32, Vec<u8>) {
+    let step = shot.width.div_ceil(wide).max(1) as usize;
+    let (width, height) = (shot.width as usize / step, shot.height as usize / step);
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let at = (y * step * shot.width as usize + x * step) * 4;
+            pixels.extend_from_slice(&shot.pixels[at..at + 3]);
+            pixels.push(255);
+        }
+    }
+    (width as u32, height as u32, pixels)
+}
+
+/// The picture for a file in the list. Explorer's, or else for a video one of
+/// its own frames: Windows often makes none for files on a NAS.
 fn thumbnail(path: &str) -> Option<Thumb> {
+    explorer_picture(path).or_else(|| {
+        let (width, height, pixels) = if path.to_ascii_lowercase().ends_with(".mp4") {
+            crate::trim::still(path, 400)?
+        } else {
+            small_picture(&crate::image::Shot::load(path).ok()?, 400)
+        };
+        Some(Thumb { width, height, pixels })
+    })
+}
+
+/// The picture Explorer would show for the file, as solid pixels.
+fn explorer_picture(path: &str) -> Option<Thumb> {
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
-        let bitmap = factory.GetImage(SIZE { cx: 400, cy: 240 }, SIIGBF_BIGGERSIZEOK).ok()?;
+        let bitmap = factory.GetImage(SIZE { cx: 400, cy: 240 }, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY).ok()?;
         let mut shape = BITMAP::default();
         GetObjectW(bitmap.into(), size_of::<BITMAP>() as i32, Some((&mut shape as *mut BITMAP).cast()));
         let (width, height) = (shape.bmWidth, shape.bmHeight);
@@ -719,7 +747,7 @@ impl State {
     fn search_at(&self, x: f32) -> usize {
         let Ok(font) = self.painter.font(13.0 * self.scale, false) else { return 0 };
         let width = |end: usize| self.painter.width(&self.search.until(end), &font) / self.scale;
-        let box_ = Self::search_box();
+        let box_ = self.search_box();
         let slid = (width(self.search.cursor) - (box_.right - box_.left - 70.0)).max(0.0);
         let want = x - box_.left - 36.0 + slid;
         (0..=self.search.len()).min_by(|&a, &b| (width(a) - want).abs().total_cmp(&(width(b) - want).abs())).unwrap_or(0)
@@ -985,8 +1013,8 @@ impl State {
     }
 
     /// The two halves of the switch at the top of the Clips page.
-    fn search_box() -> D2D_RECT_F {
-        rect(SIDE + 190.0, 60.0, 254.0, 34.0)
+    fn search_box(&self) -> D2D_RECT_F {
+        rect(SIDE + 190.0, 60.0, if self.selecting { WIDTH - 336.0 - (SIDE + 190.0) } else { 254.0 }, 34.0)
     }
 
     fn searched(&mut self) {
@@ -1109,7 +1137,7 @@ impl State {
             ];
         }
         if self.page == 0 {
-            let b = Self::search_box();
+            let b = self.search_box();
             if !self.query.is_empty() {
                 areas.push((Action::ClearSearch, rect(b.right - 32.0, b.top, 32.0, 34.0)));
             }
@@ -1117,9 +1145,9 @@ impl State {
         }
         if self.page < 3 {
             if self.selecting {
-                areas.push((Action::DeleteSelected, rect(WIDTH - 182.0, 60.0, 162.0, 34.0)));
-                areas.push((Action::SelectAll, rect(WIDTH - 282.0, 60.0, 92.0, 34.0)));
-                areas.push((Action::Select, rect(WIDTH - 374.0, 60.0, 84.0, 34.0)));
+                areas.push((Action::DeleteSelected, rect(WIDTH - 160.0, 60.0, 140.0, 34.0)));
+                areas.push((Action::SelectAll, rect(WIDTH - 252.0, 60.0, 84.0, 34.0)));
+                areas.push((Action::Select, rect(WIDTH - 328.0, 60.0, 68.0, 34.0)));
             } else {
                 areas.push((Action::OpenFolder, rect(WIDTH - 152.0, 60.0, 132.0, 34.0)));
                 areas.push((Action::Select, rect(WIDTH - 244.0, 60.0, 84.0, 34.0)));
@@ -1524,7 +1552,7 @@ impl State {
             };
             painter.text(&count, r(SIDE, 86.0 + rise, 300.0, 20.0), &body, false, WHITE, 0.5 * shown)?;
             if self.page == 0 {
-                let b = Self::search_box();
+                let b = self.search_box();
                 let time = self.shine.elapsed().as_secs_f32();
                 // The same drifting white light as the box dragged for a screenshot.
                 let lively = if self.busy() && self.typing {
@@ -1576,10 +1604,10 @@ impl State {
             };
             if self.selecting {
                 let n = self.chosen.len();
-                let label = if self.sure.is_some() { format!("Confirm: delete {n}") } else { format!("Delete {n} selected") };
-                button(WIDTH - 182.0, 162.0, &label, Action::DeleteSelected, self.sure.is_some())?;
-                button(WIDTH - 282.0, 92.0, "Select all", Action::SelectAll, false)?;
-                button(WIDTH - 374.0, 84.0, "Cancel", Action::Select, false)?;
+                let label = if self.sure.is_some() { format!("Confirm: delete {n}") } else { format!("Delete {n}") };
+                button(WIDTH - 160.0, 140.0, &label, Action::DeleteSelected, self.sure.is_some())?;
+                button(WIDTH - 252.0, 84.0, "Select all", Action::SelectAll, false)?;
+                button(WIDTH - 328.0, 68.0, "Cancel", Action::Select, false)?;
             } else {
                 button(WIDTH - 152.0, 132.0, "Open folder", Action::OpenFolder, false)?;
                 button(WIDTH - 244.0, 84.0, "Select", Action::Select, false)?;

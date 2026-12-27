@@ -119,9 +119,13 @@ Under *Settings, Storage*:
 
 Both ask first, and files go to the Recycle Bin.
 
+## External drives and NAS
+
+Save folders can be on an external drive, a disk image or a network share. Videos and clips are written on the PC first, then moved across. If the folder cannot be reached they stay on the PC and move when it is back.
+
 ## Updates
 
-The version is shown beside the name in the app. Lumen checks the GitHub releases when it starts and twice a day, and asks before updating. **Automatic updates** (Settings, More) installs a new version by itself while you are away from the PC. The download is checked against the SHA-256 published with the release.
+The version is shown beside the name in the app. Lumen checks the GitHub releases when it starts and every 30 seconds, and asks before updating. **Automatic updates** (Settings, More) installs a new version by itself while you are away from the PC. The download is checked against the SHA-256 published with the release.
 
 To publish a release, run `release.ps1`, tag it `vX.Y.Z`, attach the two files from `dist\`, and mark it latest.
 

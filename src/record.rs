@@ -48,7 +48,9 @@ pub fn stop_running() -> bool {
 pub fn new_path(videos: &str, kind: &str) -> Result<String> {
     let t = unsafe { GetLocalTime() };
     let folder = format!("{videos}\\{:04}-{:02}", t.wYear, t.wMonth);
-    std::fs::create_dir_all(&folder).map_err(|_| windows::core::Error::from(E_FAIL))?;
+    if std::fs::create_dir_all(&folder).is_err() && !crate::store::elsewhere(&folder) {
+        return Err(windows::core::Error::from(E_FAIL));
+    }
     // Names that read as what they are.
     let label = match kind {
         "Rec" => "Recording",
@@ -480,7 +482,8 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
             let _ = CloseHandle(stop);
             return Ok(None);
         }
-        let path = new_path(&settings.videos, "Rec")?;
+        let target = new_path(&settings.videos, "Rec")?;
+        let path = crate::store::begin(&target);
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
@@ -599,6 +602,6 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
         let finished = recorder.finish();
         let _ = MFShutdown();
         let _ = CloseHandle(stop);
-        result.and(finished).map(|()| Some((screen, path, mic_missing)))
+        result.and(finished).map(|()| Some((screen, crate::store::finish(&path, &target), mic_missing)))
     }
 }

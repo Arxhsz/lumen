@@ -37,10 +37,11 @@ pub fn keep_whole(path: &str) -> Result<String> {
     let kind = if path.rsplit('\\').next().is_some_and(|n| n.starts_with("Kill")) { "Kill" } else { "Clip" };
     let target = crate::record::new_path(&crate::config::load()?.clips(), kind)?;
     // Another drive cannot be renamed to, only copied to.
-    let moved = std::fs::rename(path, &target)
-        .or_else(|_| std::fs::copy(path, &target).and_then(|_| std::fs::remove_file(path)));
+    let here = crate::store::begin(&target);
+    let moved = std::fs::rename(path, &here)
+        .or_else(|_| std::fs::copy(path, &here).and_then(|_| std::fs::remove_file(path)));
     moved.map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?;
-    Ok(target)
+    Ok(crate::store::finish(&here, &target))
 }
 
 /// The sound choices for a file with `tracks` sound tracks: the icons, and
@@ -102,7 +103,10 @@ fn open(path: &str) -> Result<IMFSourceReader> {
         MFCreateAttributes(&mut options, 1)?;
         let options = options.ok_or(E_FAIL)?;
         options.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), &options)?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), &options).or_else(|_| {
+            let bytes = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, &HSTRING::from(path))?;
+            MFCreateSourceReaderFromByteStream(&bytes, &options)
+        })?;
         let wanted = MFCreateMediaType()?;
         wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
@@ -111,66 +115,77 @@ fn open(path: &str) -> Result<IMFSourceReader> {
     }
 }
 
-impl Trim {
-    /// The key frame at or just before `time` (there is one every second),
-    /// shrunk to at most `wide` pixels.
-    fn frame(&self, time: i64, wide: u32) -> Option<Picture> {
-        let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        unsafe {
-            let at = PROPVARIANT::from(time);
-            self.reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &at).ok()?;
-            let (mut flags, mut sample) = (0u32, None);
-            for _ in 0..8 {
-                self.reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).ok()?;
-                if sample.is_some() {
-                    break;
-                }
+/// The key frame at or just before `time` (there is one every second),
+/// shrunk to at most `wide` pixels.
+fn frame_of(reader: &IMFSourceReader, time: i64, wide: u32) -> Option<Picture> {
+    let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    unsafe {
+        let at = PROPVARIANT::from(time);
+        reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &at).ok()?;
+        let (mut flags, mut sample) = (0u32, None);
+        for _ in 0..8 {
+            reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).ok()?;
+            if sample.is_some() {
+                break;
             }
-            // The decoder may round the size up to whole blocks; the aperture
-            // says which part of that is the picture.
-            let kind = self.reader.GetCurrentMediaType(stream).ok()?;
-            let size = kind.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
-            let (mut width, mut height) = ((size >> 32) as usize, size as u32 as usize);
-            let coded = width;
-            let mut area = [0u8; 16];
-            if kind.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None).is_ok() {
-                width = width.min(i32::from_le_bytes(area[8..12].try_into().ok()?) as usize);
-                height = height.min(i32::from_le_bytes(area[12..16].try_into().ok()?) as usize);
-            }
-            // Ask the buffer how far apart its rows are.
-            let buffer = sample?.GetBufferByIndex(0).ok()?;
-            let flat = buffer.cast::<IMF2DBuffer>().ok();
-            let (mut data, mut pitch, mut length) = (std::ptr::null_mut(), 0i32, 0u32);
-            match &flat {
-                Some(flat) => flat.Lock2D(&mut data, &mut pitch).ok()?,
-                None => {
-                    buffer.Lock(&mut data, None, Some(&mut length)).ok()?;
-                    pitch = coded as i32 * 4;
-                    height = height.min(length as usize / pitch.max(1) as usize);
-                }
-            }
-            let step = (width / wide as usize).max(1);
-            let (small_w, small_h) = ((width / step) as u32, (height / step) as u32);
-            let mut small = Vec::with_capacity((small_w * small_h * 4) as usize);
-            for y in 0..small_h as usize {
-                for x in 0..small_w as usize {
-                    let from = data.offset((y * step) as isize * pitch as isize + (x * step * 4) as isize);
-                    small.extend_from_slice(std::slice::from_raw_parts(from, 3));
-                    small.push(255);
-                }
-            }
-            match &flat {
-                Some(flat) => {
-                    let _ = flat.Unlock2D();
-                }
-                None => {
-                    let _ = buffer.Unlock();
-                }
-            }
-            Some(Picture { width: small_w, height: small_h, pixels: small })
         }
+        // The decoder may round the size up to whole blocks; the aperture
+        // says which part of that is the picture.
+        let kind = reader.GetCurrentMediaType(stream).ok()?;
+        let size = kind.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+        let (mut width, mut height) = ((size >> 32) as usize, size as u32 as usize);
+        let coded = width;
+        let mut area = [0u8; 16];
+        if kind.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None).is_ok() {
+            width = width.min(i32::from_le_bytes(area[8..12].try_into().ok()?) as usize);
+            height = height.min(i32::from_le_bytes(area[12..16].try_into().ok()?) as usize);
+        }
+        // Ask the buffer how far apart its rows are.
+        let buffer = sample?.GetBufferByIndex(0).ok()?;
+        let flat = buffer.cast::<IMF2DBuffer>().ok();
+        let (mut data, mut pitch, mut length) = (std::ptr::null_mut(), 0i32, 0u32);
+        match &flat {
+            Some(flat) => flat.Lock2D(&mut data, &mut pitch).ok()?,
+            None => {
+                buffer.Lock(&mut data, None, Some(&mut length)).ok()?;
+                pitch = coded as i32 * 4;
+                height = height.min(length as usize / pitch.max(1) as usize);
+            }
+        }
+        let step = (width / wide as usize).max(1);
+        let (small_w, small_h) = ((width / step) as u32, (height / step) as u32);
+        let mut small = Vec::with_capacity((small_w * small_h * 4) as usize);
+        for y in 0..small_h as usize {
+            for x in 0..small_w as usize {
+                let from = data.offset((y * step) as isize * pitch as isize + (x * step * 4) as isize);
+                small.extend_from_slice(std::slice::from_raw_parts(from, 3));
+                small.push(255);
+            }
+        }
+        match &flat {
+            Some(flat) => {
+                let _ = flat.Unlock2D();
+            }
+            None => {
+                let _ = buffer.Unlock();
+            }
+        }
+        Some(Picture { width: small_w, height: small_h, pixels: small })
     }
+}
 
+/// A picture from a second into the video, for the list, for places where
+/// Windows makes none, such as a NAS. Width, height and solid pixels.
+pub fn still(path: &str, wide: u32) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_FULL).ok()?;
+        let picture = open(path).ok().and_then(|reader| frame_of(&reader, 10_000_000, wide));
+        let _ = MFShutdown();
+        picture.map(|p| (p.width, p.height, p.pixels))
+    }
+}
+
+impl Trim {
     /// Plays the chosen part inside the window.
     fn play(&mut self) {
         if self.playing || self.starting {
@@ -614,12 +629,14 @@ fn keep(window: HWND) {
         }
     }).and_then(|target| {
         let to = if to >= length { i64::MAX } else { to };
-        cut(&path, &target, from, to, sound).inspect_err(|_| {
-            let _ = std::fs::remove_file(&target);
-        })
+        let here = crate::store::begin(&target);
+        cut(&path, &here, from, to, sound).inspect_err(|_| {
+            let _ = std::fs::remove_file(&here);
+        })?;
+        Ok(crate::store::finish(&here, &target) == target)
     });
     match saved {
-        Ok(()) => {
+        Ok(arrived) => {
             let player = STATE.with(|cell| cell.borrow_mut().take().and_then(|s| s.player)); // lets go of the file
             if let Some(player) = player {
                 let _ = unsafe { player.Shutdown() };
@@ -630,7 +647,9 @@ fn keep(window: HWND) {
             }
             // Hidden, not closed, until the card has gone: closing ends the program.
             let _ = unsafe { ShowWindow(window, SW_HIDE) };
-            let (title, detail) = if is_video { ("Video saved", "It is under Videos in Lumen") } else { ("Clip saved", "It is under Clips in Lumen") };
+            let (title, detail) = if !arrived {
+                ("Kept on this PC", "It moves to your folder when the drive is back")
+            } else if is_video { ("Video saved", "It is under Videos in Lumen") } else { ("Clip saved", "It is under Clips in Lumen") };
             if let Ok(notice) = crate::hud::notice(title, detail) {
                 notice.linger(std::time::Duration::from_secs(3));
             }
@@ -756,7 +775,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     redraw(window);
                 }
                 if state.stripped < 8 && state.wanted.is_none() && !state.playing {
-                    let next = state.frame(state.length * state.stripped / 8, 160);
+                    let next = frame_of(&state.reader, state.length * state.stripped / 8, 160);
                     state.strip.extend(next);
                     state.stripped += 1;
                     if state.stripped == 8 {
@@ -765,7 +784,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     redraw(window);
                 }
                 if let Some(time) = state.wanted.take() {
-                    state.preview = state.frame(time, 960).or(state.preview.take());
+                    state.preview = frame_of(&state.reader, time, 960).or(state.preview.take());
                     redraw(window);
                 }
             }
@@ -980,7 +999,7 @@ pub fn show(path: &str) -> Result<()> {
             state.from = (length - usual).max(0);
         }
         // A new clip shows the moment the key was pressed, not the oldest one.
-        state.preview = state.frame(if fresh { (length - SECOND / 2).max(0) } else { state.from }, 960);
+        state.preview = frame_of(&state.reader, if fresh { (length - SECOND / 2).max(0) } else { state.from }, 960);
         STATE.with(|cell| *cell.borrow_mut() = Some(state));
 
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();

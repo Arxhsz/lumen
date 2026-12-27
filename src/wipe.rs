@@ -27,6 +27,10 @@ pub fn plan(settings: &config::Settings, wipe: Wipe) -> Plan {
     if let Ok(pending) = clip::pending() {
         clips.extend(app::files_in(&pending, "mp4"));
     }
+    // And ones still waiting for their drive.
+    if let Some(saving) = crate::store::waiting() {
+        clips.extend(app::files_in(&saving.to_string_lossy(), "mp4"));
+    }
     Plan {
         wipe,
         shots: if media { app::files_in(&settings.pictures, "png") } else { Vec::new() },

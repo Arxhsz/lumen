@@ -711,7 +711,8 @@ fn save(pieces: &VecDeque<Piece>, now: i64, settings: &config::Settings, by_kill
         // What is still to be chosen from waits outside the clips folder.
         let folder = if ask { pending() } else { Ok(clips.clone()) };
         let saved = folder.and_then(|folder| {
-            let path = new_path(&folder, if by_kill { "Kill" } else { "Clip" })?;
+            let target = new_path(&folder, if by_kill { "Kill" } else { "Clip" })?;
+            let path = crate::store::begin(&target);
             // Written under another name, so nothing opens half a file.
             let part = format!("{path}.part.mp4");
             if ask {
@@ -734,6 +735,10 @@ fn save(pieces: &VecDeque<Piece>, now: i64, settings: &config::Settings, by_kill
             let made = made.and_then(|()| std::fs::rename(&part, &path).map_err(|_| windows::core::Error::from(E_FAIL)));
             if made.is_err() {
                 let _ = std::fs::remove_file(&part);
+            } else if crate::store::finish(&path, &target) != target {
+                if let Ok(notice) = hud::notice("Clip kept on this PC", "It moves to your folder when the drive is back") {
+                    notice.linger(Duration::from_secs(5));
+                }
             }
             made
         });

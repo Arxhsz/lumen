@@ -29,6 +29,7 @@ mod search;
 mod setup;
 mod share;
 mod sound;
+mod store;
 mod toast;
 mod tray;
 mod trim;
@@ -74,6 +75,10 @@ fn start(argument: Option<&str>) {
     }
 }
 
+/// One small request to GitHub's releases page, which is not under the API's
+/// hourly limit, so a new release is noticed within half a minute.
+const LOOK_EVERY: u32 = 30_000;
+
 fn listen() -> Result<()> {
     let Some(_only) = Single::new(w!("LumenListener")) else {
         return Ok(());
@@ -106,8 +111,8 @@ fn listen() -> Result<()> {
         if config::load().is_ok_and(|s| s.clip) {
             start(Some("--clip"));
         }
-        // Look for expired shares now and every ten minutes.
-        SetTimer(None, 0, 60_000, None);
+        // How often to look for a new version and for expired shares.
+        SetTimer(None, 0, LOOK_EVERY, None);
         // If clipping is on and has stopped for any reason, start it again.
         let watch = SetTimer(None, 0, 5_000, None);
         share::sweep();
@@ -116,9 +121,8 @@ fn listen() -> Result<()> {
         }
         let mut opener = None;
         set_opener(&mut opener);
-        // Look for a new version now and every six hours.
+        // Look for a new version now too.
         start(Some("--check-update"));
-        let mut minutes = 0;
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             if message.message == WM_HOTKEY && message.wParam.0 == OPENER as usize {
@@ -138,10 +142,7 @@ fn listen() -> Result<()> {
                     start(Some("--clip"));
                 }
             } else if message.message == WM_TIMER && message.hwnd.is_invalid() {
-                minutes += 1;
-                if minutes % 360 == 0 {
-                    start(Some("--check-update"));
-                }
+                start(Some("--check-update"));
                 if share::any_expired() {
                     start(Some("--cleanup"));
                 }
@@ -360,6 +361,8 @@ fn main() {
         Some("--tutorial") => setup::show(true),
         Some("--listen") => listen(),
         Some("--check-update") => {
+            // Anything that could not reach its folder earlier.
+            store::retry();
             update::check();
             Ok(())
         }

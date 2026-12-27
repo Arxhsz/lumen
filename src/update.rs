@@ -158,7 +158,7 @@ pub fn check() {
     crate::kills::fetch();
     let version = match look() {
         Ok(Some(version)) => version,
-        // Asked every minute, so being offline is not worth writing down each time.
+        // Asked twice a minute, so being offline is not worth writing down each time.
         _ => return,
     };
     let automatic = || crate::config::load().is_ok_and(|s| s.auto_update);
