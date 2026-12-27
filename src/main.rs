@@ -7,6 +7,7 @@
 //!   lumen --listen   stay in the background for the screenshot keys
 #![windows_subsystem = "windows"]
 
+mod allow;
 mod app;
 mod badge;
 mod chime;

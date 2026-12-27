@@ -206,6 +206,7 @@ enum Action {
     StatsPin,
     Microphone,        // the next one along
     ClipScreen(usize), // 0 follows; otherwise that screen, counted from 1
+    AllowFps,          // ask Windows for the true frame rate
     EditWords,
     ShareWords,
     Share(usize),
@@ -264,6 +265,8 @@ struct State {
     mics: Vec<(String, String)>,
     ear: Option<(crate::sound::Ear, crate::sound::Listening)>, // while its row is on screen
     heard: (bool, f32), // muted, and how loud
+    access: Option<crate::allow::Access>, // looked up when the tab is first shown
+    allowing: Option<Receiver<crate::allow::Access>>,
     tried: Instant,     // when a microphone was last looked for
     peeked: Instant,    // when the panel's pin was last looked at
     suggestion: Option<String>,       // the page offering your learned words, if any
@@ -549,6 +552,7 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::Tab(_) => "FPS and graphs over your game",
         Action::StatsPin => "Pinned, it stays put and clicks go through it",
         Action::Microphone => "Click for the next microphone",
+        Action::AllowFps => "Adds you to Windows' Performance Log Users group",
         Action::ClipScreen(0) => "Records whichever screen you are using",
         Action::ClipScreen(_) => "Screens are numbered left to right",
         Action::Stats => "Shows or hides the panel",
@@ -1232,6 +1236,9 @@ impl State {
             areas.extend((0..3).zip(Self::segments(3, 3)).map(|(i, a)| (Action::StatsSize(i), a)));
             areas.extend(crate::stats::SOLIDS.iter().zip(Self::segments(4, 4)).map(|(&v, a)| (Action::StatsSolid(v), a)));
             areas.push((Action::StatsPin, rect(WIDTH - 132.0, row_at(6) + 10.0, 94.0, 32.0)));
+            if self.access == Some(crate::allow::Access::Off) && self.allowing.is_none() {
+                areas.push((Action::AllowFps, rect(WIDTH - 132.0, row_at(7) + 10.0, 94.0, 32.0)));
+            }
         } else if self.tab == 4 {
             for line in 0..3 {
                 areas.extend(config::SIZES.iter().zip(Self::segments(line, 4)).map(|(&v, a)| (Action::Size(line, v), a)));
@@ -1414,6 +1421,12 @@ impl State {
         }
         moving |= self.take_words();
         moving |= self.listen();
+        if self.page == 3 && self.tab == 5 && self.access.is_none() {
+            (self.access, moving) = (Some(crate::allow::state()), true);
+        }
+        if let Some(Ok(access)) = self.allowing.as_ref().map(Receiver::try_recv) {
+            (self.access, self.allowing, moving) = (Some(access), None, true);
+        }
         if let Some(Ok(account)) = self.signing.as_ref().map(Receiver::try_recv) {
             (self.account, self.signing, moving) = (Some(account), None, true);
         }
@@ -1804,8 +1817,16 @@ impl State {
                 slider(4, &crate::stats::SOLIDS.map(|v| format!("{v}%")), &crate::stats::SOLIDS.map(Action::StatsSolid), self.anim[24])?;
                 toggle(5, Action::StatsGames, self.anim[22])?;
                 button(6, if pinned { "Move it" } else { "Pin it" }, Action::StatsPin)?;
-                painter.text("FPS is the game's own. Where Windows cannot report it, the panel says \"on screen\".",
-                    r(SIDE + 18.0, row_at(7) + rise, INNER - 36.0, 20.0), &small, false, WHITE, 0.45 * shown)?;
+                use crate::allow::Access;
+                row(7, "True frame rate", match (self.allowing.is_some(), self.access) {
+                    (true, _) => "Waiting for Windows to ask you",
+                    (_, Some(Access::On)) => "On: each game's own FPS, even above your screen's rate",
+                    (_, Some(Access::AfterSignIn)) => "Allowed. Sign out of Windows and back in to finish",
+                    _ => "Limited to your screen's rate. Allowing asks for an admin, once",
+                })?;
+                if self.access == Some(Access::Off) && self.allowing.is_none() {
+                    button(7, "Allow", Action::AllowFps)?;
+                }
             } else if self.tab == 4 {
                 row(0, "Video size", "For recordings. Full is your screen's own")?;
                 row(1, "Clip size", "Below Full, kill text is harder to read")?;
@@ -2370,6 +2391,7 @@ impl State {
                 let screens = clip::screens();
                 self.settings.clip_screen = n.checked_sub(1).and_then(|i| screens.get(i)).map_or_else(String::new, |s| s.name.clone());
             }
+            Action::AllowFps => self.allowing = Some(crate::allow::ask()),
             // Moving it needs it on the screen, so that switches it on too.
             Action::StatsPin => {
                 if crate::stats::pinned() || !self.settings.stats {
@@ -3016,6 +3038,8 @@ pub fn show(page: Option<usize>) -> Result<()> {
             mics: crate::sound::microphones(),
             ear: None,
             heard: (false, 0.0),
+            access: None,
+            allowing: None,
             tried: Instant::now() - Duration::from_secs(9),
             peeked: Instant::now(),
             ticked: Instant::now(),

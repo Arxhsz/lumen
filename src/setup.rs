@@ -360,6 +360,8 @@ fn uninstall() -> Result<()> {
         let _ = std::fs::remove_file(link);
     }
     let folder = install_folder()?;
+    // Windows asks first, as it did when this was allowed.
+    crate::allow::undo(&folder);
     restore_snipping(&folder);
     // Shared links stop working too; if GitHub cannot be reached they expire on their own page.
     if crate::share::remove(true).is_ok() {
