@@ -101,6 +101,15 @@ You can also set a key that opens your clips, under *Settings > Clipping*.
 
 The installer offers Install, Update or Reinstall, a start-at-sign-in switch, and Uninstall, which puts the Snipping Tool key back.
 
+## Auto kill clips
+
+Lumen reads the screen in games Windows knows about (and the ones listed) and saves a 30 second clip when a kill message appears. It cannot see kills that are shown only as icons.
+
+- **Shared list:** [`database/kills.txt`](database/kills.txt) is downloaded every hour.
+- **Learning:** when you save a clip yourself and a new kill message was on screen three separate times, it is added to your words. Change them under *Settings, Clipping, Kill words*.
+- **Sharing:** *Share* next to Kill words opens a GitHub issue with only the learned phrases and game names, for you to send or close. Approved ones join the shared list.
+- Screen text is read on your PC and thrown away. Nothing from your screen is uploaded.
+
 ## Starting over
 
 Under *Settings, Storage*:

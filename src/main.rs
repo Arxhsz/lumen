@@ -18,6 +18,7 @@ mod gpu;
 mod hud;
 mod icons;
 mod image;
+mod kills;
 mod menu;
 mod objects;
 mod overlay;

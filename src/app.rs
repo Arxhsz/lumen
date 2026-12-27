@@ -198,6 +198,7 @@ enum Action {
     CancelEdit,
     AutoKill,
     EditWords,
+    ShareWords,
     Share(usize),
     PlayPause,
     FullScreen,
@@ -478,6 +479,7 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::RenameFile => "Changes the file's name",
         Action::AutoKill => "Clip kills by itself",
         Action::EditWords => "Opens the list in Notepad",
+        Action::ShareWords => "Opens GitHub with your learned words for you to send",
         Action::PlayPause => "Play or pause (Space)",
         Action::FullScreen => "Full screen (F)",
         Action::ClosePlayer => "Close the video",
@@ -1174,6 +1176,9 @@ impl State {
             }
             areas.push((Action::AutoKill, rect(WIDTH - 80.0, row_at(4) + 15.0, 42.0, 22.0)));
             areas.push((Action::EditWords, rect(WIDTH - 132.0, row_at(5) + 10.0, 94.0, 32.0)));
+            if crate::kills::suggestion().is_some() {
+                areas.push((Action::ShareWords, rect(WIDTH - 234.0, row_at(5) + 10.0, 94.0, 32.0)));
+            }
             areas.extend((0..4).zip(Self::segments(6, 4)).map(|(v, a)| (Action::Sound(v), a)));
         } else {
             for (i, action) in [Action::ChangeVideos, Action::ChangePictures].into_iter().enumerate() {
@@ -1752,6 +1757,11 @@ impl State {
                 slider(6, &SOUNDS.map(String::from), &[0, 1, 2, 3].map(Action::Sound), self.anim[6])?;
                 toggle(4, Action::AutoKill, self.anim[10])?;
                 button(5, "Edit", Action::EditWords)?;
+                if crate::kills::suggestion().is_some() {
+                    let b = r(WIDTH - 234.0, row_at(5) + 10.0 + rise, 94.0, 32.0);
+                    painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(Action::ShareWords)) * shown)?;
+                    painter.text("Share", b, &body, true, WHITE, shown)?;
+                }
             } else {
             row(0, "Video folder", &self.settings.videos)?;
             row(1, "Screenshot folder", &self.settings.pictures)?;
@@ -2122,6 +2132,11 @@ impl State {
             Action::RenameFile => self.finish_edit(true),
             Action::CancelEdit => self.editing = None,
             Action::AutoKill => self.settings.auto_kill = !self.settings.auto_kill,
+            Action::ShareWords => {
+                if let Some(page) = crate::kills::suggestion() {
+                    hud::play(&page);
+                }
+            }
             Action::EditWords => {
                 if let Ok(file) = clip::words_file() {
                     let _ = std::process::Command::new("notepad.exe").arg(file).spawn();

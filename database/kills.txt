@@ -1,0 +1,65 @@
+# Lumen's kill words. Lumen downloads this file every hour, so adding a line here
+# reaches everyone. "^" means a line has to begin with the phrase.
+# game=program.exe watches another game. not=phrase ignores lines that say it.
+
+^eliminated
+^killed
+^knocked down
+^knocked out
+^takedown
+^fragged
+you eliminated
+you killed
+you knocked
+you downed
+you fragged
+you defeated
+you finished
+you slew
+you have slain
+enemy down
+enemy downed
+enemy eliminated
+enemy killed
+enemy slain
+enemy felled
+enemy neutralized
+kill confirmed
+elimination confirmed
+headshot kill
+double kill
+triple kill
+quad kill
+quadra kill
+penta kill
+multi kill
+killing spree
++1 kill
++100 kill
++100 elimination
+
+# Being the one who got got is not a kill.
+not=eliminated by
+not=killed by
+not=knocked out by
+not=knocked down by
+not=fragged by
+not=you were
+not=eliminated you
+not=killed you
+
+game=robloxplayerbeta.exe
+game=fortniteclient-win64-shipping.exe
+game=valorant-win64-shipping.exe
+game=cs2.exe
+game=r5apex.exe
+game=r5apex_dx12.exe
+game=cod.exe
+game=overwatch.exe
+game=marvel-win64-shipping.exe
+game=rainbowsix.exe
+game=tslgame.exe
+game=discovery.exe
+game=destiny2.exe
+game=bf6.exe
+game=javaw.exe

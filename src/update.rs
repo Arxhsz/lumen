@@ -22,7 +22,7 @@ fn failed(why: impl std::fmt::Display) -> Error {
 }
 
 /// Windows' own downloader, held to one protocol even across redirects.
-fn curl(protocol: &str, rest: &[&str]) -> Result<String> {
+pub fn curl(protocol: &str, rest: &[&str]) -> Result<String> {
     let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let done = Command::new(format!("{system}\\System32\\curl.exe"))
         .args(["-q", "--silent", "--show-error", "--fail", "--proto", protocol, "--proto-redir", protocol, "--connect-timeout", "20", "--max-time", "600"])
@@ -154,6 +154,8 @@ pub fn now() {
 /// there is a new version.
 pub fn check() {
     let Some(_only) = crate::Single::new(w!("LumenUpdater")) else { return };
+    // The shared kill words, when an hour has gone by.
+    crate::kills::fetch();
     let version = match look() {
         Ok(Some(version)) => version,
         // Asked every minute, so being offline is not worth writing down each time.

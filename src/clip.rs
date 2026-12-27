@@ -8,11 +8,11 @@ use crate::gpu::Source;
 use crate::image::Shot;
 use crate::record::{new_path, Video};
 use crate::sound::Sound;
-use crate::{config, gpu, hud, log};
+use crate::{config, gpu, hud, kills, log};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -42,27 +42,6 @@ const RUNNING: PCWSTR = w!("LumenClipper");
 static WANTED: AtomicBool = AtomicBool::new(false);
 static KEYS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new()); // key code, modifiers
 
-/// Games watched for kills, by the name of their program.
-const GAMES: [&str; 15] = [
-    "robloxplayerbeta.exe",
-    "fortniteclient-win64-shipping.exe",
-    "valorant-win64-shipping.exe",
-    "cs2.exe",
-    "r5apex.exe",
-    "r5apex_dx12.exe",
-    "cod.exe",
-    "overwatch.exe",
-    "marvel-win64-shipping.exe",
-    "rainbowsix.exe",
-    "tslgame.exe",
-    "discovery.exe", // The Finals
-    "destiny2.exe",
-    "bf6.exe",
-    "javaw.exe", // Minecraft
-];
-const WORDS: &str = "# One phrase per line. A kill clip is saved when a new one shows up in a game.\r\n\
-# Add a game with a line like:  game=mygame.exe\r\n\
-you eliminated\r\n^eliminated \r\nyou killed\r\n^killed \r\nyou knocked\r\nknocked down\r\nknocked out\r\nyou downed\r\nenemy down\r\nenemy downed\r\nenemy eliminated\r\nenemy killed\r\nenemy slain\r\nyou have slain\r\nyou slew\r\nyou finished\r\nkill confirmed\r\ndouble kill\r\ntriple kill\r\nquad kill\r\nquadra kill\r\npenta kill\r\nmulti kill\r\nkilling spree\r\n+1 kill\r\n+100 kill\r\nheadshot kill\r\nelimination confirmed\r\n";
 const KILL: i64 = 30 * 10_000_000; // a kill clip is always this long
 
 /// What the chosen key is called, as printed on the keyboard.
@@ -130,24 +109,9 @@ pub fn words_file() -> Result<std::path::PathBuf> {
     let path = config::data_folder()?.join("words.txt");
     if !path.exists() {
         let _ = std::fs::create_dir_all(config::data_folder()?);
-        let _ = std::fs::write(&path, WORDS);
+        let _ = std::fs::write(&path, crate::kills::YOURS);
     }
     Ok(path)
-}
-
-/// The phrases to look for and the games to look in.
-fn triggers() -> (Vec<String>, Vec<String>) {
-    let text = words_file().ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| WORDS.into());
-    let mut games: Vec<String> = GAMES.iter().map(|g| g.to_string()).collect();
-    let mut words = Vec::new();
-    for line in text.lines().map(|l| l.trim_start().to_lowercase()) {
-        if let Some(game) = line.strip_prefix("game=") {
-            games.push(game.trim().to_string());
-        } else if !line.is_empty() && !line.starts_with('#') {
-            words.push(line);
-        }
-    }
-    (words, games)
 }
 
 /// Four seconds of picture, as a finished MP4 of exactly its own size.
@@ -396,51 +360,58 @@ fn front_program() -> (String, bool) {
     }
 }
 
-/// True if the line says one of the phrases. "^" means it has to begin with it,
-/// whether or not a name follows: games often set the name apart, and it is
-/// then read as a line of its own.
-fn says(line: &str, words: &[String]) -> bool {
-    words.iter().any(|w| match w.strip_prefix('^') {
-        Some(first) => line.trim_start().strip_prefix(first.trim_end()).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)),
-        None => line.contains(w.trim_end()),
-    })
-}
+/// Set when you save a clip yourself in a game, to learn from what was on screen.
+static SAVED: AtomicBool = AtomicBool::new(false);
 
-/// When the word list was last saved.
-fn words_stamp() -> Option<std::time::SystemTime> {
-    std::fs::metadata(words_file().ok()?).ok()?.modified().ok()
-}
-
-/// Reads pictures on its own thread and reports when a new kill phrase appears.
-fn reader(kills: std::sync::mpsc::Sender<()>) -> SyncSender<Shot> {
-    let (send, pictures): (SyncSender<Shot>, Receiver<Shot>) = sync_channel(1);
+/// Reads pictures on its own thread and reports when a new kill is announced.
+fn reader(kills: std::sync::mpsc::Sender<()>) -> SyncSender<(Shot, String)> {
+    let (send, pictures): (SyncSender<(Shot, String)>, Receiver<(Shot, String)>) = sync_channel(1);
     std::thread::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         // What was on screen last time, so a message that stays is counted once.
         let mut before: Vec<String> = Vec::new();
-        let (mut words, mut read) = (triggers().0, words_stamp());
-        for picture in pictures {
-            // Words added while clipping count straight away.
-            let stamp = words_stamp();
-            if stamp != read {
-                (words, read) = (triggers().0, stamp);
+        let (mut list, mut read) = (kills::list(), kills::stamp());
+        // The last few seconds' text, held in memory only, for learning.
+        let mut recent: VecDeque<(Instant, String)> = VecDeque::new();
+        let mut game = String::new();
+        loop {
+            let picture = match pictures.recv_timeout(Duration::from_millis(300)) {
+                Ok(picture) => Some(picture),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if SAVED.swap(false, Ordering::Relaxed) {
+                let screens: Vec<&str> = recent.iter().filter(|r| r.0.elapsed() < Duration::from_secs(20)).map(|r| r.1.as_str()).collect();
+                let sure = kills::learn(&game, list.candidates(&screens));
+                recent.clear();
+                if let Some(phrase) = sure.first() {
+                    log(&format!("learned kill words: {sure:?}"));
+                    let about = format!("\"{}\" now saves a clip. Change it under Kill words.", phrase.trim_start_matches('^'));
+                    if let Ok(notice) = crate::hud::notice("Lumen learned a kill message", &about) {
+                        notice.linger(Duration::from_secs(6));
+                    }
+                }
             }
-            let text = picture.read_text_within(picture.width.max(picture.height) + 40).unwrap_or_default().to_lowercase();
-            let now: Vec<String> =
-                text
-                .lines()
-                .filter(|l| says(l, &words))
-                // Being eliminated is not a kill.
-                .filter(|l| !["eliminated by", "you were", "eliminated you"].iter().any(|own| l.contains(own)))
-                .map(str::to_string)
-                .collect();
+            let Some((picture, program)) = picture else { continue };
+            game = program;
+            // Words added or downloaded while clipping count straight away.
+            let stamp = kills::stamp();
+            if stamp != read {
+                (list, read) = (kills::list(), stamp);
+            }
+            let text = kills::read(&picture);
+            let now = list.kills(&text);
             if let Some(line) = now.iter().find(|line| !before.contains(line)) {
                 log(&format!("kill read on screen: {line}"));
                 let _ = kills.send(());
             }
             before = now;
+            recent.push_back((Instant::now(), text));
+            if recent.len() > 14 {
+                recent.pop_front();
+            }
         }
     });
     send
@@ -481,7 +452,7 @@ fn session(stop: HANDLE) -> Result<()> {
         sound.begin();
     }
 
-    let (mut games, mut games_read) = (triggers().1, words_stamp());
+    let (mut games, mut games_read) = (kills::list(), kills::stamp());
     let (kill_sender, kills) = channel();
     let pictures = settings.auto_kill.then(|| reader(kill_sender));
     let any_game = std::env::var_os("LUMEN_ANY_GAME").is_some(); // for tests
@@ -582,6 +553,9 @@ fn session(stop: HANDLE) -> Result<()> {
         }
         let mut rotate = now - current_start >= PIECE;
         let saving = by_key || by_kill;
+        if by_key && !by_kill && games.is_game(&front_program().0) {
+            SAVED.store(true, Ordering::Relaxed);
+        }
         if rotate || saving {
             let ready = next.as_ref().and_then(|n| {
                 if saving { n.recv_timeout(Duration::from_secs(2)).ok() } else { n.try_recv().ok() }
@@ -656,13 +630,14 @@ fn session(stop: HANDLE) -> Result<()> {
         }
         if let Some(pictures) = pictures.as_ref().filter(|_| looked.elapsed() >= Duration::from_millis(1200)) {
             looked = Instant::now();
-            if words_stamp() != games_read {
-                (games, games_read) = (triggers().1, words_stamp());
+            if kills::stamp() != games_read {
+                (games, games_read) = (kills::list(), kills::stamp());
             }
-            if any_game || games.contains(&front_program().0) {
+            let program = front_program().0;
+            if any_game || games.is_game(&program) {
                 // The whole screen: every game puts its messages somewhere else.
                 if let Ok(shot) = card.crop(0.0, 0.0, 1.0, 1.0) {
-                    let _ = pictures.try_send(shot);
+                    let _ = pictures.try_send((shot, program));
                 }
             }
         }
@@ -891,19 +866,4 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         WANTED.store(true, Ordering::Relaxed);
     }
     DefWindowProcW(window, message, wparam, lparam)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::says;
-
-    #[test]
-    fn kill_phrases() {
-        let words = ["^eliminated ".to_string(), "you knocked".to_string()];
-        assert!(says("eliminated", &words));
-        assert!(says("eliminated kamtew", &words));
-        assert!(says("you knocked out sam", &words));
-        assert!(!says("eliminatedx", &words));
-        assert!(!says("players eliminated", &words));
-    }
 }
