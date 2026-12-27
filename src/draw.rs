@@ -151,10 +151,12 @@ impl Painter {
     }
 
     pub fn font(&self, size: f32, bold: bool) -> Result<IDWriteTextFormat> {
-        self.font_named(w!("Bahnschrift"), size, bold)
+        // Windows 11's own type, in the cut made for the size.
+        let family = if size >= 17.0 { w!("Segoe UI Variable Display") } else { w!("Segoe UI Variable Text") };
+        self.font_named(family, size, bold)
     }
 
-    /// Windows 11's built-in icon set.
+    /// The size to draw icons at; `text` draws the symbols themselves.
     pub fn icons(&self, size: f32) -> Result<IDWriteTextFormat> {
         self.font_named(w!("Segoe Fluent Icons"), size, false)
     }
@@ -239,17 +241,113 @@ impl Painter {
 
     pub fn text(&self, text: &str, area: D2D_RECT_F, format: &IDWriteTextFormat, center: bool, rgb: u32, alpha: f32) -> Result<()> {
         let brush = self.brush(rgb, alpha)?;
+        let symbol = text.chars().next().and_then(crate::icons::path);
+        if let Some((path, filled)) = symbol {
+            let size = unsafe { format.GetFontSize() } * 1.22;
+            return self.icon(path, filled, area, size, &brush);
+        }
         let text: Vec<u16> = text.encode_utf16().collect();
         unsafe {
             format.SetTextAlignment(if center { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING })?;
-            let draw = |at: &D2D_RECT_F| {
-                self.target.DrawText(&text, format, at, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL)
-            };
-            draw(&area);
-            if text.first().is_some_and(|c| (0xE000..0xF900).contains(c)) {
-                let step = format.GetFontSize() * 0.035;
-                for (x, y) in [(step, 0.0), (0.0, step)] {
-                    draw(&rect(area.left + x, area.top + y, area.right - area.left, area.bottom - area.top));
+            self.target.DrawText(&text, format, &area, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+        Ok(())
+    }
+
+    /// Draws one of `icons` centred in `area`, `size` pixels across.
+    fn icon(&self, path: &str, filled: bool, area: D2D_RECT_F, size: f32, brush: &ID2D1SolidColorBrush) -> Result<()> {
+        let unit = size / 24.0;
+        let left = (area.left + area.right - size) / 2.0;
+        let top = (area.top + area.bottom - size) / 2.0;
+        let point = |x: f32, y: f32| Vector2 { X: left + x * unit, Y: top + y * unit };
+        // Never thinner than a pixel and a half, so small icons stay solid.
+        let width = (2.1 * unit).max(1.5);
+        unsafe {
+            let factory = self.target.GetFactory()?;
+            let round = factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            let shape = factory.CreatePathGeometry()?;
+            let sink = shape.Open()?;
+            let mut open = false;
+            let (mut x, mut y) = (0.0f32, 0.0f32);
+            let mut shapes = Vec::new(); // circles and boxes, drawn after the lines
+            let mut command = ' ';
+            let mut numbers: Vec<f32> = Vec::new();
+            let spaced: String =
+                path.chars().flat_map(|c| if c.is_ascii_alphabetic() { vec![' ', c, ' '] } else { vec![c] }).collect();
+            for word in spaced.split_whitespace() {
+                match word.parse::<f32>() {
+                    Ok(number) => numbers.push(number),
+                    Err(_) => command = word.chars().next().unwrap_or(' '),
+                }
+                if command == 'Z' {
+                    if open {
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        open = false;
+                    }
+                    command = ' ';
+                }
+                let needed = match command {
+                    'M' | 'L' => 2,
+                    'H' | 'V' => 1,
+                    'C' => 6,
+                    'O' => 3,
+                    'R' => 5,
+                    _ => continue,
+                };
+                if numbers.len() < needed {
+                    continue;
+                }
+                let n = std::mem::take(&mut numbers);
+                match command {
+                    'M' => {
+                        if open {
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        }
+                        (x, y) = (n[0], n[1]);
+                        sink.BeginFigure(point(x, y), D2D1_FIGURE_BEGIN_FILLED);
+                        open = true;
+                    }
+                    'L' | 'H' | 'V' => {
+                        match command {
+                            'L' => (x, y) = (n[0], n[1]),
+                            'H' => x = n[0],
+                            _ => y = n[0],
+                        }
+                        sink.AddLine(point(x, y));
+                    }
+                    'C' => {
+                        (x, y) = (n[4], n[5]);
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: point(n[0], n[1]), point2: point(n[2], n[3]), point3: point(x, y) });
+                    }
+                    _ => shapes.push((command, n)),
+                }
+            }
+            if open {
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            sink.Close()?;
+            if filled {
+                self.target.FillGeometry(&shape, brush, None);
+            }
+            self.target.DrawGeometry(&shape, brush, width, &round);
+            for (kind, n) in shapes {
+                if kind == 'O' {
+                    let circle = D2D1_ELLIPSE { point: point(n[0], n[1]), radiusX: n[2] * unit, radiusY: n[2] * unit };
+                    self.target.DrawEllipse(&circle, brush, width, &round);
+                } else {
+                    let p = point(n[0], n[1]);
+                    let area = rect(p.X, p.Y, n[2] * unit, n[3] * unit);
+                    self.target.DrawRoundedRectangle(&rounded(area, n[4] * unit), brush, width, &round);
                 }
             }
         }

@@ -1,0 +1,623 @@
+//! The small window that opens on a saved clip: pick the part to keep.
+use crate::draw::{rect, Dib, Painter};
+use std::cell::RefCell;
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WIDTH: f32 = 560.0;
+const HEIGHT: f32 = 492.0;
+const VIEW: (f32, f32, f32, f32) = (20.0, 48.0, 520.0, 293.0); // the preview
+const STRIP: (f32, f32, f32, f32) = (30.0, 356.0, 500.0, 52.0); // the timeline
+const LENGTHS: [(&str, i64); 5] = [("5s", 5), ("15s", 15), ("30s", 30), ("1m", 60), ("3m", 180)];
+const SECOND: i64 = 10_000_000;
+const OPEN: PCWSTR = w!("LumenClipWindow");
+
+/// True while a clip window is on screen.
+pub fn is_open() -> bool {
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, OPEN).map(|m| CloseHandle(m)).is_ok() }
+}
+
+/// Puts a waiting clip under Clips as it is.
+pub fn keep_whole(path: &str) -> Result<String> {
+    let kind = if path.rsplit('\\').next().is_some_and(|n| n.starts_with("Kill")) { "Kill" } else { "Clip" };
+    let target = crate::record::new_path(&crate::config::load()?.clips(), kind)?;
+    // Another drive cannot be renamed to, only copied to.
+    let moved = std::fs::rename(path, &target)
+        .or_else(|_| std::fs::copy(path, &target).and_then(|_| std::fs::remove_file(path)));
+    moved.map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?;
+    Ok(target)
+}
+
+struct Picture {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+struct Trim {
+    path: String,
+    reader: IMFSourceReader,
+    length: i64,
+    from: i64,
+    to: i64,
+    preview: Option<Picture>,
+    strip: Vec<Picture>,
+    dragging: Option<bool>, // true: the start handle
+    wanted: Option<i64>,    // a preview still to be read
+    note: &'static str,
+    painter: Painter,
+    scale: f32,
+    fresh: bool, // just clipped, not yet under Clips
+    player: Option<IMFPMediaPlayer>,
+    screen: HWND, // where the video plays, over the preview
+    starting: bool,
+    playing: bool,
+}
+
+thread_local!(static STATE: RefCell<Option<Trim>> = const { RefCell::new(None) });
+
+fn open(path: &str) -> Result<IMFSourceReader> {
+    unsafe {
+        let mut options = None;
+        MFCreateAttributes(&mut options, 1)?;
+        let options = options.ok_or(E_FAIL)?;
+        options.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), &options)?;
+        let wanted = MFCreateMediaType()?;
+        wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &wanted)?;
+        Ok(reader)
+    }
+}
+
+impl Trim {
+    /// The key frame at or just before `time` (there is one every second),
+    /// shrunk to at most `wide` pixels.
+    fn frame(&self, time: i64, wide: u32) -> Option<Picture> {
+        let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        unsafe {
+            let at = PROPVARIANT::from(time);
+            self.reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &at).ok()?;
+            let (mut flags, mut sample) = (0u32, None);
+            for _ in 0..8 {
+                self.reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).ok()?;
+                if sample.is_some() {
+                    break;
+                }
+            }
+            // The decoder may round the size up to whole blocks; the aperture
+            // says which part of that is the picture.
+            let kind = self.reader.GetCurrentMediaType(stream).ok()?;
+            let size = kind.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+            let (mut width, mut height) = ((size >> 32) as usize, size as u32 as usize);
+            let coded = width;
+            let mut area = [0u8; 16];
+            if kind.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None).is_ok() {
+                width = width.min(i32::from_le_bytes(area[8..12].try_into().ok()?) as usize);
+                height = height.min(i32::from_le_bytes(area[12..16].try_into().ok()?) as usize);
+            }
+            // Ask the buffer how far apart its rows are.
+            let buffer = sample?.GetBufferByIndex(0).ok()?;
+            let flat = buffer.cast::<IMF2DBuffer>().ok();
+            let (mut data, mut pitch, mut length) = (std::ptr::null_mut(), 0i32, 0u32);
+            match &flat {
+                Some(flat) => flat.Lock2D(&mut data, &mut pitch).ok()?,
+                None => {
+                    buffer.Lock(&mut data, None, Some(&mut length)).ok()?;
+                    pitch = coded as i32 * 4;
+                    height = height.min(length as usize / pitch.max(1) as usize);
+                }
+            }
+            let step = (width / wide as usize).max(1);
+            let (small_w, small_h) = ((width / step) as u32, (height / step) as u32);
+            let mut small = Vec::with_capacity((small_w * small_h * 4) as usize);
+            for y in 0..small_h as usize {
+                for x in 0..small_w as usize {
+                    let from = data.offset((y * step) as isize * pitch as isize + (x * step * 4) as isize);
+                    small.extend_from_slice(std::slice::from_raw_parts(from, 3));
+                    small.push(255);
+                }
+            }
+            match &flat {
+                Some(flat) => {
+                    let _ = flat.Unlock2D();
+                }
+                None => {
+                    let _ = buffer.Unlock();
+                }
+            }
+            Some(Picture { width: small_w, height: small_h, pixels: small })
+        }
+    }
+
+    /// Plays the chosen part inside the window.
+    fn play(&mut self) {
+        if self.playing || self.starting {
+            self.halt();
+            return;
+        }
+        if self.player.is_none() {
+            let mut player = None;
+            let made = unsafe {
+                MFPCreateMediaPlayer(&HSTRING::from(&self.path), false, MFP_OPTION_NONE, None, Some(self.screen), Some(&mut player))
+            };
+            if let Err(error) = made {
+                crate::log(&format!("playing a clip: {}", error.message()));
+                self.note = "This clip cannot be played here";
+                return;
+            }
+            self.player = player;
+        }
+        self.starting = true;
+    }
+
+    fn halt(&mut self) {
+        (self.starting, self.playing) = (false, false);
+        unsafe {
+            if let Some(player) = &self.player {
+                let _ = player.Pause();
+            }
+            let _ = ShowWindow(self.screen, SW_HIDE);
+        }
+    }
+
+    /// Starts once the file is open, and stops at the end of the chosen part.
+    /// True if the window needs drawing again.
+    fn follow(&mut self) -> bool {
+        let Some(player) = self.player.clone() else { return false };
+        unsafe {
+            if self.starting {
+                // Fails until the player has the file ready.
+                let ready = player.GetDuration(&MFP_POSITIONTYPE_100NS).is_ok();
+                if ready && player.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(self.from)).is_ok() && player.Play().is_ok() {
+                    (self.starting, self.playing) = (false, true);
+                    let _ = ShowWindow(self.screen, SW_SHOWNA);
+                    return true;
+                }
+            } else if self.playing {
+                let at = player.GetPosition(&MFP_POSITIONTYPE_100NS).ok().and_then(|p| i64::try_from(&p).ok());
+                let ended = player.GetState().is_ok_and(|s| s == MFP_MEDIAPLAYER_STATE_STOPPED);
+                if ended || at.is_some_and(|at| at >= self.to) {
+                    self.halt();
+                    return true;
+                }
+                let _ = player.UpdateVideo();
+            }
+        }
+        false
+    }
+
+    fn pointer(&self, lparam: LPARAM) -> (f32, f32) {
+        let x = (lparam.0 & 0xFFFF) as i16 as f32 / self.scale;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.scale;
+        (x, y)
+    }
+
+    fn x_of(&self, time: i64) -> f32 {
+        STRIP.0 + STRIP.2 * (time as f32 / self.length.max(1) as f32)
+    }
+
+    /// Moves the held handle to `x`, keeping at least a second between them.
+    fn move_to(&mut self, x: f32) {
+        let Some(start) = self.dragging else { return };
+        let time = (((x - STRIP.0) / STRIP.2).clamp(0.0, 1.0) as f64 * self.length as f64) as i64;
+        if start {
+            self.from = time.min(self.to - SECOND).max(0);
+            self.wanted = Some(self.from);
+        } else {
+            self.to = time.max(self.from + SECOND).min(self.length);
+            self.wanted = Some(self.to);
+        }
+        self.note = "";
+    }
+
+    fn buttons() -> [D2D_RECT_F; 8] {
+        let pick = |i: usize| rect(20.0 + i as f32 * 54.0, 436.0, 48.0, 34.0);
+        [pick(0), pick(1), pick(2), pick(3), pick(4), rect(340.0, 436.0, 80.0, 34.0), rect(428.0, 436.0, 112.0, 34.0), rect(WIDTH - 46.0, 0.0, 46.0, 36.0)]
+    }
+
+    fn hit(x: f32, y: f32) -> Option<usize> {
+        Self::buttons().iter().position(|a| x >= a.left && x < a.right && y >= a.top && y < a.bottom)
+    }
+
+    fn paint(&self, dc: HDC, width: i32, height: i32) -> Result<()> {
+        let dib = Dib::new(width, height)?;
+        let (s, painter) = (self.scale, &self.painter);
+        let r = |x: f32, y: f32, w: f32, h: f32| rect(x * s, y * s, w * s, h * s);
+        let body = painter.font(13.0 * s, false)?;
+        let bold = painter.font(14.0 * s, true)?;
+        painter.begin(&dib, &dib.bounds())?;
+        unsafe { painter.target.Clear(None) };
+        painter.fill(rect(0.0, 0.0, width as f32, height as f32), 0.0, 0x000000, 0.74)?;
+        painter.logo(16.0 * s, 10.0 * s, 20.0 * s)?;
+        painter.text("Your clip", r(44.0, 0.0, 200.0, 40.0), &bold, false, 0xFFFFFF, 1.0)?;
+        painter.text("\u{E8BB}", r(WIDTH - 46.0, 0.0, 46.0, 36.0), &painter.icons(10.0 * s)?, true, 0xFFFFFF, 0.9)?;
+
+        let view = r(VIEW.0, VIEW.1, VIEW.2, VIEW.3);
+        painter.fill(view, 12.0 * s, 0x000000, 1.0)?;
+        if let Some(p) = &self.preview {
+            painter.picture(&p.pixels, p.width, p.height, view, false)?;
+        }
+
+        let each = STRIP.2 / self.strip.len().max(1) as f32;
+        for (i, p) in self.strip.iter().enumerate() {
+            painter.picture(&p.pixels, p.width, p.height, r(STRIP.0 + i as f32 * each, STRIP.1, each, STRIP.3), true)?;
+        }
+        // What will be cut off is dimmed, and each end has a handle.
+        let (a, b) = (self.x_of(self.from), self.x_of(self.to));
+        painter.fill(r(STRIP.0, STRIP.1, a - STRIP.0, STRIP.3), 0.0, 0x000000, 0.72)?;
+        painter.fill(r(b, STRIP.1, STRIP.0 + STRIP.2 - b, STRIP.3), 0.0, 0x000000, 0.72)?;
+        for y in [STRIP.1 - 2.0, STRIP.1 + STRIP.3] {
+            painter.fill(r(a, y, b - a, 2.0), 0.0, 0xFFFFFF, 1.0)?;
+        }
+        for x in [a, b] {
+            painter.fill(r(x - 6.0, STRIP.1 - 4.0, 12.0, STRIP.3 + 8.0), 6.0 * s, 0xFFFFFF, 1.0)?;
+            painter.fill(r(x - 1.0, STRIP.1 + 16.0, 2.0, STRIP.3 - 32.0), 1.0 * s, 0x000000, 0.6)?;
+        }
+        let seconds = |t: i64| format!("{}:{:04.1}", t / (60 * SECOND), (t % (60 * SECOND)) as f64 / SECOND as f64);
+        let summary = format!("{} to {}   \u{2022}   {:.0} s", seconds(self.from), seconds(self.to), (self.to - self.from) as f64 / SECOND as f64);
+        let summary = if self.note.is_empty() { summary } else { self.note.to_string() };
+        painter.text(&summary, r(20.0, 414.0, 520.0, 18.0), &body, true, 0xFFFFFF, 0.75)?;
+
+        for (i, area) in Self::buttons().iter().take(7).enumerate() {
+            let main = i == 6;
+            painter.fill(r(area.left, area.top, area.right - area.left, area.bottom - area.top), 17.0 * s, 0xFFFFFF, if main { 1.0 } else { 0.11 })?;
+            let label = if i < 5 { LENGTHS[i].0 } else if i == 5 { if self.playing || self.starting { "Stop" } else { "Play" } } else { "Save clip" };
+            let at = r(area.left, area.top, area.right - area.left, area.bottom - area.top);
+            painter.text(label, at, &body, true, if main { 0x000000 } else { 0xFFFFFF }, 1.0)?;
+        }
+        painter.end()?;
+        unsafe {
+            let _ = BitBlt(dc, 0, 0, width, height, Some(dib.dc), 0, 0, SRCCOPY);
+        }
+        Ok(())
+    }
+}
+
+/// Copies the chosen part into a new file without encoding it again, so it
+/// takes a moment and loses nothing. Starts on the nearest second.
+pub fn cut(source: &str, target: &str, from: i64, to: i64) -> Result<()> {
+    unsafe {
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(source), None)?;
+        // All the picture is written before any sound. Without this the writer
+        // would wait for the sound and never carry on.
+        let mut options = None;
+        MFCreateAttributes(&mut options, 1)?;
+        let options = options.ok_or(E_FAIL)?;
+        options.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        let writer = MFCreateSinkWriterFromURL(&HSTRING::from(target), None, &options)?;
+        let mut streams = Vec::new();
+        for index in 0..4u32 {
+            let Ok(kind) = reader.GetNativeMediaType(index, 0) else { break };
+            let out = writer.AddStream(&kind)?;
+            writer.SetInputMediaType(out, &kind, None)?;
+            streams.push((index, out));
+        }
+        reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from(from))?;
+        writer.BeginWriting()?;
+        // The next sample of each stream, written in order of time so that
+        // neither runs far ahead and piles up in memory.
+        let next = |index: u32| -> Result<Option<(i64, IMFSample)>> {
+            loop {
+                let (mut flags, mut time, mut sample) = (0u32, 0i64, None);
+                reader.ReadSample(index, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
+                if time >= to || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    return Ok(None);
+                }
+                if let Some(sample) = sample {
+                    return Ok(Some((time, sample)));
+                }
+            }
+        };
+        let mut waiting = Vec::new();
+        for &(index, _) in &streams {
+            waiting.push(next(index)?);
+        }
+        // The picture comes first and sets where the clip begins.
+        let start = waiting.first().and_then(|w| w.as_ref()).map_or(from, |w| w.0);
+        while let Some(i) = (0..waiting.len()).filter(|&i| waiting[i].is_some()).min_by_key(|&i| waiting[i].as_ref().map(|w| w.0)) {
+            let (index, out) = streams[i];
+            let Some((time, sample)) = waiting[i].take() else { break };
+            if time >= start {
+                sample.SetSampleTime(time - start)?;
+                if let Ok(decode) = sample.GetUINT64(&MFSampleExtension_DecodeTimestamp) {
+                    sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, (decode as i64 - start).max(0) as u64)?;
+                }
+                writer.WriteSample(out, &sample)?;
+            }
+            waiting[i] = next(index)?;
+        }
+        writer.Finalize()
+    }
+}
+
+/// Saves the chosen part under Clips. The rest is let go.
+fn keep(window: HWND) {
+    let Some((path, from, to, length, fresh)) =
+        STATE.with(|cell| cell.borrow().as_ref().map(|s| (s.path.clone(), s.from, s.to, s.length, s.fresh)))
+    else {
+        return;
+    };
+    let saved = crate::config::load().and_then(|settings| crate::record::new_path(&settings.clips(), "Clip")).and_then(|target| {
+        let to = if to >= length { i64::MAX } else { to };
+        cut(&path, &target, from, to).inspect_err(|_| {
+            let _ = std::fs::remove_file(&target);
+        })
+    });
+    match saved {
+        Ok(()) => {
+            let player = STATE.with(|cell| cell.borrow_mut().take().and_then(|s| s.player)); // lets go of the file
+            if let Some(player) = player {
+                let _ = unsafe { player.Shutdown() };
+            }
+            // A clip being edited stays as it was; the part is a new clip.
+            if fresh {
+                let _ = std::fs::remove_file(&path);
+            }
+            unsafe {
+                let _ = DestroyWindow(window);
+            }
+            if let Ok(notice) = crate::hud::notice("Clip saved", "It is under Clips in Lumen") {
+                notice.linger(std::time::Duration::from_secs(3));
+            }
+        }
+        Err(error) => {
+            crate::log(&format!("trimming: {}", error.message()));
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.note = "That part could not be saved";
+                }
+            });
+            redraw(window);
+        }
+    }
+}
+
+fn redraw(window: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(window), None, false);
+    }
+}
+
+unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_NCCALCSIZE if wparam.0 != 0 => return LRESULT(0),
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    let (mut close, mut save) = (false, false);
+    let handled = STATE.with(|cell| {
+        let mut borrow = cell.try_borrow_mut().ok()?;
+        let state = borrow.as_mut()?;
+        match message {
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(window, &mut paint);
+                let mut client = RECT::default();
+                let _ = GetClientRect(window, &mut client);
+                let _ = state.paint(dc, client.right, client.bottom);
+                let _ = EndPaint(window, &paint);
+            }
+            WM_ERASEBKGND => return Some(LRESULT(1)),
+            WM_NCHITTEST => {
+                let mut at = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
+                let _ = ScreenToClient(window, &mut at);
+                let title = (at.y as f32) < 40.0 * state.scale && (at.x as f32) < (WIDTH - 46.0) * state.scale;
+                return Some(LRESULT(if title { HTCAPTION } else { HTCLIENT } as isize));
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = state.pointer(lparam);
+                if y >= STRIP.1 - 8.0 && y <= STRIP.1 + STRIP.3 + 8.0 {
+                    // Take whichever end is nearer.
+                    let start = (x - state.x_of(state.from)).abs() <= (x - state.x_of(state.to)).abs();
+                    state.halt();
+                    state.dragging = Some(start);
+                    state.move_to(x);
+                    SetCapture(window);
+                    redraw(window);
+                }
+            }
+            WM_MOUSEMOVE if state.dragging.is_some() => {
+                let (x, _) = state.pointer(lparam);
+                state.move_to(x);
+                redraw(window);
+            }
+            // Read the preview once the mouse has been handled, not for every move.
+            WM_TIMER => {
+                if state.follow() {
+                    redraw(window);
+                }
+                if let Some(time) = state.wanted.take() {
+                    state.preview = state.frame(time, 960).or(state.preview.take());
+                    redraw(window);
+                }
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = state.pointer(lparam);
+                if state.dragging.take().is_some() {
+                    let _ = ReleaseCapture();
+                } else {
+                    match Trim::hit(x, y) {
+                        Some(i @ 0..5) => {
+                            state.halt();
+                            state.to = state.length;
+                            state.from = (state.length - LENGTHS[i].1 * SECOND).max(0);
+                            state.wanted = Some(state.from);
+                            state.note = "";
+                        }
+                        Some(5) => state.play(),
+                        Some(6) => {
+                            state.halt();
+                            state.note = "Saving...";
+                            save = true;
+                        }
+                        Some(7) => close = true,
+                        _ => {}
+                    }
+                }
+                redraw(window);
+            }
+            WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => close = true,
+            WM_CLOSE => close = true, // Alt+F4 and the taskbar
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    });
+    if save {
+        let _ = UpdateWindow(window);
+        keep(window);
+    }
+    if close {
+        // Closed without saving: a new clip is kept whole.
+        if let Some(state) = STATE.with(|cell| cell.borrow_mut().take()) {
+            let Trim { path, fresh, player, reader, .. } = state;
+            if let Some(player) = player {
+                let _ = player.Shutdown();
+            }
+            drop(reader); // or the file cannot be moved
+            if fresh {
+                let _ = ShowWindow(window, SW_HIDE);
+                match keep_whole(&path) {
+                    Ok(_) => {
+                        if let Ok(notice) = crate::hud::notice("Clip saved", "The whole clip is under Clips") {
+                            notice.linger(std::time::Duration::from_secs(3));
+                        }
+                    }
+                    Err(error) => crate::log(&format!("keeping a clip: {}", error.message())),
+                }
+            }
+        }
+        let _ = DestroyWindow(window);
+    }
+    handled.unwrap_or_else(|| DefWindowProcW(window, message, wparam, lparam))
+}
+
+/// Clicks on the playing video stop it, like clicks on the preview.
+unsafe extern "system" fn video_procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if message == WM_LBUTTONUP {
+        STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.halt();
+            }
+        });
+        if let Ok(parent) = GetParent(window) {
+            redraw(parent);
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(window, message, wparam, lparam)
+}
+
+/// Shows the window without taking the keyboard away from a game.
+pub fn show(path: &str) -> Result<()> {
+    let fresh = crate::clip::pending().is_ok_and(|folder| path.starts_with(&folder));
+    unsafe {
+        // One clip window at a time. Another new clip goes straight to Clips.
+        let _only = CreateMutexW(None, false, OPEN)?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if fresh {
+                keep_whole(path)?;
+                if let Ok(notice) = crate::hud::notice("Clip saved", "It is under Clips in Lumen") {
+                    notice.linger(std::time::Duration::from_secs(3));
+                }
+            }
+            return Ok(());
+        }
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        let reader = open(path)?;
+        let length = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)?;
+        let length = u64::try_from(&length)? as i64;
+        let scale = GetDpiForSystem() as f32 / 96.0;
+        let mut state = Trim {
+            path: path.to_string(),
+            reader,
+            length,
+            from: 0,
+            to: length,
+            preview: None,
+            strip: Vec::new(),
+            dragging: None,
+            wanted: None,
+            note: "",
+            painter: Painter::new(true)?,
+            scale,
+            fresh,
+            player: None,
+            screen: HWND::default(),
+            starting: false,
+            playing: false,
+        };
+        let usual = crate::config::load().map_or(30, |s| s.clip_seconds as i64) * SECOND;
+        if fresh {
+            state.from = (length - usual).max(0);
+        }
+        state.preview = state.frame(state.from, 960);
+        state.strip = (0..8).filter_map(|i| state.frame(length * i / 8, 160)).collect();
+        STATE.with(|cell| *cell.borrow_mut() = Some(state));
+
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            lpszClassName: w!("LumenClip"),
+            hIcon: LoadIconW(Some(instance), PCWSTR(1 as *const u16))?,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let (width, height) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32);
+        let window = CreateWindowExW(
+            WS_EX_TOPMOST, class.lpszClassName, w!("Lumen clip"), WS_CAPTION | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+            (GetSystemMetrics(SM_CXSCREEN) - width) / 2, (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
+            width, height, None, None, Some(instance), None,
+        )?;
+        for (attribute, value) in [(DWMWA_USE_IMMERSIVE_DARK_MODE, 1), (DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW.0)] {
+            let _ = DwmSetWindowAttribute(window, attribute, (&value as *const i32).cast(), 4);
+        }
+        crate::draw::set_icons(window);
+        let video = WNDCLASSW {
+            lpfnWndProc: Some(video_procedure),
+            hInstance: instance,
+            lpszClassName: w!("LumenClipVideo"),
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            ..Default::default()
+        };
+        RegisterClassW(&video);
+        let px = |v: f32| (v * scale) as i32;
+        let screen = CreateWindowExW(
+            WINDOW_EX_STYLE(0), video.lpszClassName, None, WS_CHILD, px(VIEW.0), px(VIEW.1), px(VIEW.2), px(VIEW.3),
+            Some(window), None, Some(instance), None,
+        )?;
+        STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.screen = screen;
+            }
+        });
+        DwmExtendFrameIntoClientArea(window, &windows::Win32::UI::Controls::MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 })?;
+        SetWindowPos(window, None, 0, 0, width, height, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+        SetTimer(Some(window), 1, 50, None);
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            DispatchMessageW(&message);
+        }
+        // Media objects left for the thread's exit would hang the process.
+        STATE.with(|cell| *cell.borrow_mut() = None);
+        Ok(())
+    }
+}

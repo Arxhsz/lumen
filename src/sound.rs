@@ -67,7 +67,7 @@ impl Source {
         // freshest, so it shows how far ahead the stamps are.
         if let Some((at, pcm)) = packets.last() {
             let ends = at + (pcm.len() / 2) as i64 * 10_000_000 / RATE as i64;
-            self.ahead = self.ahead.max(ends - clock());
+            self.ahead = self.ahead.max(ends - clock()).min(6_000_000);
         }
         for (at, pcm) in packets {
             let end = given as i64 + (self.waiting.len() / 2) as i64;
@@ -98,6 +98,7 @@ pub struct Sound {
     sources: Vec<Source>,
     given: u64, // frames handed out so far
     base: i64,  // the performance counter at frame 0, in 100 ns
+    defaults: String, // which devices were the default when opened
     pub mic_missing: bool,
 }
 
@@ -109,6 +110,19 @@ fn clock() -> i64 {
         let _ = QueryPerformanceFrequency(&mut per_second);
     }
     (now as i128 * 10_000_000 / per_second as i128) as i64
+}
+
+fn defaults() -> String {
+    unsafe {
+        let Ok(devices) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return String::new();
+        };
+        [(eRender, eConsole), (eRender, eCommunications), (eCapture, eCommunications)]
+            .iter()
+            .map(|&(way, role)| devices.GetDefaultAudioEndpoint(way, role).map(|d| id(&d)).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
 }
 
 fn id(device: &IMMDevice) -> String {
@@ -147,12 +161,23 @@ impl Sound {
                 }
             }
         }
-        (!sources.is_empty() || mic_missing).then_some(Sound { sources, given: 0, base: clock(), mic_missing })
+        (!sources.is_empty() || mic_missing).then_some(Sound { sources, given: 0, base: clock(), defaults: defaults(), mic_missing })
     }
 
     /// Call as the first picture is taken, so both start from the same moment.
     pub fn begin(&mut self) {
         self.base = clock();
+    }
+
+    /// True once Windows has switched to another speaker or microphone.
+    pub fn changed(&self) -> bool {
+        defaults() != self.defaults
+    }
+
+    /// Carries on the timeline of the one being replaced.
+    pub fn take_over(&mut self, old: &Sound) {
+        self.base = old.base;
+        self.given = old.given;
     }
 
     pub fn devices(&self) -> usize {

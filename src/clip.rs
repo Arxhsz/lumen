@@ -1,0 +1,661 @@
+//! Always-on clipping: the last little while of the screen and sound is kept in
+//! memory, and the save key writes it out as a video.
+//!
+//! The picture is held as short, separately finished MP4 pieces in memory, so
+//! saving only has to join them; nothing is encoded twice and nothing touches
+//! the disk until then. Sound is kept as plain samples and encoded on saving.
+use crate::image::Shot;
+use crate::record::{new_path, Video};
+use crate::sound::Sound;
+use crate::{config, gpu, hud, log};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use windows::core::{w, Result, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CoInitializeEx, IStream, COINIT_MULTITHREADED, STREAM_SEEK_END, STREAM_SEEK_SET};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyNameTextW, MapVirtualKeyW, MAPVK_VK_TO_VSC_EX, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT,
+};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const LENGTHS: [u32; 6] = [5, 15, 30, 60, 120, 180];
+pub const LABELS: [&str; 6] = ["5s", "15s", "30s", "1m", "2m", "3m"];
+const KEEP: i64 = 180 * 10_000_000; // the longest a clip can be
+const PIECE: i64 = 40_000_000; // 4 s in 100 ns units
+const MBPS: u32 = 16; // enough for a clip, and about 60 MB of memory for 30 s
+const STOP: PCWSTR = w!("LumenClipStop");
+const RUNNING: PCWSTR = w!("LumenClipper");
+
+static WANTED: AtomicBool = AtomicBool::new(false);
+static KEY: AtomicU32 = AtomicU32::new(0); // key code | modifiers << 16
+
+/// Games watched for kills, by the name of their program.
+const GAMES: [&str; 15] = [
+    "robloxplayerbeta.exe",
+    "fortniteclient-win64-shipping.exe",
+    "valorant-win64-shipping.exe",
+    "cs2.exe",
+    "r5apex.exe",
+    "r5apex_dx12.exe",
+    "cod.exe",
+    "overwatch.exe",
+    "marvel-win64-shipping.exe",
+    "rainbowsix.exe",
+    "tslgame.exe",
+    "discovery.exe", // The Finals
+    "destiny2.exe",
+    "bf6.exe",
+    "javaw.exe", // Minecraft
+];
+const WORDS: &str = "# One phrase per line. A kill clip is saved when a new one shows up in a game.\r\n\
+# Add a game with a line like:  game=mygame.exe\r\n\
+you eliminated\r\nyou killed\r\nyou knocked\r\nyou downed\r\nknocked out\r\nenemy down\r\n\
+enemy eliminated\r\nenemy killed\r\nkill confirmed\r\ndouble kill\r\ntriple kill\r\n+1 kill\r\n";
+const KILL: i64 = 30 * 10_000_000; // a kill clip is always this long
+
+/// What the chosen key is called, as printed on the keyboard.
+pub fn key_name(vk: u32, mods: u32) -> String {
+    let mut name = [0u16; 64];
+    let length = unsafe {
+        let code = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
+        // Insert, the arrows and the like are "extended" keys.
+        let extended = (0x21..=0x2E).contains(&vk) || code > 0xFF;
+        GetKeyNameTextW((((code & 0xFF) << 16) | (u32::from(extended) << 24)) as i32, &mut name)
+    };
+    let key = if length > 0 { String::from_utf16_lossy(&name[..length as usize]) } else { format!("Key {vk}") };
+    modifier_names(mods) + &key
+}
+
+pub fn modifier_names(mods: u32) -> String {
+    [(1, "Ctrl+"), (2, "Alt+"), (4, "Shift+")].iter().filter(|m| mods & m.0 != 0).map(|m| m.1).collect()
+}
+
+/// Ctrl, Alt and Shift as they are held now.
+pub fn held_modifiers() -> u32 {
+    let down = |key: i32| unsafe { GetAsyncKeyState(key) < 0 };
+    u32::from(down(VK_CONTROL.0 as i32)) | u32::from(down(VK_MENU.0 as i32)) << 1 | u32::from(down(VK_SHIFT.0 as i32)) << 2
+}
+
+/// Asks a running clipper to stop, and waits a moment for it to.
+pub fn stop() {
+    unsafe {
+        let Ok(stop) = OpenEventW(EVENT_MODIFY_STATE, false, STOP) else { return };
+        let _ = SetEvent(stop);
+        let _ = CloseHandle(stop);
+        for _ in 0..50 {
+            match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, RUNNING) {
+                Ok(still) => {
+                    let _ = CloseHandle(still);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+pub fn words_file() -> Result<std::path::PathBuf> {
+    let path = crate::setup::install_folder()?.join("words.txt");
+    if !path.exists() {
+        let _ = std::fs::create_dir_all(crate::setup::install_folder()?);
+        let _ = std::fs::write(&path, WORDS);
+    }
+    Ok(path)
+}
+
+/// The phrases to look for and the games to look in.
+fn triggers() -> (Vec<String>, Vec<String>) {
+    let text = words_file().ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| WORDS.into());
+    let mut games: Vec<String> = GAMES.iter().map(|g| g.to_string()).collect();
+    let mut words = Vec::new();
+    for line in text.lines().map(|l| l.trim().to_lowercase()) {
+        if let Some(game) = line.strip_prefix("game=") {
+            games.push(game.trim().to_string());
+        } else if !line.is_empty() && !line.starts_with('#') {
+            words.push(line);
+        }
+    }
+    (words, games)
+}
+
+/// Four seconds of picture, as a finished MP4 of exactly its own size.
+struct Piece {
+    bytes: Arc<Vec<u8>>,
+    finishing: Option<JoinHandle<Result<Vec<u8>>>>,
+    start: i64,
+    end: i64,
+}
+
+impl Piece {
+    /// Takes in the video once its thread has finished it. `wait` waits for that.
+    fn collect(&mut self, wait: bool) {
+        if !self.finishing.as_ref().is_some_and(|f| wait || f.is_finished()) {
+            return;
+        }
+        match self.finishing.take().map(JoinHandle::join) {
+            Some(Ok(Ok(bytes))) => self.bytes = Arc::new(bytes),
+            Some(Ok(Err(error))) => log(&format!("clip piece: {}", error.message())),
+            _ => {}
+        }
+    }
+}
+
+/// Everything written to a memory stream, and nothing more.
+fn contents(stream: &IStream) -> Result<Vec<u8>> {
+    unsafe {
+        let mut length = 0;
+        stream.Seek(0, STREAM_SEEK_END, Some(&mut length))?;
+        stream.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut bytes = vec![0u8; length as usize];
+        let mut read = 0;
+        stream.Read(bytes.as_mut_ptr().cast(), length as u32, Some(&mut read)).ok()?;
+        bytes.truncate(read as usize);
+        Ok(bytes)
+    }
+}
+
+/// Media Foundation objects may be used from any thread here (all are in the
+/// multithreaded apartment), which Rust cannot know.
+struct Move<T>(T);
+unsafe impl<T> Send for Move<T> {}
+
+fn memory() -> Result<(IStream, IMFByteStream)> {
+    unsafe {
+        let stream = SHCreateMemStream(None).ok_or(E_OUTOFMEMORY)?;
+        let bytes = MFCreateMFByteStreamOnStream(&stream)?;
+        Ok((stream, bytes))
+    }
+}
+
+pub fn run() -> Result<()> {
+    unsafe {
+        let running = CreateMutexW(None, false, RUNNING)?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(running);
+            return Ok(());
+        }
+        let stop = CreateEventW(None, true, false, STOP)?;
+        let _ = ResetEvent(stop);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        // Clips whose window never got an answer (a restart, say) are kept.
+        if !crate::trim::is_open() {
+            if let Ok(folder) = pending() {
+                sweep(std::path::Path::new(&folder));
+            }
+        }
+
+        // Raw input hears the key even while a game has the keyboard.
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            lpszClassName: w!("LumenClipKeys"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE(0), class.lpszClassName, w!("Lumen clipper"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None,
+        )?;
+        let keyboard = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: window };
+        RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32)?;
+
+        let mut failures = 0;
+        while WaitForSingleObject(stop, 0) != WAIT_OBJECT_0 {
+            match session(stop) {
+                Ok(()) => failures = 0,
+                // A screen that went to sleep or a driver restart: start again shortly.
+                Err(error) => {
+                    failures += 1;
+                    log(&format!("clipping: {}", error.message()));
+                    if failures == 3 {
+                        let _ = hud::notice("Clipping is having trouble", "It will keep trying").map(|n| n.linger(Duration::from_secs(4)));
+                    }
+                    WaitForSingleObject(stop, 3000.min(1000 * failures));
+                }
+            }
+        }
+        let _ = CloseHandle(stop);
+        let _ = CloseHandle(running);
+        Ok(())
+    }
+}
+
+/// The screen with the window in front, and its rectangle.
+fn front_screen() -> (HMONITOR, RECT) {
+    unsafe {
+        let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        (monitor, info.rcMonitor)
+    }
+}
+
+/// The program that owns the window in front, lower case, without its folder.
+fn front_program() -> (String, bool) {
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut id = 0;
+        GetWindowThreadProcessId(window, Some(&mut id));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) else { return (String::new(), false) };
+        let mut name = [0u16; 600];
+        let mut length = name.len() as u32;
+        let found = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut length).is_ok();
+        let _ = CloseHandle(process);
+        let path = if found { String::from_utf16_lossy(&name[..length as usize]) } else { String::new() };
+        // Whether it covers its whole screen, as games do.
+        let (_, screen) = front_screen();
+        let mut area = RECT::default();
+        let _ = GetWindowRect(window, &mut area);
+        let full = area.left <= screen.left && area.top <= screen.top && area.right >= screen.right && area.bottom >= screen.bottom;
+        (path.rsplit('\\').next().unwrap_or_default().to_lowercase(), full)
+    }
+}
+
+/// Reads pictures on its own thread and reports when a new kill phrase appears.
+fn reader(words: Vec<String>, kills: std::sync::mpsc::Sender<()>) -> SyncSender<Shot> {
+    let (send, pictures): (SyncSender<Shot>, Receiver<Shot>) = sync_channel(1);
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        // What was on screen last time, so a message that stays is counted once.
+        let mut before: Vec<String> = Vec::new();
+        for picture in pictures {
+            let text = picture.read_text().unwrap_or_default().to_lowercase();
+            let now: Vec<String> =
+                text
+                .lines()
+                .filter(|l| words.iter().any(|w| l.contains(w.as_str())))
+                // Being eliminated is not a kill.
+                .filter(|l| !["eliminated by", "you were", "eliminated you"].iter().any(|own| l.contains(own)))
+                .map(str::to_string)
+                .collect();
+            if now.iter().any(|line| !before.contains(line)) {
+                let _ = kills.send(());
+            }
+            before = now;
+        }
+    });
+    send
+}
+
+/// Keeps clipping until told to stop or something changes that needs a fresh
+/// start (another screen, new settings).
+fn session(stop: HANDLE) -> Result<()> {
+    let mut settings = config::load()?;
+    KEY.store(settings.clip_vk | settings.clip_mods << 16, Ordering::Relaxed);
+    let (monitor, screen) = front_screen();
+    let width = ((screen.right - screen.left).min(4096) & !1) as u32;
+    let height = ((screen.bottom - screen.top).min(2304) & !1) as u32;
+    let fps = settings.fps;
+
+    let (stream, bytes) = memory()?;
+    let mut card = gpu::Gpu::new(monitor, "", width, height, fps, MBPS, false, false, Some(&bytes))?;
+    let (mut current, mut current_start) = (stream, 0i64);
+    let mut pieces: VecDeque<Piece> = VecDeque::new();
+    let mut sounds: VecDeque<(i64, Vec<i16>)> = VecDeque::new();
+    let heard = settings.sound; // a change of this begins a new session
+    let open_sound = move || Sound::open(heard & 1 != 0, heard & 2 != 0);
+    let mut sound = open_sound();
+    let started = Instant::now();
+    if let Some(sound) = sound.as_mut() {
+        sound.begin();
+    }
+
+    let (words, games) = triggers();
+    let (kill_sender, kills) = channel();
+    let pictures = settings.auto_kill.then(|| reader(words, kill_sender));
+    let any_game = std::env::var_os("LUMEN_ANY_GAME").is_some(); // for tests
+
+    let mut next: Option<Receiver<Move<Result<(Video, IStream)>>>> = None;
+    let mut due = Duration::ZERO;
+    let mut checked = Instant::now();
+    let mut looked = Instant::now();
+    let mut kill_save: Option<(Instant, Instant)> = None; // when to save, and the first kill
+    let mut stamp = settings_stamp();
+    let mut quiet_until = Instant::now(); // no new kill clips before this
+    let mut elsewhere = 0; // checks in a row with a full screen program on another screen
+    WANTED.store(false, Ordering::Relaxed);
+
+    let timer = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)? };
+    let result = loop {
+        let mut message = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+            if WaitForSingleObject(stop, 0) == WAIT_OBJECT_0 {
+                break Ok(());
+            }
+        }
+        let now = (started.elapsed().as_nanos() / 100) as i64;
+        if let Err(error) = card.picture(now - current_start, 10_000_000 / fps as i64) {
+            break Err(error);
+        }
+        if let Some(sound) = sound.as_mut().filter(|s| s.working()) {
+            if let Some((pcm, time, _)) = sound.mix(now - 1_500_000) {
+                sounds.push_back((time, pcm));
+            }
+        }
+
+        // A kill: wait a few seconds so the clip has the moment after it too.
+        if kills.try_recv().is_ok() && Instant::now() >= quiet_until {
+            let first = kill_save.map_or_else(Instant::now, |k| k.1);
+            let when = (Instant::now() + Duration::from_secs(4)).min(first + Duration::from_secs(12));
+            kill_save = Some((when, first));
+        }
+        let by_kill = kill_save.is_some_and(|k| Instant::now() >= k.0);
+        let by_key = WANTED.swap(false, Ordering::Relaxed);
+
+        // Start preparing the next piece before it is needed.
+        if next.is_none() && (now - current_start >= PIECE * 3 / 4 || by_key || by_kill) {
+            let (send, receive) = channel();
+            let manager = Move(card.manager());
+            std::thread::spawn(move || {
+                let manager = manager;
+                let made = memory().and_then(|(stream, bytes)| {
+                    let (video, _) = Video::create("", width, height, fps, MBPS, false, false, Some(&manager.0), Some(&bytes))?;
+                    Ok((video, stream))
+                });
+                let _ = send.send(Move(made));
+            });
+            next = Some(receive);
+        }
+        let mut rotate = now - current_start >= PIECE;
+        let saving = by_key || by_kill;
+        if rotate || saving {
+            let ready = next.as_ref().and_then(|n| {
+                if saving { n.recv_timeout(Duration::from_secs(2)).ok() } else { n.try_recv().ok() }
+            });
+            if let Some(Move(made)) = ready {
+                next = None;
+                let (video, stream) = match made {
+                    Ok(made) => made,
+                    Err(error) => break Err(error),
+                };
+                let old = Move((card.swap(video), std::mem::replace(&mut current, stream)));
+                // Finishing also copies the video out of its roomy stream.
+                let finishing = std::thread::spawn(move || {
+                    let old = old;
+                    old.0 .0.finish()?;
+                    contents(&old.0 .1)
+                });
+                pieces.push_back(Piece { bytes: Arc::default(), finishing: Some(finishing), start: current_start, end: now });
+                current_start = now;
+                rotate = false;
+            }
+        }
+        let _ = rotate;
+        while pieces.front().is_some_and(|p| p.end < now - KEEP) {
+            pieces.pop_front();
+        }
+        let oldest = pieces.front().map_or(current_start, |p| p.start);
+        while sounds.front().is_some_and(|s| s.0 < oldest) {
+            sounds.pop_front();
+        }
+
+        // Saving needs every piece; otherwise take them in as they finish.
+        for piece in pieces.iter_mut() {
+            piece.collect(saving);
+        }
+        if saving {
+            if by_kill {
+                quiet_until = Instant::now() + Duration::from_secs(10);
+            }
+            kill_save = None;
+            // A kill, or "save now": the chosen length. Otherwise everything,
+            // for the length to be picked in the window.
+            save(&pieces, &sounds, now, &settings, by_kill);
+        }
+
+        if checked.elapsed() >= Duration::from_secs(2) {
+            checked = Instant::now();
+            // Alt-tabbing must not move the recording, which empties the memory:
+            // a listed game moves it at once, anything else only after it has
+            // filled the other screen for a while.
+            let (program, full) = front_program();
+            let away = front_screen().0 != monitor;
+            let own = program == "explorer.exe" || program == "sniptext.exe";
+            elsewhere = if away && full && !own { elsewhere + 1 } else { 0 };
+            let moved = away && (games.contains(&program) || elsewhere >= 5);
+            let (front, current_screen) = front_screen();
+            let resized = front == monitor && current_screen != screen;
+            if moved || resized {
+                break Ok(());
+            }
+            if settings_stamp() != stamp {
+                stamp = settings_stamp();
+                let new = config::load()?;
+                if (new.fps, new.sound, new.auto_kill) != (settings.fps, settings.sound, settings.auto_kill) {
+                    break Ok(());
+                }
+                // The key and lengths change without losing what is held.
+                KEY.store(new.clip_vk | new.clip_mods << 16, Ordering::Relaxed);
+                settings = new;
+            }
+            if sound.as_ref().is_some_and(Sound::changed) {
+                // Headphones were swapped or plugged in: listen to the new ones.
+                if let (Some(old), Some(mut new)) = (sound.as_ref(), open_sound()) {
+                    new.take_over(old);
+                    sound = Some(new);
+                }
+            }
+        }
+        if let Some(pictures) = pictures.as_ref().filter(|_| looked.elapsed() >= Duration::from_millis(1000)) {
+            looked = Instant::now();
+            if any_game || games.contains(&front_program().0) {
+                // The lower middle of the screen, where games announce kills.
+                if let Ok(shot) = card.crop(0.25, 0.55, 0.75, 0.88) {
+                    let _ = pictures.try_send(shot);
+                }
+            }
+        }
+
+        due += Duration::from_nanos(1_000_000_000 / fps as u64);
+        match due.checked_sub(started.elapsed()) {
+            Some(wait) => unsafe {
+                let interval = -((wait.as_nanos() / 100) as i64);
+                SetWaitableTimer(timer, &interval, 0, None, None, false)?;
+                WaitForSingleObject(timer, INFINITE);
+            },
+            None => due = started.elapsed(),
+        }
+    };
+    unsafe {
+        let _ = CloseHandle(timer);
+    }
+    card.close();
+    result
+}
+
+fn settings_stamp() -> Option<std::time::SystemTime> {
+    let path = std::env::var("LUMEN_SETTINGS")
+        .map(std::path::PathBuf::from)
+        .or_else(|_| crate::setup::install_folder().map(|f| f.join("settings.txt")));
+    std::fs::metadata(path.ok()?).ok()?.modified().ok()
+}
+
+type Part = (Arc<Vec<u8>>, i64, i64); // video, start and end
+
+/// Writes what is held as one video, on its own thread so clipping carries on.
+fn save(pieces: &VecDeque<Piece>, sounds: &VecDeque<(i64, Vec<i16>)>, now: i64, settings: &config::Settings, by_kill: bool) {
+    let ask = !by_kill && !settings.clip_auto;
+    let wanted = if by_kill {
+        KILL
+    } else if ask {
+        KEEP
+    } else {
+        settings.clip_seconds as i64 * 10_000_000
+    };
+    let parts: Vec<Part> = pieces
+        .iter()
+        .filter(|p| p.end > now - wanted)
+        .map(|p| (p.bytes.clone(), p.start, p.end))
+        .collect();
+    let (Some(begin), Some(end)) = (parts.first().map(|p| p.1), parts.last().map(|p| p.2)) else { return };
+    let sounds: Vec<(i64, Vec<i16>)> = sounds.iter().filter(|s| s.0 >= begin).cloned().collect();
+    let clips = settings.clips();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        // What is still to be chosen from waits outside the clips folder.
+        let folder = if ask { pending() } else { Ok(clips.clone()) };
+        let saved = folder.and_then(|folder| {
+            let path = new_path(&folder, if by_kill { "Kill" } else { "Clip" })?;
+            let extra = (end - begin) - wanted;
+            if ask || extra < 10_000_000 {
+                join(&parts, &sounds, &path)?;
+            } else {
+                // Cut off the start, which only came along with its piece.
+                let whole = format!("{path}.whole.mp4");
+                join(&parts, &sounds, &whole)?;
+                let cut = crate::trim::cut(&whole, &path, extra, i64::MAX);
+                let _ = std::fs::remove_file(&whole);
+                cut?;
+            }
+            Ok(path)
+        });
+        match saved {
+            Ok(path) if ask => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--trim").arg(&path).spawn();
+                }
+            }
+            Ok(_) => {
+                let title = if by_kill { "Kill clipped (30 seconds)" } else { "Clip saved" };
+                if let Ok(notice) = hud::notice(title, "It is under Clips in Lumen") {
+                    notice.linger(Duration::from_secs(3));
+                }
+            }
+            Err(error) => {
+                log(&format!("saving a clip: {}", error.message()));
+                if let Ok(notice) = hud::notice("The clip could not be saved", "See listener.log") {
+                    notice.linger(Duration::from_secs(4));
+                }
+            }
+        }
+    });
+}
+
+fn sweep(folder: &std::path::Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            sweep(&path);
+        } else if path.extension().is_some_and(|e| e == "mp4") {
+            if let Err(error) = crate::trim::keep_whole(&path.to_string_lossy()) {
+                log(&format!("keeping a waiting clip: {}", error.message()));
+            }
+        }
+    }
+}
+
+/// Where a clip waits while its length is being picked.
+pub fn pending() -> Result<String> {
+    Ok(crate::setup::install_folder()?.join("pending").to_string_lossy().into_owned())
+}
+
+/// Joins finished pieces into one MP4 without encoding the picture again.
+fn join(parts: &[Part], sounds: &[(i64, Vec<i16>)], path: &str) -> Result<()> {
+    let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    unsafe {
+        let open = |bytes: &[u8]| -> Result<IMFSourceReader> {
+            let stream = SHCreateMemStream(Some(bytes)).ok_or(E_OUTOFMEMORY)?;
+            MFCreateSourceReaderFromByteStream(&MFCreateMFByteStreamOnStream(&stream)?, None)
+        };
+        let kind = parts
+            .iter()
+            .find_map(|p| open(&p.0).and_then(|r| r.GetNativeMediaType(video, 0)).ok())
+            .ok_or(E_FAIL)?;
+        let mut options = None;
+        MFCreateAttributes(&mut options, 1)?;
+        let options = options.ok_or(E_FAIL)?;
+        options.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &options)?;
+        let picture = writer.AddStream(&kind)?;
+        writer.SetInputMediaType(picture, &kind, None)?;
+        let audio = if sounds.is_empty() { None } else { Some(crate::record::add_sound(&writer)?) };
+        writer.BeginWriting()?;
+
+        let begin = parts[0].1;
+        let mut heard = sounds.iter().peekable();
+        for (bytes, start, end) in parts {
+            let reader = match open(bytes) {
+                Ok(reader) => reader,
+                Err(error) => {
+                    log(&format!("skipping part of a clip: {}", error.message()));
+                    continue;
+                }
+            };
+            loop {
+                let (mut flags, mut sample) = (0u32, None);
+                reader.ReadSample(video, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+                if let Some(sample) = sample {
+                    let shift = start - begin;
+                    sample.SetSampleTime(sample.GetSampleTime()? + shift)?;
+                    if let Ok(decode) = sample.GetUINT64(&MFSampleExtension_DecodeTimestamp) {
+                        sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, (decode as i64 + shift) as u64)?;
+                    }
+                    writer.WriteSample(picture, &sample)?;
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    break;
+                }
+            }
+            if let Some(audio) = audio {
+                while let Some((time, pcm)) = heard.next_if(|s| s.0 < *end) {
+                    let length = pcm.len() as i64 / 2 * 10_000_000 / crate::sound::RATE as i64;
+                    writer.WriteSample(audio, &crate::record::sound_sample(pcm, time - begin, length)?)?;
+                }
+            }
+        }
+        writer.Finalize()
+    }
+}
+
+/// True if the message was the save key going down.
+fn is_save_key(lparam: LPARAM) -> bool {
+    static HELD: AtomicBool = AtomicBool::new(false);
+    let mut input = RAWINPUT::default();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    let read = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lparam.0 as _), RID_INPUT, Some((&mut input as *mut RAWINPUT).cast()), &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if read == u32::MAX || input.header.dwType != 1 {
+        return false;
+    }
+    let keyboard = unsafe { input.data.keyboard };
+    let chosen = KEY.load(Ordering::Relaxed);
+    if u32::from(keyboard.VKey) != chosen & 0xFFFF {
+        return false;
+    }
+    let released = keyboard.Flags & 1 != 0;
+    // Holding the key down must save only once.
+    let repeat = HELD.swap(!released, Ordering::Relaxed);
+    // Keys asked for must be down; others (a game's sprint, say) do not matter.
+    let wanted = chosen >> 16;
+    !released && !repeat && held_modifiers() & wanted == wanted
+}
+
+unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if message == WM_INPUT && is_save_key(lparam) {
+        WANTED.store(true, Ordering::Relaxed);
+    }
+    DefWindowProcW(window, message, wparam, lparam)
+}

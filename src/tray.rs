@@ -28,6 +28,7 @@ fn menu(window: HWND) {
                 crate::record::stop_running();
             }
             4 => {
+                crate::clip::stop();
                 let _ = DestroyWindow(window);
                 std::process::exit(0);
             }

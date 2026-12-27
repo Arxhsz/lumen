@@ -41,14 +41,20 @@ pub fn stop_running() -> bool {
 }
 
 /// <video folder>\<year-month>\Rec_<date>_<time>.mp4
-fn new_path(videos: &str) -> Result<String> {
+pub fn new_path(videos: &str, kind: &str) -> Result<String> {
     let t = unsafe { GetLocalTime() };
     let folder = format!("{videos}\\{:04}-{:02}", t.wYear, t.wMonth);
     std::fs::create_dir_all(&folder).map_err(|_| windows::core::Error::from(E_FAIL))?;
-    Ok(format!(
-        "{folder}\\Rec_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.mp4",
+    let name = format!(
+        "{folder}\\{kind}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-    ))
+    );
+    // Two in the same second must not write over each other.
+    let taken = |path: &String| std::path::Path::new(path).exists();
+    Ok((1..)
+        .map(|n| if n == 1 { format!("{name}.mp4") } else { format!("{name}_{n}.mp4") })
+        .find(|path| !taken(path))
+        .unwrap_or_default())
 }
 
 pub struct Video {
@@ -95,6 +101,44 @@ fn strip_to_nv12(bgra: &[u8], width: usize, luma: &mut [u8], chroma: &mut [u8]) 
 }
 
 /// One way of getting the screen into the file.
+/// Adds an AAC sound track (160 kbps) fed with 48 kHz stereo samples.
+pub fn add_sound(writer: &IMFSinkWriter) -> Result<u32> {
+    unsafe {
+        let track = |format: &windows::core::GUID, bytes: u32| -> Result<IMFMediaType> {
+            let media = MFCreateMediaType()?;
+            media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            media.SetGUID(&MF_MT_SUBTYPE, format)?;
+            media.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, crate::sound::RATE)?;
+            media.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            media.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            media.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes)?;
+            Ok(media)
+        };
+        let audio = writer.AddStream(&track(&MFAudioFormat_AAC, 20_000)?)?;
+        let samples = track(&MFAudioFormat_PCM, crate::sound::RATE * 4)?;
+        samples.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+        writer.SetInputMediaType(audio, &samples, None)?;
+        Ok(audio)
+    }
+}
+
+pub fn sound_sample(pcm: &[i16], time: i64, duration: i64) -> Result<IMFSample> {
+    unsafe {
+        let length = std::mem::size_of_val(pcm);
+        let buffer = MFCreateMemoryBuffer(length as u32)?;
+        let mut data = std::ptr::null_mut();
+        buffer.Lock(&mut data, None, None)?;
+        std::ptr::copy_nonoverlapping(pcm.as_ptr().cast(), data, length);
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(length as u32)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(time)?;
+        sample.SetSampleDuration(duration)?;
+        Ok(sample)
+    }
+}
+
 pub trait Recorder {
     /// Adds what is on screen now. False if this moment had to be skipped.
     fn add(&mut self, time: i64, duration: i64) -> Result<bool>;
@@ -166,7 +210,7 @@ fn encode(
 ) -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let video = Video::create(&path, width, height, fps, mbps, hevc, sound, None)?.0;
+        let video = Video::create(&path, width, height, fps, mbps, hevc, sound, None, None)?.0;
         for packet in frames {
             match packet {
                 Packet::Picture(frame) => {
@@ -184,21 +228,21 @@ impl Video {
     /// Falls back to H.264 if this computer cannot make HEVC.
     pub fn create(
         path: &str, width: u32, height: u32, fps: u32, mbps: u32, hevc: bool, sound: bool,
-        card: Option<&IMFDXGIDeviceManager>,
+        card: Option<&IMFDXGIDeviceManager>, memory: Option<&IMFByteStream>,
     ) -> Result<(Video, IMFMediaType)> {
         if hevc {
-            if let Ok(made) = Self::open(path, width, height, fps, mbps, &MFVideoFormat_HEVC, sound, card) {
+            if let Ok(made) = Self::open(path, width, height, fps, mbps, &MFVideoFormat_HEVC, sound, card, memory) {
                 return Ok(made);
             }
         }
-        Self::open(path, width, height, fps, mbps, &MFVideoFormat_H264, sound, card)
+        Self::open(path, width, height, fps, mbps, &MFVideoFormat_H264, sound, card, memory)
     }
 
     /// With a graphics device the input is the screen's own BGRA textures;
     /// without one it is NV12 in memory. Also returns the input type.
     fn open(
         path: &str, width: u32, height: u32, fps: u32, mbps: u32, codec: &windows::core::GUID,
-        sound: bool, card: Option<&IMFDXGIDeviceManager>,
+        sound: bool, card: Option<&IMFDXGIDeviceManager>, memory: Option<&IMFByteStream>,
     ) -> Result<(Video, IMFMediaType)> {
         unsafe {
             let mut options = None;
@@ -208,7 +252,12 @@ impl Video {
             if let Some(manager) = card {
                 options.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, manager)?;
             }
-            let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &options)?;
+            if memory.is_some() {
+                options.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+            }
+            let name = HSTRING::from(path);
+            let url = if memory.is_some() { PCWSTR::null() } else { PCWSTR(name.as_ptr()) };
+            let writer = MFCreateSinkWriterFromURL(url, memory, &options)?;
 
             let pair = |a: u32, b: u32| ((a as u64) << 32) | b as u64;
             let kind = |format: &windows::core::GUID| -> Result<IMFMediaType> {
@@ -229,6 +278,7 @@ impl Video {
             let output = kind(codec)?;
             let automatic = (width * height / 8 * fps).clamp(2_000_000, 24_000_000);
             output.SetUINT32(&MF_MT_AVG_BITRATE, if mbps == 0 { automatic } else { mbps * 1_000_000 })?;
+            output.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, fps)?;
             let stream = writer.AddStream(&output)?;
             let input = if card.is_some() {
                 // ARGB32 is the same BGRA layout as the capture; RGB32 textures would not accept the copy.
@@ -242,26 +292,7 @@ impl Video {
                 input
             };
             writer.SetInputMediaType(stream, &input, None)?;
-            // AAC sound at 160 kbps from 48 kHz stereo samples.
-            let audio = if sound {
-                let track = |format: &windows::core::GUID, bytes: u32| -> Result<IMFMediaType> {
-                    let media = MFCreateMediaType()?;
-                    media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-                    media.SetGUID(&MF_MT_SUBTYPE, format)?;
-                    media.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, crate::sound::RATE)?;
-                    media.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-                    media.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-                    media.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes)?;
-                    Ok(media)
-                };
-                let audio = writer.AddStream(&track(&MFAudioFormat_AAC, 20_000)?)?;
-                let samples = track(&MFAudioFormat_PCM, crate::sound::RATE * 4)?;
-                samples.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-                writer.SetInputMediaType(audio, &samples, None)?;
-                Some(audio)
-            } else {
-                None
-            };
+            let audio = if sound { Some(add_sound(&writer)?) } else { None };
             writer.BeginWriting()?;
             Ok((Video { writer, stream, audio, width: width as usize, height: height as usize }, input))
         }
@@ -273,20 +304,7 @@ impl Video {
 
     pub fn hear(&self, pcm: &[i16], time: i64, duration: i64) -> Result<()> {
         let Some(audio) = self.audio else { return Ok(()) };
-        unsafe {
-            let length = std::mem::size_of_val(pcm);
-            let buffer = MFCreateMemoryBuffer(length as u32)?;
-            let mut data = std::ptr::null_mut();
-            buffer.Lock(&mut data, None, None)?;
-            std::ptr::copy_nonoverlapping(pcm.as_ptr().cast(), data, length);
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(length as u32)?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
-            sample.SetSampleTime(time)?;
-            sample.SetSampleDuration(duration)?;
-            self.writer.WriteSample(audio, &sample)
-        }
+        unsafe { self.writer.WriteSample(audio, &sound_sample(pcm, time, duration)?) }
     }
 
     pub fn finish(&self) -> Result<()> {
@@ -450,7 +468,7 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
             let _ = CloseHandle(stop);
             return Ok(None);
         }
-        let path = new_path(&settings.videos)?;
+        let path = new_path(&settings.videos, "Rec")?;
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
@@ -471,7 +489,7 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
         let mic_missing = sound.as_ref().is_some_and(|s| s.mic_missing);
         // The graphics card does the work; the processor only if that is not possible.
         let monitor = MonitorFromRect(&screen, MONITOR_DEFAULTTOPRIMARY);
-        let mut recorder: Box<dyn Recorder> = match gpu::Gpu::new(monitor, &path, width, height, settings.fps, settings.mbps, settings.hevc, heard) {
+        let mut recorder: Box<dyn Recorder> = match gpu::Gpu::new(monitor, &path, width, height, settings.fps, settings.mbps, settings.hevc, heard, None) {
             Ok(card) => Box::new(card),
             Err(_) => Box::new(Cpu::new(&path, screen, width, height, settings.fps, settings.mbps, settings.hevc, heard)?),
         };

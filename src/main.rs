@@ -8,10 +8,12 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod clip;
 mod config;
 mod draw;
 mod gpu;
 mod hud;
+mod icons;
 mod image;
 mod overlay;
 mod record;
@@ -20,6 +22,7 @@ mod share;
 mod sound;
 mod toast;
 mod tray;
+mod trim;
 mod window;
 
 use std::process::Command;
@@ -84,6 +87,9 @@ fn listen() -> Result<()> {
             return Ok(());
         }
         let _tray = tray::Tray::new()?;
+        if config::load().is_ok_and(|s| s.clip) {
+            start(Some("--clip"));
+        }
         // Look for expired shares now and every ten minutes.
         SetTimer(None, 0, 600_000, None);
         if share::any_expired() {
@@ -234,6 +240,8 @@ fn main() {
             }
             Ok(())
         }
+        Some("--clip") => clip::run(),
+        Some("--trim") => std::env::args().nth(2).map_or(Ok(()), |path| trim::show(&path)),
         Some("--open") => std::env::args().nth(2).map_or(Ok(()), open),
         _ => snip(false),
     });

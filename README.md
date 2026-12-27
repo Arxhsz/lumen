@@ -21,6 +21,26 @@ Made by Arxhsz.
 
 Videos carry what the PC plays and the microphone, mixed. Choose Off, PC, Mic or Both in Settings.
 
+## Clipping
+
+Turn on **Always-on clipping** under *Clip setup*. Lumen keeps the last 3
+minutes of the screen and sound in memory (nothing is written to disk) and the
+clip key (F8 unless you change it) saves it.
+
+- **Let me choose**: a window opens to trim from 5 seconds to 3 minutes.
+- **Save right away**: the chosen length is saved at once.
+- **Auto clip kills (beta, off by default)**: reads kill messages on screen in
+  popular shooters and a few other games. Add games and phrases with *Kill words and games*. It only
+  looks at the picture; it does not touch the game. It will miss kills that show
+  no matching text.
+
+The clip window plays the chosen part. Closing it without saving keeps the
+whole clip. Kill clips are always 30 seconds and are marked **Kill**.
+
+Clips are listed under *Clips*, where they can be trimmed again, renamed, given
+a nickname, and shared like videos. Expect up to about
+400 MB of memory while clipping.
+
 ## Sharing
 
 The share button on a screenshot or video makes a link that works for **1 hour**. The file is encrypted on your PC (AES-256-GCM, a new key each time) before it is uploaded, and the key is only in the link. Videos up to 400 MB go up as they are, in pieces; bigger ones are made smaller first.

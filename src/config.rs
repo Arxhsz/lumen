@@ -15,6 +15,16 @@ pub struct Settings {
     pub hevc: bool,
     /// What recordings hear: 1 is the PC, 2 the microphone, 3 both.
     pub sound: u32,
+    /// Keep the last little while in memory, to be saved with a key.
+    pub clip: bool,
+    pub clip_seconds: u32,
+    /// The clip key: a Windows key code, and Ctrl 1, Alt 2, Shift 4.
+    pub clip_vk: u32,
+    pub clip_mods: u32,
+    /// Save `clip_seconds` at once, without asking for the length.
+    pub clip_auto: bool,
+    /// Save a clip when a kill shows on screen in a game.
+    pub auto_kill: bool,
 }
 
 fn file() -> Result<String> {
@@ -35,6 +45,12 @@ pub fn load() -> Result<Settings> {
         mbps: 0,
         hevc: false,
         sound: 3,
+        clip: false,
+        clip_seconds: 30,
+        clip_vk: 0x77, // F8
+        clip_mods: 0,
+        clip_auto: false,
+        auto_kill: false,
     };
     for line in std::fs::read_to_string(file()?).unwrap_or_default().lines() {
         match line.split_once('=') {
@@ -46,6 +62,12 @@ pub fn load() -> Result<Settings> {
             Some(("mbps", value)) => settings.mbps = value.parse().unwrap_or(0).min(100),
             Some(("codec", value)) => settings.hevc = value == "hevc",
             Some(("sound", value)) => settings.sound = value.parse().unwrap_or(3).min(3),
+            Some(("clip", value)) => settings.clip = value == "on",
+            Some(("clip_seconds", value)) => settings.clip_seconds = value.parse().unwrap_or(30).clamp(5, 180),
+            Some(("clip_vk", value)) => settings.clip_vk = value.parse().unwrap_or(0x77),
+            Some(("clip_mods", value)) => settings.clip_mods = value.parse().unwrap_or(0) & 7,
+            Some(("clip_auto", value)) => settings.clip_auto = value == "on",
+            Some(("auto_kill", value)) => settings.auto_kill = value == "on",
             _ => {}
         }
     }
@@ -56,8 +78,9 @@ impl Settings {
     pub fn save(&self) -> Result<()> {
         let on = |flag: bool| if flag { "on" } else { "off" };
         let text = format!(
-            "videos={}\npictures={}\ncountdown={}\nopen_window={}\nfps={}\nmbps={}\ncodec={}\nsound={}\n",
-            self.videos, self.pictures, on(self.countdown), on(self.open_window), self.fps, self.mbps, if self.hevc { "hevc" } else { "h264" }, self.sound
+            "videos={}\npictures={}\ncountdown={}\nopen_window={}\nfps={}\nmbps={}\ncodec={}\nsound={}\nclip={}\nclip_seconds={}\nclip_vk={}\nclip_mods={}\nclip_auto={}\nauto_kill={}\n",
+            self.videos, self.pictures, on(self.countdown), on(self.open_window), self.fps, self.mbps, if self.hevc { "hevc" } else { "h264" }, self.sound,
+            on(self.clip), self.clip_seconds, self.clip_vk, self.clip_mods, on(self.clip_auto), on(self.auto_kill)
         );
         let path = file()?;
         let written = std::path::Path::new(&path)
@@ -65,5 +88,12 @@ impl Settings {
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&path, text));
         written.map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))
+    }
+}
+
+impl Settings {
+    /// Where clips go: beside the videos folder, so the two lists stay apart.
+    pub fn clips(&self) -> String {
+        format!("{} Clips", self.videos.trim_end_matches('\\'))
     }
 }

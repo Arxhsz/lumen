@@ -174,6 +174,9 @@ fn uninstall() -> Result<()> {
         let _ = std::fs::remove_file(folder.join("shares.txt"));
     }
     let _ = std::fs::remove_file(folder.join("listener.log"));
+    let _ = std::fs::remove_file(folder.join("words.txt"));
+    let _ = std::fs::remove_file(folder.join("names.txt"));
+    let _ = std::fs::remove_dir_all(folder.join("pending")); // recordings never answered
     let _ = std::fs::remove_file(folder.join("settings.txt"));
     std::thread::sleep(std::time::Duration::from_millis(300));
     let program = folder.join("sniptext.exe");

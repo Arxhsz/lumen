@@ -15,9 +15,12 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
+use crate::image::Shot;
 use crate::record::{Recorder, Video};
 
 pub struct Gpu {
+    device: ID3D11Device,
+    manager: IMFDXGIDeviceManager,
     context: ID3D11DeviceContext,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -52,7 +55,9 @@ fn best_adapter() -> Result<IDXGIAdapter1> {
 }
 
 impl Gpu {
-    pub fn new(monitor: HMONITOR, path: &str, width: u32, height: u32, fps: u32, mbps: u32, hevc: bool, sound: bool) -> Result<Gpu> {
+    pub fn new(monitor: HMONITOR, path: &str, width: u32, height: u32, fps: u32, mbps: u32, hevc: bool, sound: bool,
+        memory: Option<&IMFByteStream>,
+    ) -> Result<Gpu> {
         unsafe {
             let (mut device, mut context) = (None, None);
             D3D11CreateDevice(
@@ -97,7 +102,7 @@ impl Gpu {
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
             let manager = manager.ok_or_else(missing)?;
             manager.ResetDevice(&device, token)?;
-            let (video, input) = Video::create(path, width, height, fps, mbps, hevc, sound, Some(&manager))?;
+            let (video, input) = Video::create(path, width, height, fps, mbps, hevc, sound, Some(&manager), memory)?;
 
             // A few textures that go round: one is reused once the encoder is done with it.
             let mut raw = std::ptr::null_mut();
@@ -113,6 +118,8 @@ impl Gpu {
 
             session.StartCapture()?;
             Ok(Gpu {
+                device,
+                manager,
                 context,
                 pool,
                 session,
@@ -123,6 +130,90 @@ impl Gpu {
                 seen: false,
                 fresh: 0,
             })
+        }
+    }
+}
+
+/// Half size for big pictures: game messages stay readable and take a quarter
+/// of the work to read.
+fn halve(shot: Shot) -> Shot {
+    if shot.width < 900 {
+        return shot;
+    }
+    let (width, height, row) = (shot.width / 2, shot.height / 2, shot.width as usize * 4);
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let at = y * 2 * row + x * 8;
+            for c in 0..4 {
+                let four = [at + c, at + 4 + c, at + row + c, at + row + 4 + c];
+                pixels.push((four.iter().map(|&i| u32::from(shot.pixels[i])).sum::<u32>() / 4) as u8);
+            }
+        }
+    }
+    Shot { width, height, pixels }
+}
+
+impl Gpu {
+    pub fn manager(&self) -> IMFDXGIDeviceManager {
+        self.manager.clone()
+    }
+
+    /// Sends pictures to another video from now on; returns the old one.
+    pub fn swap(&mut self, video: Video) -> Video {
+        std::mem::replace(&mut self.video, video)
+    }
+
+    pub fn picture(&mut self, time: i64, duration: i64) -> Result<bool> {
+        self.add(time, duration)
+    }
+
+    pub fn close(&self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+
+    /// Part of the newest picture, given as fractions of the screen.
+    pub fn crop(&self, left: f32, top: f32, right: f32, bottom: f32) -> Result<Shot> {
+        let (full_w, full_h) = (self.area.right as f32, self.area.bottom as f32);
+        let part = D3D11_BOX {
+            left: (full_w * left) as u32,
+            top: (full_h * top) as u32,
+            front: 0,
+            right: (full_w * right) as u32,
+            bottom: (full_h * bottom) as u32,
+            back: 1,
+        };
+        let (width, height) = (part.right - part.left, part.bottom - part.top);
+        unsafe {
+            let mut staging = None;
+            self.device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_STAGING,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut staging),
+            )?;
+            let staging = staging.ok_or_else(missing)?;
+            self.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &self.latest, 0, Some(&part));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let row = width as usize * 4;
+            let mut pixels = Vec::with_capacity(row * height as usize);
+            for y in 0..height as usize {
+                let from = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(from, row));
+            }
+            self.context.Unmap(&staging, 0);
+            Ok(halve(Shot { width, height, pixels }))
         }
     }
 }

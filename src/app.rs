@@ -1,4 +1,5 @@
 //! Lumen: saved screenshots, saved videos and settings.
+use crate::clip;
 use crate::draw::{rect, Dib, Painter};
 use crate::{config, hud, setup};
 use std::cell::RefCell;
@@ -21,12 +22,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WIDTH: f32 = 920.0;
 const HEIGHT: f32 = 685.0;
-const SIDE: f32 = 220.0; // where the content starts
+const SIDE: f32 = 196.0; // where the content starts
 const TOP: f32 = 116.0; // where the scrolling part starts
 const INNER: f32 = WIDTH - SIDE - 20.0;
 const RADIUS: f32 = 10.0;
 const WHITE: u32 = 0xFFFFFF;
-const PAGES: [(&str, &str); 3] = [("\u{E8B9}", "Screenshots"), ("\u{E714}", "Videos"), ("\u{E713}", "Settings")];
+const PAGES: [(&str, &str); 5] = [
+    ("\u{E8B9}", "Screenshots"),
+    ("\u{E714}", "Videos"),
+    ("\u{E8C6}", "Clips"),
+    ("\u{E9E9}", "Clip setup"),
+    ("\u{E713}", "Settings"),
+];
 const FPS: [u32; 3] = [15, 30, 60];
 const RATES: [u32; 5] = [0, 4, 8, 16, 32];
 const CODECS: [(&str, bool); 2] = [("H.264", false), ("HEVC", true)];
@@ -44,6 +51,8 @@ struct Item {
     name: String,
     bytes: u64,
     modified: SystemTime,
+    nickname: String,
+    kill: bool,
 }
 
 /// The mouse held down on the list. Positions are in unscaled units, with y
@@ -72,7 +81,7 @@ struct Held {
     at: Instant,
 }
 
-const BUBBLE: (f32, f32) = (164.0, 36.0);
+const BUBBLE: (f32, f32) = (110.0, 24.0);
 
 impl Bubble {
     fn area(&self) -> D2D_RECT_F {
@@ -158,6 +167,18 @@ enum Action {
     Profile,
     Sound(u32),
     StopSharing,
+    Clip,
+    ClipSeconds(u32),
+    ClipAuto(bool),
+    BindKey,
+    CancelBind,
+    Trim(usize),
+    Rename(usize),
+    SaveNickname,
+    RenameFile,
+    CancelEdit,
+    AutoKill,
+    EditWords,
     Share(usize),
 }
 
@@ -179,12 +200,16 @@ struct State {
     bubble: Bubble,
     last: Instant, // the previous animation step
     sharing: Option<(usize, Instant)>, // share clicked once
-    anim: [f32; 7],        // where each switch and slider is on its way
+    editing: Option<(String, String)>, // file being named, and the text
+    binding: bool, // waiting for the new clip key
+    anim: [f32; 11],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
 }
 
+const MODES: [(&str, bool); 2] = [("Let me choose", false), ("Save right away", true)];
+const MODE_WIDTH: f32 = 120.0;
 const PROFILE: &str = "https://github.com/Arxhsz";
 
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
@@ -206,6 +231,8 @@ fn find(folder: &str, extension: &str) -> Vec<Item> {
                     bytes: info.len(),
                     modified: info.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                     path: path.to_string_lossy().into_owned(),
+                    nickname: String::new(),
+                    kill: false,
                 });
             }
         }
@@ -214,6 +241,45 @@ fn find(folder: &str, extension: &str) -> Vec<Item> {
     read(std::path::Path::new(folder), extension, true, &mut items);
     items.sort_by_key(|item| std::cmp::Reverse(item.modified));
     items
+}
+
+/// Nicknames, and which renamed files were kill clips: "path<TAB>name<TAB>kill".
+fn names() -> HashMap<String, (String, bool)> {
+    let file = setup::install_folder().map(|f| f.join("names.txt"));
+    let text = file.ok().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let (path, name, kill) = (parts.next()?, parts.next()?, parts.next()?);
+            Some((path.to_string(), (name.to_string(), kill == "kill")))
+        })
+        .collect()
+}
+
+fn save_names(names: &HashMap<String, (String, bool)>) {
+    let Ok(folder) = setup::install_folder() else { return };
+    let text: String =
+        names.iter().map(|(path, (name, kill))| format!("{path}\t{name}\t{}\n", if *kill { "kill" } else { "-" })).collect();
+    let _ = std::fs::create_dir_all(&folder);
+    let _ = std::fs::write(folder.join("names.txt"), text);
+}
+
+/// Renames a file, keeping its folder and ending. `None` if it cannot.
+fn rename_file(path: &str, to: &str) -> Option<String> {
+    let clean: String = to.chars().filter(|c| !c.is_control() && !"\\/:*?\"<>|".contains(*c)).collect();
+    let clean = clean.trim().trim_end_matches('.').trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let old = std::path::Path::new(path);
+    let folder = old.parent()?;
+    let ending = old.extension()?.to_string_lossy();
+    let new = (1..100)
+        .map(|n| if n == 1 { format!("{clean}.{ending}") } else { format!("{clean} ({n}).{ending}") })
+        .map(|name| folder.join(name))
+        .find(|candidate| !candidate.exists() || candidate == old)?;
+    std::fs::rename(old, &new).ok()?;
+    Some(new.to_string_lossy().into_owned())
 }
 
 /// The picture Explorer would show for the file, as solid pixels.
@@ -273,7 +339,7 @@ fn pick_folder(owner: HWND) -> Option<String> {
 }
 
 /// Sends files to the Recycle Bin, so they can be brought back.
-fn recycle(window: HWND, paths: &[String]) -> bool {
+pub fn recycle(window: HWND, paths: &[String]) -> bool {
     // The list of paths ends with two zeros.
     let mut from: Vec<u16> = paths.iter().flat_map(|p| p.encode_utf16().chain([0])).collect();
     from.push(0);
@@ -302,8 +368,17 @@ impl State {
         self.items = match self.page {
             0 => find(&self.settings.pictures, "png"),
             1 => find(&self.settings.videos, "mp4"),
+            2 => find(&self.settings.clips(), "mp4"),
             _ => Vec::new(),
         };
+        let names = names();
+        for item in &mut self.items {
+            item.kill = item.name.starts_with("Kill_");
+            if let Some((nickname, kill)) = names.get(&item.path) {
+                item.nickname = nickname.clone();
+                item.kill |= kill;
+            }
+        }
         let items = &self.items;
         self.chosen.retain(|path| items.iter().any(|item| item.path == *path));
         self.target = self.target.clamp(0.0, self.most_scroll());
@@ -312,7 +387,7 @@ impl State {
     fn most_scroll(&self) -> f32 {
         let content = match self.page {
             0 => self.items.len().div_ceil(3) as f32 * 164.0,
-            1 => self.items.len() as f32 * 86.0,
+            1 | 2 => self.items.len() as f32 * 86.0,
             _ => 0.0,
         };
         (content - (HEIGHT - TOP - 8.0)).max(0.0)
@@ -354,6 +429,70 @@ impl State {
         rect(b.left - width - 6.0, b.top, width, b.bottom - b.top)
     }
 
+    /// Left of the share button, on videos and clips.
+    fn rename_button(&self, area: D2D_RECT_F) -> D2D_RECT_F {
+        let b = self.share_button(area);
+        let width = b.right - b.left;
+        rect(b.left - width - 6.0, b.top, width, b.bottom - b.top)
+    }
+
+    fn trim_button(&self, area: D2D_RECT_F) -> D2D_RECT_F {
+        let b = self.rename_button(area);
+        let width = b.right - b.left;
+        rect(b.left - width - 6.0, b.top, width, b.bottom - b.top)
+    }
+
+    /// The name box over a row, and its two buttons and cross.
+    fn editor(area: D2D_RECT_F) -> [D2D_RECT_F; 4] {
+        let y = area.top + 21.0;
+        [
+            rect(area.left + 128.0, y, area.right - area.left - 128.0 - 262.0, 34.0),
+            rect(area.right - 254.0, y, 110.0, 34.0),
+            rect(area.right - 138.0, y, 92.0, 34.0),
+            rect(area.right - 40.0, y, 34.0, 34.0),
+        ]
+    }
+
+    /// The row being named, if it is on this page.
+    fn edited(&self) -> Option<usize> {
+        let (path, _) = self.editing.as_ref()?;
+        self.items.iter().position(|item| &item.path == path)
+    }
+
+    /// Gives the named row its nickname, or with `file` renames the file.
+    fn finish_edit(&mut self, file: bool) {
+        let Some((path, text)) = self.editing.take() else { return };
+        let mut names = names();
+        let kill = self.items.iter().any(|i| i.path == path && i.kill);
+        let old = names.remove(&path);
+        if file {
+            match rename_file(&path, &text) {
+                Some(new) => {
+                    self.thumbs.remove(&path);
+                    if kill {
+                        names.insert(new, (String::new(), true));
+                    }
+                }
+                None => {
+                    if let Some(old) = old {
+                        names.insert(path, old);
+                    }
+                }
+            }
+        } else {
+            let text: String = text.trim().chars().filter(|c| !c.is_control()).collect();
+            names.insert(path, (text, kill));
+        }
+        save_names(&names);
+        self.reload();
+    }
+
+    /// The two ways the clip key can work.
+    fn modes() -> impl Iterator<Item = D2D_RECT_F> {
+        let y = row_at(1) + (ROW_HEIGHT - 28.0) / 2.0;
+        (0..2).map(move |i| rect(WIDTH - 40.0 - 2.0 * MODE_WIDTH + i as f32 * MODE_WIDTH, y, MODE_WIDTH, 28.0))
+    }
+
     /// The choices of a segmented control, right aligned in its row.
     fn segments(row: usize, count: usize) -> impl Iterator<Item = D2D_RECT_F> {
         let start = WIDTH - 40.0 - count as f32 * SEGMENT;
@@ -362,7 +501,7 @@ impl State {
     }
 
     /// The position every switch and slider is heading for.
-    fn goals(&self) -> [f32; 7] {
+    fn goals(&self) -> [f32; 11] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             FPS.iter().position(|&v| v == self.settings.fps).unwrap_or(1) as f32,
@@ -372,6 +511,10 @@ impl State {
             flag(self.settings.open_window),
             flag(starts_at_sign_in()),
             self.settings.sound as f32,
+            flag(self.settings.clip),
+            clip::LENGTHS.iter().position(|&v| v == self.settings.clip_seconds).unwrap_or(2) as f32,
+            flag(self.settings.clip_auto),
+            flag(self.settings.auto_kill),
         ]
     }
 
@@ -383,9 +526,15 @@ impl State {
         ];
         areas.push((Action::Profile, self.bubble.area()));
         for i in 0..PAGES.len() {
-            areas.push((Action::Page(i), rect(20.0, 72.0 + i as f32 * 46.0, 180.0, 40.0)));
+            areas.push((Action::Page(i), rect(10.0, 72.0 + i as f32 * 46.0, 170.0, 40.0)));
         }
-        if self.page < 2 {
+        if let Some(i) = self.edited() {
+            let [_, nickname, file, cross] = Self::editor(self.place(i));
+            areas.push((Action::SaveNickname, nickname));
+            areas.push((Action::RenameFile, file));
+            areas.push((Action::CancelEdit, cross));
+        }
+        if self.page < 3 {
             if self.selecting {
                 areas.push((Action::DeleteSelected, rect(WIDTH - 182.0, 60.0, 162.0, 34.0)));
                 areas.push((Action::SelectAll, rect(WIDTH - 282.0, 60.0, 92.0, 34.0)));
@@ -399,9 +548,24 @@ impl State {
                     areas.push((Action::Reveal(i), self.reveal_button(area)));
                     areas.push((Action::Delete(i), self.delete_button(area)));
                     areas.push((Action::Share(i), self.share_button(area)));
+                    if self.page > 0 {
+                        areas.push((Action::Rename(i), self.rename_button(area)));
+                        areas.push((Action::Trim(i), self.trim_button(area)));
+                    }
                 }
                 areas.push((Action::Open(i), area));
             }
+        } else if self.page == 3 {
+            areas.push((Action::Clip, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
+            areas.extend(MODES.iter().zip(Self::modes()).map(|(m, a)| (Action::ClipAuto(m.1), a)));
+            areas.extend(clip::LENGTHS.iter().zip(Self::segments(2, 6)).map(|(&v, a)| (Action::ClipSeconds(v), a)));
+            if self.binding {
+                areas.push((Action::CancelBind, rect(WIDTH - 228.0, row_at(3) + 10.0, 32.0, 32.0)));
+            }
+            areas.push((Action::BindKey, rect(WIDTH - 188.0, row_at(3) + 10.0, 150.0, 32.0)));
+            areas.push((Action::AutoKill, rect(WIDTH - 80.0, row_at(4) + 15.0, 42.0, 22.0)));
+            areas.push((Action::EditWords, rect(WIDTH - 132.0, row_at(5) + 10.0, 94.0, 32.0)));
+            areas.extend((0..4).zip(Self::segments(6, 4)).map(|(v, a)| (Action::Sound(v), a)));
         } else {
             for (i, action) in [Action::ChangeVideos, Action::ChangePictures].into_iter().enumerate() {
                 areas.push((action, rect(WIDTH - 132.0, row_at(i) + 10.0, 94.0, 32.0)));
@@ -424,7 +588,10 @@ impl State {
         self.areas()
             .into_iter()
             .find(|(action, a)| {
-                let hidden = matches!(action, Action::Open(_) | Action::Reveal(_) | Action::Delete(_) | Action::Share(_)) && y < TOP;
+                let hidden = matches!(
+                    action,
+                    Action::Open(_) | Action::Reveal(_) | Action::Delete(_) | Action::Share(_) | Action::Rename(_) | Action::Trim(_)
+                ) && y < TOP;
                 !hidden && x >= a.left && x < a.right && y >= a.top && y < a.bottom
             })
             .map(|(action, _)| action)
@@ -516,13 +683,18 @@ impl State {
         painter.begin(&dib, &dib.bounds())?;
         painter.fill(rect(0.0, 0.0, client.right as f32, client.bottom as f32), 0.0, 0x000000, 0.72)?;
 
-        if self.page < 2 {
+        if self.page < 3 {
             // Rows scroll away under the heading.
             painter.clip(r(0.0, TOP - 4.0, WIDTH, HEIGHT));
             for (i, area) in self.visible() {
                 let item = &self.items[i];
                 let armed = self.armed.is_some_and(|(n, _)| n == i);
-                let over = glow(Action::Open(i)).max(glow(Action::Reveal(i))).max(glow(Action::Delete(i))).max(glow(Action::Share(i)));
+                let over = glow(Action::Open(i))
+                    .max(glow(Action::Reveal(i)))
+                    .max(glow(Action::Delete(i)))
+                    .max(glow(Action::Share(i)))
+                    .max(glow(Action::Rename(i)))
+                    .max(glow(Action::Trim(i)));
                 let a = rect(area.left, area.top + rise, area.right - area.left, area.bottom - area.top);
                 painter.fill(at(a), RADIUS * s, WHITE, (0.055 + 0.07 * over) * shown)?;
                 let picture = if self.page == 0 {
@@ -538,9 +710,11 @@ impl State {
                     painter.text(&age(item.modified), r(a.left + 12.0, a.top + 124.0, 130.0, 22.0), &body, false, WHITE, 0.85 * shown)?;
                 } else {
                     let x = a.left + 132.0;
-                    painter.text(&age(item.modified), r(x, a.top + 16.0, 380.0, 22.0), &title, false, WHITE, shown)?;
+                    let name = if item.nickname.is_empty() { age(item.modified) } else { item.nickname.clone() };
+                    let name = if item.kill { format!("Kill  \u{00B7}  {name}") } else { name };
+                    painter.text(&name, r(x, a.top + 16.0, 300.0, 22.0), &title, false, WHITE, shown)?;
                     let about = format!("{:.1} MB  \u{00B7}  {}", item.bytes as f64 / 1_048_576.0, item.name);
-                    painter.text(&about, r(x, a.top + 41.0, 440.0, 18.0), &small, false, WHITE, 0.5 * shown)?;
+                    painter.text(&about, r(x, a.top + 41.0, 300.0, 18.0), &small, false, WHITE, 0.5 * shown)?;
                     painter.text("\u{E768}", at(picture), &icons, true, WHITE, (0.55 + 0.45 * over) * shown)?;
                 }
                 if self.selecting {
@@ -565,6 +739,15 @@ impl State {
                     painter.fill(at(b), 8.0 * s, 0x000000, 0.65 * visibility)?;
                     painter.fill(at(b), 8.0 * s, WHITE, (0.08 + 0.18 * glow(Action::Reveal(i))) * visibility)?;
                     painter.text("\u{E838}", at(b), &icons, true, WHITE, visibility)?;
+                }
+                if self.page > 0 && visibility > 0.01 {
+                    for (b, glyph, action) in
+                        [(self.rename_button(a), "\u{E70F}", Action::Rename(i)), (self.trim_button(a), "\u{E8C6}", Action::Trim(i))]
+                    {
+                        painter.fill(at(b), 8.0 * s, 0x000000, 0.65 * visibility)?;
+                        painter.fill(at(b), 8.0 * s, WHITE, (0.08 + 0.18 * glow(action)) * visibility)?;
+                        painter.text(glyph, at(b), &icons, true, WHITE, visibility)?;
+                    }
                 }
                 // Share asks too: the second click uploads.
                 let asking = self.sharing.is_some_and(|(n, _)| n == i);
@@ -600,6 +783,20 @@ impl State {
                     }
                 }
             }
+            if let (Some(i), Some((_, text))) = (self.edited(), self.editing.as_ref()) {
+                let area = self.place(i);
+                let [field, nickname, file, cross] = Self::editor(area);
+                painter.fill(at(rect(area.left + 124.0, area.top + 6.0, area.right - area.left - 128.0, 64.0)), 8.0 * s, 0x181818, 1.0)?;
+                painter.fill(at(field), 8.0 * s, WHITE, 0.12)?;
+                let typed = rect(field.left + 10.0, field.top, field.right - field.left - 16.0, 34.0);
+                painter.text(&format!("{text}|"), at(typed), &body, false, WHITE, 1.0)?;
+                for (b, label, action) in [(nickname, "Save nickname", Action::SaveNickname), (file, "Rename file", Action::RenameFile)] {
+                    painter.fill(at(b), 17.0 * s, WHITE, 0.12 + 0.14 * glow(action))?;
+                    painter.text(label, at(b), &small, true, WHITE, 1.0)?;
+                }
+                painter.fill(at(cross), 17.0 * s, WHITE, 0.08 + 0.18 * glow(Action::CancelEdit))?;
+                painter.text("\u{E8BB}", at(cross), &painter.icons(10.0 * s)?, true, WHITE, 1.0)?;
+            }
             if let Some(drag) = self.drag.as_ref().filter(|d| d.moved) {
                 let (x, y) = (drag.from.0.min(drag.to.0), drag.from.1.min(drag.to.1) - self.scroll);
                 let (w, h) = ((drag.from.0 - drag.to.0).abs(), (drag.from.1 - drag.to.1).abs());
@@ -609,15 +806,21 @@ impl State {
                 }
             }
             if self.items.is_empty() {
-                let empty = if self.page == 0 { "No screenshots yet. Press PrtScn." } else { "No videos yet. Hold PrtScn to record." };
+                let empty = match self.page {
+                    0 => "No screenshots yet. Press PrtScn.",
+                    1 => "No videos yet. Hold PrtScn to record.",
+                    _ => "No clips yet. Turn clipping on under Clip setup.",
+                };
                 painter.text(empty, r(SIDE, 280.0, INNER, 30.0), &painter.font(14.0 * s, false)?, true, WHITE, 0.55 * shown)?;
             }
             painter.unclip();
             let count = match (self.items.len(), self.page) {
                 (1, 0) => "1 screenshot".to_string(),
                 (n, 0) => format!("{n} screenshots"),
-                (1, _) => "1 video".to_string(),
-                (n, _) => format!("{n} videos"),
+                (1, 1) => "1 video".to_string(),
+                (n, 1) => format!("{n} videos"),
+                (1, _) => "1 clip".to_string(),
+                (n, _) => format!("{n} clips"),
             };
             painter.text(&count, r(SIDE, 86.0 + rise, 300.0, 20.0), &body, false, WHITE, 0.5 * shown)?;
             let button = |x: f32, w: f32, label: &str, action: Action, solid: bool| -> Result<()> {
@@ -642,21 +845,6 @@ impl State {
                 painter.text(label, r(SIDE + 18.0, y + 7.0, 420.0, 20.0), &title, false, WHITE, shown)?;
                 painter.text(hint, r(SIDE + 18.0, y + 27.0, 420.0, 18.0), &small, false, WHITE, 0.45 * shown)
             };
-            row(0, "Video folder", &self.settings.videos)?;
-            row(1, "Screenshot folder", &self.settings.pictures)?;
-            row(2, "Frames per second", "Higher is smoother and makes bigger files")?;
-            row(3, "Video bitrate (Mbps)", "Higher is sharper")?;
-            row(4, "Video codec", "H.264 is fastest and plays anywhere. HEVC makes smaller files")?;
-            row(5, "Sound in videos", "What the PC plays, your microphone, or both")?;
-            row(9, "Share links", "Every link works for 1 hour, then stops")?;
-            row(6, "Countdown before recording", "A short 3, 2, 1 in the corner")?;
-            row(7, "Open the window right away", "Off: a notification you can click")?;
-            row(8, "Start when I sign in", "Keeps the screenshot keys ready")?;
-            for (i, action) in [Action::ChangeVideos, Action::ChangePictures].into_iter().enumerate() {
-                let b = r(WIDTH - 132.0, row_at(i) + 10.0 + rise, 94.0, 32.0);
-                painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(action)) * shown)?;
-                painter.text("Change", b, &body, true, WHITE, shown)?;
-            }
             // One track with a white pill that slides to the choice.
             let slider = |line: usize, labels: &[String], actions: &[Action], value: f32| -> Result<()> {
                 let areas: Vec<_> = Self::segments(line, labels.len()).collect();
@@ -671,6 +859,69 @@ impl State {
                 }
                 Ok(())
             };
+            let toggle = |line: usize, action: Action, on: f32| -> Result<()> {
+                let y = row_at(line) + 15.0 + rise;
+                painter.fill(r(WIDTH - 80.0, y, 42.0, 22.0), 11.0 * s, WHITE, (0.16 + 0.08 * glow(action) + 0.84 * on) * shown)?;
+                let ink = if on > 0.5 { 0x000000 } else { WHITE };
+                painter.fill(r(WIDTH - 77.0 + 20.0 * on, y + 3.0, 16.0, 16.0), 8.0 * s, ink, shown)
+            };
+            let button = |line: usize, label: &str, action: Action| -> Result<()> {
+                let b = r(WIDTH - 132.0, row_at(line) + 10.0 + rise, 94.0, 32.0);
+                painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(action)) * shown)?;
+                painter.text(label, b, &body, true, WHITE, shown)
+            };
+            if self.page == 3 {
+                row(0, "Always-on clipping", "Keeps the last 3 minutes ready to save")?;
+                row(1, "When I press the key", "Pick the length, or save at once")?;
+                let auto = self.settings.clip_auto;
+                row(2, "Clip length", if auto { "How far back each clip goes" } else { "Where the trim starts" })?;
+                row(3, "Clip key", if self.binding { "Esc or the cross keeps the old one" } else { "Click to change it" })?;
+                row(6, "Sound in clips", "PC is friends and game, Mic is you. Videos use this too")?;
+                row(4, "Auto clip kills (beta)", "Saves 30 seconds when a game says you got one")?;
+                row(5, "Kill words and games", "Change what it looks for")?;
+                toggle(0, Action::Clip, self.anim[7])?;
+                let modes: Vec<_> = Self::modes().collect();
+                let (first, y) = (modes[0].left, modes[0].top + rise);
+                painter.fill(r(first - 2.0, y - 2.0, 2.0 * MODE_WIDTH + 4.0, 32.0), 16.0 * s, WHITE, 0.07 * shown)?;
+                painter.fill(r(first + self.anim[9] * MODE_WIDTH, y, MODE_WIDTH, 28.0), 14.0 * s, WHITE, shown)?;
+                for (i, (mode, area)) in MODES.iter().zip(&modes).enumerate() {
+                    let under = (self.anim[9] - i as f32).abs() < 0.5;
+                    let alpha = if under { 1.0 } else { 0.6 + 0.4 * glow(Action::ClipAuto(mode.1)) };
+                    let at = r(area.left, y, MODE_WIDTH, 28.0);
+                    painter.text(mode.0, at, &body, true, if under { 0x000000 } else { WHITE }, alpha * shown)?;
+                }
+                slider(2, &clip::LABELS.map(String::from), &clip::LENGTHS.map(Action::ClipSeconds), self.anim[8])?;
+                let key = r(WIDTH - 188.0, row_at(3) + 10.0 + rise, 150.0, 32.0);
+                let lit = if self.binding { 1.0 } else { 0.08 + 0.1 * glow(Action::BindKey) };
+                painter.fill(key, 16.0 * s, WHITE, lit * shown)?;
+                // While choosing, the keys show as they are pressed.
+                let name = match (self.binding, clip::held_modifiers()) {
+                    (false, _) => clip::key_name(self.settings.clip_vk, self.settings.clip_mods),
+                    (true, 0) => "Press your keys".into(),
+                    (true, held) => clip::modifier_names(held) + "...",
+                };
+                painter.text(&name, key, &body, true, if self.binding { 0x000000 } else { WHITE }, shown)?;
+                if self.binding {
+                    let cross = r(WIDTH - 228.0, row_at(3) + 10.0 + rise, 32.0, 32.0);
+                    painter.fill(cross, 16.0 * s, WHITE, (0.08 + 0.18 * glow(Action::CancelBind)) * shown)?;
+                    painter.text("\u{E8BB}", cross, &painter.icons(10.0 * s)?, true, WHITE, shown)?;
+                }
+                slider(6, &SOUNDS.map(String::from), &[0, 1, 2, 3].map(Action::Sound), self.anim[6])?;
+                toggle(4, Action::AutoKill, self.anim[10])?;
+                button(5, "Edit", Action::EditWords)?;
+            } else {
+            row(0, "Video folder", &self.settings.videos)?;
+            row(1, "Screenshot folder", &self.settings.pictures)?;
+            row(2, "Frames per second", "Higher is smoother and makes bigger files")?;
+            row(3, "Video bitrate (Mbps)", "Higher is sharper")?;
+            row(4, "Video codec", "H.264 is fastest and plays anywhere. HEVC makes smaller files")?;
+            row(5, "Sound in videos", "What the PC plays, your microphone, or both")?;
+            row(9, "Share links", "Every link works for 1 hour, then stops")?;
+            row(6, "Countdown before recording", "A short 3, 2, 1 in the corner")?;
+            row(7, "Open the window right away", "Off: a notification you can click")?;
+            row(8, "Start when I sign in", "Keeps the screenshot keys ready")?;
+            button(0, "Change", Action::ChangeVideos)?;
+            button(1, "Change", Action::ChangePictures)?;
             let rates: Vec<String> = RATES.iter().map(|&v| if v == 0 { "Auto".into() } else { v.to_string() }).collect();
             slider(2, &FPS.map(|v| v.to_string()), &FPS.map(Action::Fps), self.anim[0])?;
             slider(3, &rates, &RATES.map(Action::Rate), self.anim[1])?;
@@ -680,34 +931,24 @@ impl State {
             painter.fill(stop, 14.0 * s, WHITE, (0.08 + 0.1 * glow(Action::StopSharing)) * shown)?;
             painter.text("Stop all links", stop, &small, true, WHITE, shown)?;
             for (i, action) in [Action::Countdown, Action::OpenWindow, Action::Startup].into_iter().enumerate() {
-                let on = self.anim[3 + i];
-                let y = row_at(6 + i) + 15.0 + rise;
-                let track = r(WIDTH - 80.0, y, 42.0, 22.0);
-                painter.fill(track, 11.0 * s, WHITE, (0.16 + 0.08 * glow(action) + 0.84 * on) * shown)?;
-                let ink = if on > 0.5 { 0x000000 } else { WHITE };
-                painter.fill(r(WIDTH - 77.0 + 20.0 * on, y + 3.0, 16.0, 16.0), 8.0 * s, ink, shown)?;
+                toggle(6 + i, action, self.anim[3 + i])?;
+            }
             }
         }
 
         // Sidebar.
-        painter.logo(32.0 * s, 20.0 * s, 28.0 * s)?;
-        painter.text("Lumen", r(68.0, 14.0, 130.0, 40.0), &painter.font(19.0 * s, true)?, false, WHITE, 1.0)?;
-        painter.fill(r(20.0, 72.0 + self.marker * 46.0, 180.0, 40.0), 8.0 * s, WHITE, 0.11)?;
-        painter.fill(r(20.0, 82.0 + self.marker * 46.0, 3.0, 20.0), 1.5 * s, WHITE, 1.0)?;
+        painter.logo(18.0 * s, 20.0 * s, 28.0 * s)?;
+        painter.text("Lumen", r(52.0, 14.0, 130.0, 40.0), &painter.font(19.0 * s, true)?, false, WHITE, 1.0)?;
+        painter.fill(r(10.0, 72.0 + self.marker * 46.0, 170.0, 40.0), 8.0 * s, WHITE, 0.11)?;
+        painter.fill(r(10.0, 82.0 + self.marker * 46.0, 3.0, 20.0), 1.5 * s, WHITE, 1.0)?;
         for (i, (glyph, label)) in PAGES.iter().enumerate() {
             let y = 72.0 + i as f32 * 46.0;
-            painter.fill(r(20.0, y, 180.0, 40.0), 8.0 * s, WHITE, 0.06 * glow(Action::Page(i)))?;
-            painter.text(glyph, r(32.0, y, 28.0, 40.0), &icons, true, WHITE, 0.95)?;
-            painter.text(label, r(68.0, y, 124.0, 40.0), &body, false, WHITE, if self.page == i { 1.0 } else { 0.72 })?;
+            painter.fill(r(10.0, y, 170.0, 40.0), 8.0 * s, WHITE, 0.06 * glow(Action::Page(i)))?;
+            painter.text(glyph, r(18.0, y, 28.0, 40.0), &icons, true, WHITE, 0.95)?;
+            painter.text(label, r(52.0, y, 124.0, 40.0), &body, false, WHITE, if self.page == i { 1.0 } else { 0.72 })?;
         }
-        let over = glow(Action::Profile);
         let (x, y, w, h) = (self.bubble.x, self.bubble.y, BUBBLE.0, BUBBLE.1);
-        for (grow, alpha) in [(7.0, 0.025), (3.0, 0.05)] {
-            painter.fill(r(x - grow, y - grow, w + 2.0 * grow, h + 2.0 * grow), (h / 2.0 + grow) * s, WHITE, alpha + 0.02 * over)?;
-        }
-        painter.fill(r(x, y, w, h), h / 2.0 * s, 0x202020, 0.96)?;
-        painter.fill(r(x, y, w, h), h / 2.0 * s, WHITE, 0.06 + 0.1 * over)?;
-        painter.text("Made by Arxhsz", r(x, y, w, h), &small, true, WHITE, 0.75 + 0.25 * over)?;
+        painter.text("Made by Arxhsz", r(x, y, w, h), &small, true, WHITE, 0.55 + 0.45 * glow(Action::Profile))?;
         painter.text(PAGES[self.page].1, r(SIDE, 52.0 + rise, 400.0, 34.0), &heading, false, WHITE, shown)?;
         for (action, glyph, x) in [(Action::Minimise, "\u{E921}", WIDTH - 92.0), (Action::Close, "\u{E8BB}", WIDTH - 46.0)] {
             let over = glow(action);
@@ -760,6 +1001,42 @@ impl State {
             Action::Codec(hevc) => self.settings.hevc = hevc,
             Action::Sound(value) => self.settings.sound = value,
             Action::StopSharing => crate::start(Some("--unshare")),
+            Action::Clip => {
+                self.settings.clip = !self.settings.clip;
+                let _ = self.settings.save();
+                if self.settings.clip {
+                    crate::start(Some("--clip"));
+                } else {
+                    clip::stop();
+                }
+            }
+            Action::ClipSeconds(value) => self.settings.clip_seconds = value,
+            Action::ClipAuto(value) => self.settings.clip_auto = value,
+            Action::BindKey => self.binding = true,
+            Action::CancelBind => self.binding = false,
+            Action::Trim(i) => {
+                if let Some(item) = self.items.get(i) {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe).arg("--trim").arg(&item.path).spawn();
+                    }
+                }
+            }
+            Action::Rename(i) => {
+                if let Some(item) = self.items.get(i) {
+                    let stem = item.name.rsplit_once('.').map_or(item.name.as_str(), |n| n.0);
+                    let text = if item.nickname.is_empty() { stem.to_string() } else { item.nickname.clone() };
+                    self.editing = Some((item.path.clone(), text));
+                }
+            }
+            Action::SaveNickname => self.finish_edit(false),
+            Action::RenameFile => self.finish_edit(true),
+            Action::CancelEdit => self.editing = None,
+            Action::AutoKill => self.settings.auto_kill = !self.settings.auto_kill,
+            Action::EditWords => {
+                if let Ok(file) = clip::words_file() {
+                    let _ = std::process::Command::new("notepad.exe").arg(file).spawn();
+                }
+            }
             // The second click is handled by the caller, which does the deleting.
             Action::Delete(i) => self.armed = Some((i, Instant::now())),
             Action::Close => return true,
@@ -768,6 +1045,8 @@ impl State {
             },
             Action::Page(page) if page != self.page => {
                 self.page = page;
+                self.editing = None;
+                self.binding = false;
                 (self.scroll, self.target) = (0.0, 0.0);
                 self.turned = Instant::now();
                 self.selecting = false;
@@ -791,9 +1070,13 @@ impl State {
                 }
             }
             Action::OpenFolder => {
-                let folder = if self.page == 0 { &self.settings.pictures } else { &self.settings.videos };
-                let _ = std::fs::create_dir_all(folder);
-                hud::play(folder);
+                let folder = match self.page {
+                    0 => self.settings.pictures.clone(),
+                    1 => self.settings.videos.clone(),
+                    _ => self.settings.clips(),
+                };
+                let _ = std::fs::create_dir_all(&folder);
+                hud::play(&folder);
             }
             Action::Fps(value) => self.settings.fps = value,
             Action::Rate(value) => self.settings.mbps = value,
@@ -810,7 +1093,8 @@ impl State {
             }
             Action::Page(_) | Action::ChangeVideos | Action::ChangePictures => {}
         }
-        if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow) {
+        if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
+            | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::AutoKill) {
             let _ = self.settings.save();
         }
         false
@@ -831,7 +1115,7 @@ impl State {
             self.bubble.held = Some(Held { from: (x, y), grip, moved: false, at: Instant::now() });
             return true;
         }
-        if self.page >= 2 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
+        if self.page >= 3 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
             return false;
         }
         let at = (x, y + self.scroll);
@@ -983,6 +1267,37 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     redraw(window);
                 }
             }
+            WM_CHAR if state.editing.is_some() => {
+                if wparam.0 == 13 {
+                    state.finish_edit(false);
+                } else if wparam.0 == 27 {
+                    state.editing = None;
+                } else if let Some((_, text)) = state.editing.as_mut() {
+                    if wparam.0 == 8 {
+                        text.pop();
+                    } else if let Some(c) = char::from_u32(wparam.0 as u32).filter(|c| !c.is_control()) {
+                        if text.chars().count() < 60 {
+                            text.push(c);
+                        }
+                    }
+                }
+                redraw(window);
+            }
+            WM_KEYDOWN if state.editing.is_some() => {}
+            WM_KEYUP | WM_SYSKEYUP if state.binding => redraw(window),
+            WM_KEYDOWN | WM_SYSKEYDOWN if state.binding => {
+                let vk = wparam.0 as u32;
+                // Ctrl, Alt, Shift and Windows on their own are not the key yet.
+                if !matches!(vk, 0x10..=0x12 | 0x5B | 0x5C) {
+                    if vk != u32::from(VK_ESCAPE.0) {
+                        state.settings.clip_vk = vk;
+                        state.settings.clip_mods = clip::held_modifiers();
+                        let _ = state.settings.save();
+                    }
+                    state.binding = false;
+                }
+                redraw(window);
+            }
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => close = true,
             _ => return None,
         }
@@ -1064,10 +1379,12 @@ pub fn show() -> Result<()> {
             chosen: HashSet::new(),
             sure: None,
             drag: None,
-            bubble: Bubble { x: 24.0, y: HEIGHT - 60.0, vx: 0.0, vy: 0.0, held: None },
+            bubble: Bubble { x: 14.0, y: HEIGHT - 40.0, vx: 0.0, vy: 0.0, held: None },
             last: Instant::now(),
             sharing: None,
-            anim: [0.0; 7],
+            editing: None,
+            binding: false,
+            anim: [0.0; 11],
             hovered: Instant::now(),
             turned: Instant::now(),
         };
