@@ -45,7 +45,7 @@ fn resting(me: HWND, screen: RECT, y: i32, h: i32, gap: i32) -> i32 {
 
 /// Where cards go: the main screen's free area. Tests can send them to another
 /// screen with `LUMEN_SCREEN=2`.
-fn corner(work: &mut RECT) -> Result<()> {
+pub fn corner(work: &mut RECT) -> Result<()> {
     unsafe {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((work as *mut RECT).cast()), Default::default())?;
         if std::env::var_os("LUMEN_SCREEN").is_some() {

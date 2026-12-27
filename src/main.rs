@@ -8,6 +8,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod badge;
 mod clip;
 mod config;
 mod draw;
@@ -15,6 +16,7 @@ mod gpu;
 mod hud;
 mod icons;
 mod image;
+mod menu;
 mod overlay;
 mod player;
 mod record;

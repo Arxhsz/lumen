@@ -5,6 +5,7 @@
 /// The drawing for a symbol, and whether it is filled rather than outlined.
 pub fn path(symbol: char) -> Option<(&'static str, bool)> {
     let path = match symbol {
+        '\u{E712}' => "O5 12 1.6 O12 12 1.6 O19 12 1.6", // more
         '\u{E713}' => "M10.34 4.79 L10.61 2.10 L13.39 2.10 L13.66 4.79 L15.92 5.72 L18.02 4.01 L19.99 5.98 L18.28 8.08 L19.21 10.34 L21.90 10.61 L21.90 13.39 L19.21 13.66 L18.28 15.92 L19.99 18.02 L18.02 19.99 L15.92 18.28 L13.66 19.21 L13.39 21.90 L10.61 21.90 L10.34 19.21 L8.08 18.28 L5.98 19.99 L4.01 18.02 L5.72 15.92 L4.79 13.66 L2.10 13.39 L2.10 10.61 L4.79 10.34 L5.72 8.08 L4.01 5.98 L5.98 4.01 L8.08 5.72 Z O12 12 3.2", // settings
         '\u{E714}' => "R2 6 13 12 2.5 M15 10.5 L21.5 7 V17 L15 13.5", // video
         '\u{E72D}' => "O18 5 2.8 O6 12 2.8 O18 19 2.8 M8.5 10.6 L15.5 6.4 M8.5 13.4 L15.5 17.6", // share
@@ -36,5 +37,5 @@ pub fn path(symbol: char) -> Option<(&'static str, bool)> {
         '\u{E70E}' => "M6 15 L12 9 L18 15", // opens upwards
         _ => return None,
     };
-    Some((path, symbol == '\u{E768}' || symbol == '\u{E71A}'))
+    Some((path, symbol == '\u{E768}' || symbol == '\u{E71A}' || symbol == '\u{E712}'))
 }

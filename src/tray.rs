@@ -10,30 +10,38 @@ const CLICKED: u32 = WM_APP + 2;
 pub struct Tray(NOTIFYICONDATAW);
 
 fn menu(window: HWND) {
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        for (id, label) in [(1, w!("Open Lumen")), (2, w!("Take screenshot")), (3, w!("Record screen")), (5, w!("Stop recording")), (4, w!("Quit Lumen"))] {
-            let _ = AppendMenuW(menu, MF_STRING, id, label);
+    let clipping = crate::config::load().is_ok_and(|s| s.clip);
+    let items = vec![
+        (1, '\u{E8A7}', "Open Lumen"),
+        (2, '\u{E7A8}', "Take screenshot"),
+        (3, '\u{E714}', "Record screen"),
+        (5, '\u{E71A}', "Stop recording"),
+        (6, '\u{E8C6}', if clipping { "Stop clipping" } else { "Start clipping" }),
+        (7, '\u{E713}', "Settings"),
+        (4, '\u{E7E8}', "Quit Lumen"),
+    ];
+    match crate::menu::popup(items) {
+        1 => crate::start(Some("--app")),
+        2 => crate::start(None),
+        3 => crate::start(Some("--record")),
+        5 => {
+            crate::record::stop_running();
         }
-        let mut at = POINT::default();
-        let _ = GetCursorPos(&mut at);
-        let _ = SetForegroundWindow(window); // so the menu closes when clicking away
-        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, None, window, None).0;
-        let _ = DestroyMenu(menu);
-        match chosen {
-            1 => crate::start(Some("--app")),
-            2 => crate::start(None),
-            3 => crate::start(Some("--record")),
-            5 => {
-                crate::record::stop_running();
+        6 if clipping => crate::clip::turn_off(),
+        6 => {
+            if let Ok(mut settings) = crate::config::load() {
+                settings.clip = true;
+                let _ = settings.save();
+                crate::start(Some("--clip"));
             }
-            4 => {
-                crate::clip::stop();
-                let _ = DestroyWindow(window);
-                std::process::exit(0);
-            }
-            _ => {}
         }
+        7 => crate::app::open_at(3),
+        4 => unsafe {
+            crate::clip::stop();
+            let _ = DestroyWindow(window);
+            std::process::exit(0);
+        },
+        _ => {}
     }
 }
 

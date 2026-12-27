@@ -98,6 +98,15 @@ pub fn is_running() -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, RUNNING).map(|m| CloseHandle(m)).is_ok() }
 }
 
+/// Turns clipping off for good, until it is switched on again.
+pub fn turn_off() {
+    if let Ok(mut settings) = config::load() {
+        settings.clip = false;
+        let _ = settings.save();
+    }
+    stop();
+}
+
 /// Asks a running clipper to stop, and waits a moment for it to.
 pub fn stop() {
     unsafe {
@@ -224,6 +233,7 @@ pub fn run() -> Result<()> {
         // Said once per start. The fresh starts clipping makes on its own
         // (a screen change, new settings) are not news.
         let started = announce();
+        crate::badge::show();
         let mut failures = 0;
         while WaitForSingleObject(stop, 0) != WAIT_OBJECT_0 {
             match session(stop, &started) {

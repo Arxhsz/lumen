@@ -1639,6 +1639,13 @@ fn fill_screen(window: HWND, on: bool) {
 
 const GO_TO: u32 = WM_APP + 7; // another process asks for a page
 
+/// Lumen on a page, from another process.
+pub fn open_at(page: usize) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--app").arg(page.to_string()).spawn();
+    }
+}
+
 /// `page` is where to start, or to go if Lumen is already open.
 pub fn show(page: Option<usize>) -> Result<()> {
     let page = page.filter(|p| *p < PAGES.len());
