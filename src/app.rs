@@ -263,6 +263,8 @@ struct State {
     mics: Vec<(String, String)>,
     ear: Option<(crate::sound::Ear, crate::sound::Listening)>, // while its row is on screen
     heard: (bool, f32), // muted, and how loud
+    tried: Instant,     // when a microphone was last looked for
+    peeked: Instant,    // when the panel's pin was last looked at
     suggestion: Option<String>,       // the page offering your learned words, if any
     ticked: Instant,                  // when the countdown on a live link was last drawn
     tab: usize, // which half of Settings
@@ -1296,11 +1298,14 @@ impl State {
     /// Listens to the chosen microphone only while its level is on screen.
     /// True when the picture of it should change.
     fn listen(&mut self) -> bool {
+        // Not held open unless the row can be seen.
         if !(self.page == 3 && self.tab == 1) {
             self.ear = None;
             return false;
         }
-        if self.ear.is_none() {
+        // With none to open, it is not looked for on every step.
+        if self.ear.is_none() && self.tried.elapsed().as_secs() >= 2 {
+            self.tried = Instant::now();
             self.mics = crate::sound::microphones();
             let wanted = &self.settings.mic;
             self.ear = crate::sound::Ear::on(wanted).zip(crate::sound::Listening::to(wanted));
@@ -1387,9 +1392,12 @@ impl State {
             moving = true;
         }
         // The panel's own pin button changes it from outside this window.
-        if self.page == 3 && self.tab == 5 && crate::stats::pinned() != self.pinned {
-            self.pinned = !self.pinned;
-            return true;
+        if self.page == 3 && self.tab == 5 && self.peeked.elapsed().as_secs() >= 1 {
+            self.peeked = Instant::now();
+            if crate::stats::pinned() != self.pinned {
+                self.pinned = !self.pinned;
+                return true;
+            }
         }
         if self.page == 3 && self.tab == 3 && self.ticked.elapsed().as_secs() >= 1 {
             self.ticked = Instant::now();
@@ -2335,7 +2343,7 @@ impl State {
                 self.mics = crate::sound::microphones();
                 let next = self.mics.iter().position(|m| m.0 == self.settings.mic).map_or(0, |i| i + 1);
                 self.settings.mic = self.mics.get(next).map_or_else(String::new, |m| m.0.clone());
-                self.ear = None;
+                (self.ear, self.tried) = (None, Instant::now() - Duration::from_secs(9));
             }
             // Moving it needs it on the screen, so that switches it on too.
             Action::StatsPin => {
@@ -2983,6 +2991,8 @@ pub fn show(page: Option<usize>) -> Result<()> {
             mics: crate::sound::microphones(),
             ear: None,
             heard: (false, 0.0),
+            tried: Instant::now() - Duration::from_secs(9),
+            peeked: Instant::now(),
             ticked: Instant::now(),
             tab: 0,
             binding: None,
@@ -3065,6 +3075,14 @@ pub fn show(page: Option<usize>) -> Result<()> {
             }
             // The glint only plays while Lumen is the window in front.
             let front = GetForegroundWindow() == window;
+            // Minimised, nothing runs, so the microphone is let go here.
+            if IsIconic(window).as_bool() {
+                STATE.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.ear = None;
+                    }
+                });
+            }
             moving = !IsIconic(window).as_bool()
                 && STATE.with(|cell| {
                     cell.borrow_mut().as_mut().is_some_and(|state| {

@@ -275,6 +275,7 @@ pub struct Sound {
     base: i64,  // the performance counter at frame 0, in 100 ns
     defaults: String, // which devices were the default when opened
     pub mic_missing: bool,
+    wanted: String, // the microphone chosen
 }
 
 /// The performance counter in 100 ns units, the clock the devices stamp with.
@@ -370,7 +371,7 @@ impl Listening {
     }
 }
 
-fn defaults() -> String {
+fn defaults(wanted: &str) -> String {
     unsafe {
         let Ok(devices) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
             return String::new();
@@ -378,6 +379,7 @@ fn defaults() -> String {
         [(eRender, eConsole), (eRender, eCommunications), (eCapture, eCommunications)]
             .iter()
             .map(|&(way, role)| devices.GetDefaultAudioEndpoint(way, role).map(|d| id(&d)).unwrap_or_default())
+            .chain([microphone(&devices, wanted).map(|d| id(&d)).unwrap_or_default()])
             .collect::<Vec<_>>()
             .join("|")
     }
@@ -431,7 +433,7 @@ impl Sound {
                 }
             }
         }
-        (!sources.is_empty() || mic_missing).then_some(Sound { left_out, _marks: marks, sources, given: 0, base: clock(), defaults: defaults(), mic_missing })
+        (!sources.is_empty() || mic_missing).then_some(Sound { left_out, _marks: marks, sources, given: 0, base: clock(), defaults: defaults(wanted), wanted: wanted.to_string(), mic_missing })
     }
 
     /// Call as the first picture is taken, so both start from the same moment.
@@ -442,7 +444,7 @@ impl Sound {
     /// True once Windows has switched to another speaker or microphone, one of
     /// those being heard has stopped answering, or the chime helper has gone.
     pub fn changed(&self) -> bool {
-        defaults() != self.defaults || self.sources.iter().any(|s| s.lost) || self.left_out.as_ref().is_some_and(Left::gone)
+        defaults(&self.wanted) != self.defaults || self.sources.iter().any(|s| s.lost) || self.left_out.as_ref().is_some_and(Left::gone)
     }
 
     /// Carries on the timeline of the one being replaced.

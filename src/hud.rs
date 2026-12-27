@@ -750,7 +750,7 @@ pub fn saved(screen: RECT, path: &str, mic_missing: bool) -> Result<()> {
         let ink = if hover { 0x000000 } else { 0xFFFFFF };
         painter.text("\u{E768}", rect(14.0 * s, 16.0 * s, 40.0 * s, 40.0 * s), &painter.icons(15.0 * s)?, true, ink, 1.0)?;
         let room = width - 130.0 * s;
-        let title = if hover { "Click to open Lumen" } else if mic_missing { "Video saved (no microphone)" } else { "Video saved" };
+        let title = if hover { "Click to open Lumen" } else if mic_missing { "Video saved (no mic sound)" } else { "Video saved" };
         painter.text(title, rect(66.0 * s, 9.0 * s, room, 20.0 * s), &painter.font(13.5 * s, true)?, false, 0xFFFFFF, 1.0)?;
         painter.text(name, rect(66.0 * s, 29.0 * s, room, 17.0 * s), &painter.font(11.0 * s, false)?, false, 0xFFFFFF, 0.75)?;
         // Long folders lose their front, which matters least.
