@@ -4,7 +4,8 @@
 //! stored in the `lumen-share` repository of the GitHub account that `gh` is
 //! signed in to. The key is only in the part of the link after `#`, which
 //! browsers never send to any server. Each share is a branch of its own with no
-//! history, so removing the branch removes the clip.
+//! history, so removing the branch takes the clip down. GitHub may keep the
+//! unreachable (still encrypted) data for a while.
 //!
 //! GitHub is only ever reached through `gh`, so this program never handles the
 //! sign-in token.
