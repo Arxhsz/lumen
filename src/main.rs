@@ -227,7 +227,13 @@ fn main() {
         Some("--app") => app::show(),
         Some("--share") => std::env::args().nth(2).map_or(Ok(()), share_file),
         Some("--unshare") => unshare(),
-        Some("--cleanup") => share::remove(false).map(|_| ()),
+        Some("--cleanup") => {
+            // Runs on its own, so a problem is noted and tried again, never shown.
+            if let Err(error) = share::remove(false) {
+                log(&format!("cleanup: {}", error.message()));
+            }
+            Ok(())
+        }
         Some("--open") => std::env::args().nth(2).map_or(Ok(()), open),
         _ => snip(false),
     });

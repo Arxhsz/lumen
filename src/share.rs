@@ -51,7 +51,9 @@ pub fn now() -> u64 {
 
 /// Runs `gh api` and returns what `pick` selects from the answer.
 fn api(method: &str, path: &str, body: Option<&str>, pick: &str) -> Result<String> {
-    let mut command = Command::new("gh");
+    // A program started before gh was installed does not have it on its path yet.
+    let installed = std::env::var("ProgramFiles").map(|p| format!("{p}\\GitHub CLI\\gh.exe"));
+    let mut command = Command::new(installed.ok().filter(|p| std::path::Path::new(p).exists()).unwrap_or_else(|| "gh".into()));
     command.args(["api", "-X", method, path]).creation_flags(0x0800_0000); // no console window
     if !pick.is_empty() {
         command.args(["--jq", pick]);
