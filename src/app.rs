@@ -295,6 +295,12 @@ const PROFILE: &str = "https://github.com/Arxhsz";
 
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
 
+/// A clip still being written, or one a shutdown cut off: nothing can play it.
+fn unfinished(path: &std::path::Path) -> bool {
+    let name = path.to_string_lossy().to_ascii_lowercase();
+    name.ends_with(".part.mp4") || name.ends_with(".whole.mp4")
+}
+
 /// Files of one kind in the folder and one level below, newest first.
 fn find(folder: &str, extension: &str) -> Vec<Item> {
     fn read(folder: &std::path::Path, extension: &str, deeper: bool, into: &mut Vec<Item>) {
@@ -305,7 +311,7 @@ fn find(folder: &str, extension: &str) -> Vec<Item> {
                 if deeper {
                     read(&path, extension, false, into);
                 }
-            } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension)) {
+            } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension)) && !unfinished(&path) {
                 let Ok(info) = entry.metadata() else { continue };
                 into.push(Item {
                     name: entry.file_name().to_string_lossy().into_owned(),

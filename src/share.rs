@@ -290,11 +290,35 @@ fn seal(key: &[u8; 32], index: u32, count: u32, plain: &[u8]) -> Result<Vec<u8>>
 }
 
 /// A lighter H.264 copy when the video is heavy, too big to share, or in a
-/// format many browsers cannot play. `None` if the file is fine as it is.
+/// format many browsers cannot play. `None` if the file is fine as it is, or if
+/// this PC cannot make the copy and the original is small enough to send.
 fn web_copy(path: &str, progress: &mut dyn FnMut(Step)) -> Result<Option<Temporary>> {
+    let size = std::fs::metadata(path).map_err(|e| failed(format!("The video could not be opened: {e}")))?.len();
+    let made = lighter(path, size, progress).or_else(|error| {
+        if cancelled() {
+            return Err(error);
+        }
+        // Windows' video tools cannot open some places, a NAS among them: try
+        // again with a copy on this PC, removed once the smaller one is made.
+        crate::log(&format!("working from a copy on this PC: {}", error.message()));
+        progress(Step::Preparing);
+        let here = Temporary(std::env::temp_dir().join(format!("lumen-share-source-{}.mp4", std::process::id())).to_string_lossy().into_owned());
+        std::fs::copy(path, &here.0).map_err(|e| failed(format!("The video could not be copied to this PC: {e}")))?;
+        lighter(&here.0, size, progress)
+    });
+    match made {
+        // Some PCs refuse Windows' video tools a file that opens fine otherwise.
+        Err(error) if size <= LARGEST && !cancelled() => {
+            crate::log(&format!("sharing the original, no smaller copy: {}", error.message()));
+            Ok(None)
+        }
+        made => made,
+    }
+}
+
+fn lighter(path: &str, size: u64, progress: &mut dyn FnMut(Step)) -> Result<Option<Temporary>> {
     let source = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.get()?;
     let profile = MediaEncodingProfile::CreateFromFileAsync(&source)?.get()?;
-    let size = std::fs::metadata(path).map_err(|e| failed(e.to_string()))?.len();
     // The file's own properties give the picture's real size; the codec's
     // reports it rounded up to whole blocks, which leaves a black edge.
     let properties = source.Properties()?.GetVideoPropertiesAsync()?.get()?;
@@ -309,12 +333,7 @@ fn web_copy(path: &str, progress: &mut dyn FnMut(Step)) -> Result<Option<Tempora
         return Err(failed("This video is too long to share. Trim it or record a shorter one."));
     }
     progress(Step::Preparing);
-    match copy_at(&source, properties.Width()?, properties.Height()?, bitrate) {
-        Ok(copy) => Ok(Some(copy)),
-        // The original will do, only slower.
-        Err(_) if plays && !cancelled() => Ok(None),
-        Err(error) => Err(error),
-    }
+    copy_at(&source, properties.Width()?, properties.Height()?, bitrate).map(Some)
 }
 
 fn copy_at(source: &StorageFile, width: u32, height: u32, bitrate: u32) -> Result<Temporary> {
