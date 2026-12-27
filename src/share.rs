@@ -9,17 +9,20 @@
 //!
 //! GitHub is only ever reached through `gh`, so this program never handles the
 //! sign-in token.
-use crate::setup::install_folder;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{h, w, Result, HSTRING};
 use windows::Media::MediaProperties::{MediaEncodingProfile, VideoEncodingQuality};
 use windows::Media::Transcoding::MediaTranscoder;
 use windows::Storage::{CreationCollisionOption, StorageFile, StorageFolder};
-use windows::Win32::Foundation::E_FAIL;
+use windows_future::AsyncStatus;
+use windows::Win32::Foundation::{E_FAIL, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::Cryptography::*;
+use windows::Win32::System::Threading::{CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO};
 
 const REPOSITORY: &str = "lumen-share";
@@ -36,8 +39,77 @@ const PAGE: [(&str, &[u8]); 6] = [
     (".nojekyll", include_bytes!("../share-page/.nojekyll")),
 ];
 const CHUNK: usize = 16 * 1024 * 1024;
-/// Bigger files are shrunk first. Anything up to this goes up as it is, in pieces.
+/// Nothing bigger than this goes up.
 const LARGEST: u64 = 400 * 1024 * 1024;
+/// Videos heavier than this are copied at `LIGHT` first: far less to upload.
+const HEAVY: f64 = 11_000_000.0; // bits a second
+const LIGHT: f64 = 8_000_000.0;
+const AT_ONCE: usize = 3; // pieces on their way together
+
+/// "Stop" pressed on the card of this share.
+static STOP: AtomicBool = AtomicBool::new(false);
+/// "Stop all links", pressed in another program. Held by the one sharing.
+static STOP_ALL: OnceLock<isize> = OnceLock::new();
+
+fn stop_all_name() -> windows::core::PCWSTR {
+    w!("LumenShareStop")
+}
+
+/// Makes this program listen for "Stop all links".
+pub fn listen_for_stop() {
+    if let Ok(event) = unsafe { CreateEventW(None, true, false, stop_all_name()) } {
+        let _ = STOP_ALL.set(event.0 as isize);
+    }
+}
+
+/// Stops the share this program is making.
+pub fn cancel() {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+pub fn cancelled() -> bool {
+    STOP.load(Ordering::Relaxed)
+        || STOP_ALL.get().is_some_and(|&e| unsafe { WaitForSingleObject(HANDLE(e as _), 0) } == WAIT_OBJECT_0)
+}
+
+/// Stops any share still on its way up, in whichever program is doing it.
+/// True if there was one.
+pub fn cancel_all() -> bool {
+    unsafe {
+        let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, stop_all_name()) else { return false };
+        let _ = SetEvent(event);
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+        true
+    }
+}
+
+/// A smaller copy on its way up: not encrypted, so it never outlives the share.
+struct Temporary(String);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        // Windows can hold it a moment after the transcoder is done with it.
+        for _ in 0..20 {
+            if std::fs::remove_file(&self.0).is_ok() || !std::path::Path::new(&self.0).exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+/// Removes copies left by a share that was cut off, say by the PC shutting down.
+pub fn sweep() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        // An hour old, so one being uploaded now is left alone.
+        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 3600));
+        if old && name.starts_with("lumen-share") && name.ends_with(".mp4") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 
 fn failed(message: impl AsRef<str>) -> windows::core::Error {
     windows::core::Error::new(E_FAIL, message.as_ref())
@@ -131,7 +203,18 @@ fn api_watched(method: &str, path: &str, body: Option<&str>, pick: &str, sent: &
             }
             done += slice.len();
             sent(done);
+            // Only uploads give up when asked; taking links down never does.
+            if body.len() > 1 << 20 && cancelled() {
+                let _ = child.kill();
+                break;
+            }
         }
+    }
+    while body.is_some_and(|b| b.len() > 1 << 20) && matches!(child.try_wait(), Ok(None)) {
+        if cancelled() {
+            let _ = child.kill();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let output = child.wait_with_output().map_err(|e| failed(e.to_string()))?;
     if !output.status.success() {
@@ -206,45 +289,67 @@ fn seal(key: &[u8; 32], index: u32, count: u32, plain: &[u8]) -> Result<Vec<u8>>
     }
 }
 
-/// A smaller H.264 copy when the video is too big to share, or in a format
-/// many browsers cannot play. `None` if the file is fine as it is.
-fn web_copy(path: &str, progress: &mut dyn FnMut(Step)) -> Result<Option<String>> {
+/// A lighter H.264 copy when the video is heavy, too big to share, or in a
+/// format many browsers cannot play. `None` if the file is fine as it is.
+fn web_copy(path: &str, progress: &mut dyn FnMut(Step)) -> Result<Option<Temporary>> {
     let source = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.get()?;
     let profile = MediaEncodingProfile::CreateFromFileAsync(&source)?.get()?;
     let size = std::fs::metadata(path).map_err(|e| failed(e.to_string()))?.len();
-    let video = profile.Video()?;
-    if size <= LARGEST && video.Subtype()?.to_string().eq_ignore_ascii_case("H264") {
-        return Ok(None);
-    }
     // The file's own properties give the picture's real size; the codec's
     // reports it rounded up to whole blocks, which leaves a black edge.
     let properties = source.Properties()?.GetVideoPropertiesAsync()?.get()?;
     let seconds = (properties.Duration()?.Duration as f64 / 1e7).max(1.0);
+    let plays = profile.Video()?.Subtype()?.to_string().eq_ignore_ascii_case("H264") && size <= LARGEST;
+    if plays && size as f64 * 8.0 / seconds <= HEAVY {
+        return Ok(None);
+    }
     // Aim well under the limit, sound included.
-    let bitrate = ((LARGEST as f64 * 0.85 * 8.0 / seconds) - 200_000.0).clamp(0.0, 8_000_000.0) as u32;
+    let bitrate = ((LARGEST as f64 * 0.85 * 8.0 / seconds) - 200_000.0).clamp(0.0, LIGHT) as u32;
     if bitrate < 600_000 {
         return Err(failed("This video is too long to share. Trim it or record a shorter one."));
     }
     progress(Step::Preparing);
+    match copy_at(&source, properties.Width()?, properties.Height()?, bitrate) {
+        Ok(copy) => Ok(Some(copy)),
+        // The original will do, only slower.
+        Err(_) if plays && !cancelled() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn copy_at(source: &StorageFile, width: u32, height: u32, bitrate: u32) -> Result<Temporary> {
+    let (width, height) = crate::config::fit((width, height), 1080);
     let wanted = MediaEncodingProfile::CreateMp4(VideoEncodingQuality::HD1080p)?;
-    wanted.Video()?.SetWidth(properties.Width()?)?;
-    wanted.Video()?.SetHeight(properties.Height()?)?;
+    wanted.Video()?.SetWidth(width)?;
+    wanted.Video()?.SetHeight(height)?;
     wanted.Video()?.SetBitrate(bitrate)?;
     let temp = std::env::temp_dir();
     let folder = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(temp.to_string_lossy().trim_end_matches('\\')))?.get()?;
-    let copy = folder
+    let file = folder
         .CreateFileAsync(h!("lumen-share.mp4"), CreationCollisionOption::GenerateUniqueName)?
         .get()?;
-    let job = MediaTranscoder::new()?.PrepareFileTranscodeAsync(&source, &copy, &wanted)?.get()?;
+    let copy = Temporary(file.Path()?.to_string()); // removed however this ends
+    let transcoder = MediaTranscoder::new()?;
+    transcoder.SetHardwareAccelerationEnabled(true)?; // the graphics chip, where it can
+    let job = transcoder.PrepareFileTranscodeAsync(source, &file, &wanted)?.get()?;
     if !job.CanTranscode()? {
         return Err(failed("Windows could not make a smaller copy of this video."));
     }
-    job.TranscodeAsync()?.get()?;
-    Ok(Some(copy.Path()?.to_string()))
+    let work = job.TranscodeAsync()?;
+    while work.Status()? == AsyncStatus::Started {
+        if cancelled() {
+            work.Cancel()?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if work.Status()? != AsyncStatus::Completed {
+        return Err(failed("Windows could not make a smaller copy of this video."));
+    }
+    Ok(copy)
 }
 
 fn record_file() -> Result<std::path::PathBuf> {
-    Ok(install_folder()?.join("shares.txt"))
+    Ok(crate::config::data_folder()?.join("shares.txt"))
 }
 
 /// The shares this PC made: (branch, when it ends).
@@ -256,7 +361,7 @@ fn shares() -> Vec<(String, u64)> {
 fn remember(list: &[(String, u64)]) -> Result<()> {
     let text: String = list.iter().map(|(b, e)| format!("{b} {e}\n")).collect();
     let path = record_file()?;
-    let _ = std::fs::create_dir_all(install_folder()?);
+    let _ = path.parent().map(std::fs::create_dir_all);
     std::fs::write(path, text).map_err(|e| failed(e.to_string()))
 }
 
@@ -378,11 +483,30 @@ struct Upload {
     entries: Vec<String>,
 }
 
-/// Sends the file up in encrypted pieces, a few MB at a time.
+/// One encrypted piece, sent as a git blob. Returns its entry in the tree.
+fn send(repo: &str, key: &[u8; 32], index: u32, count: u32, plain: &[u8], sent: &mut dyn FnMut(f64)) -> Result<String> {
+    let body = format!("{{\"encoding\":\"base64\",\"content\":\"{}\"}}", base64(&seal(key, index, count, plain)?, false));
+    let path = format!("{repo}/git/blobs");
+    let mut tries = 0;
+    let blob = loop {
+        if cancelled() {
+            return Err(failed("Stopped"));
+        }
+        match api_watched("POST", &path, Some(&body), ".sha", &mut |n| sent(n as f64 / body.len() as f64)) {
+            Ok(blob) => break blob,
+            // A dropped connection should not waste everything sent so far.
+            Err(_) if tries < 2 => std::thread::sleep(std::time::Duration::from_secs(1 + 4 * tries)),
+            Err(error) => return Err(error),
+        }
+        tries += 1;
+    };
+    Ok(format!("{{\"path\":\"{index}\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"{blob}\"}}"))
+}
+
+/// Sends the file up in encrypted pieces, a few at once.
 fn upload(repo: &str, path: &str, video: bool, progress: &mut dyn FnMut(Step)) -> Result<Upload> {
     let io = |e: std::io::Error| failed(e.to_string());
-    let mut file = std::fs::File::open(path).map_err(io)?;
-    let size = file.metadata().map_err(io)?.len();
+    let size = std::fs::metadata(path).map_err(io)?.len();
     if size == 0 || size > LARGEST {
         return Err(failed("This file is too big to share."));
     }
@@ -395,36 +519,64 @@ fn upload(repo: &str, path: &str, video: bool, progress: &mut dyn FnMut(Step)) -
     // Piece 0 says what it is and when it ends; the rest is the file.
     let parts = size.div_ceil(CHUNK as u64) as u32;
     let count = parts + 1;
-    let send = |index: u32, plain: &[u8], sent: &mut dyn FnMut(f64)| -> Result<String> {
-        let body = format!("{{\"encoding\":\"base64\",\"content\":\"{}\"}}", base64(&seal(&key, index, count, plain)?, false));
-        let path = format!("{repo}/git/blobs");
-        let mut post = || api_watched("POST", &path, Some(&body), ".sha", &mut |n| sent(n as f64 / body.len() as f64));
-        // A dropped connection should not waste everything sent so far.
-        let blob = post().or_else(|_| post()).or_else(|_| {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            post()
-        })?;
-        Ok(format!("{{\"path\":\"{index}\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"{blob}\"}}"))
+    let next = AtomicUsize::new(0);
+    let gave_up = AtomicBool::new(false);
+    // Bytes of the file gone up, counted per piece.
+    let gone: Vec<AtomicU64> = (0..parts).map(|_| AtomicU64::new(0)).collect();
+
+    let work = || -> Result<Vec<(u32, String)>> {
+        let mut file = std::fs::File::open(path).map_err(io)?;
+        let mut piece = Vec::new();
+        let mut made = Vec::new();
+        while !gave_up.load(Ordering::Relaxed) {
+            let at = next.fetch_add(1, Ordering::Relaxed) as u32;
+            if at >= parts {
+                break;
+            }
+            piece.clear();
+            file.seek(SeekFrom::Start(at as u64 * CHUNK as u64)).map_err(io)?;
+            (&mut file).take(CHUNK as u64).read_to_end(&mut piece).map_err(io)?;
+            let length = piece.len() as u64;
+            // The last of a piece counts only once GitHub has said it arrived.
+            let entry = send(repo, &key, at + 1, count, &piece, &mut |part| {
+                gone[at as usize].store((length as f64 * 0.95 * part) as u64, Ordering::Relaxed)
+            });
+            match entry {
+                Ok(entry) => made.push((at, entry)),
+                Err(error) => {
+                    gave_up.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+            gone[at as usize].store(length, Ordering::Relaxed);
+        }
+        Ok(made)
     };
-    let mut entries = Vec::new();
-    let mut piece = Vec::with_capacity(CHUNK);
-    let mut done = 0;
-    for index in 1..=parts {
-        progress(Step::Sending(done, size));
-        piece.clear();
-        (&mut file).take(CHUNK as u64).read_to_end(&mut piece).map_err(io)?;
-        let length = piece.len() as u64;
-        // The last of a piece counts only once GitHub has said it arrived.
-        entries.push(send(index, &piece, &mut |part| progress(Step::Sending(done + (length as f64 * 0.95 * part) as u64, size)))?);
-        done += length;
+
+    let mut pieces = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..AT_ONCE.min(parts as usize)).map(|_| scope.spawn(&work)).collect();
+        while !workers.iter().all(|w| w.is_finished()) {
+            progress(Step::Sending(gone.iter().map(|g| g.load(Ordering::Relaxed)).sum(), size));
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        let mut pieces = Vec::new();
+        for worker in workers {
+            pieces.extend(worker.join().map_err(|_| failed("It stopped unexpectedly"))??);
+        }
+        Ok::<_, windows::core::Error>(pieces)
+    })?;
+    if cancelled() || pieces.len() != parts as usize {
+        return Err(failed("Stopped"));
     }
-    progress(Step::Sending(done, size));
+    pieces.sort_by_key(|p| p.0);
+    let mut entries: Vec<String> = pieces.into_iter().map(|p| p.1).collect();
+    progress(Step::Sending(size, size));
     progress(Step::Finishing);
     // Written last, so the time starts when the link is ready.
     let expires = now() + LASTS;
     let mut about = vec![video as u8];
     about.extend_from_slice(&expires.to_be_bytes());
-    entries.insert(0, send(0, &about, &mut |_| {})?);
+    entries.insert(0, send(repo, &key, 0, count, &about, &mut |_| {})?);
     Ok(Upload { key, name, count, expires, entries })
 }
 
@@ -442,10 +594,8 @@ pub fn share(path: &str, progress: &mut dyn FnMut(Step)) -> Result<Option<String
 
     let video = path.to_lowercase().ends_with(".mp4");
     let smaller = if video { web_copy(path, progress)? } else { None };
-    let uploaded = upload(&repo, smaller.as_deref().unwrap_or(path), video, progress);
-    if let Some(copy) = &smaller {
-        let _ = std::fs::remove_file(copy);
-    }
+    let uploaded = upload(&repo, smaller.as_ref().map_or(path, |c| &c.0), video, progress);
+    drop(smaller);
     let Upload { key, name, count, expires, entries } = uploaded?;
     let tree = api("POST", &format!("{repo}/git/trees"), Some(&format!("{{\"tree\":[{}]}}", entries.join(","))), ".sha")?;
     let commit = format!("{{\"message\":\"clip\",\"tree\":\"{tree}\",\"parents\":[],\"author\":{who},\"committer\":{who}}}");
@@ -456,7 +606,15 @@ pub fn share(path: &str, progress: &mut dyn FnMut(Step)) -> Result<Option<String
     list.push((branch.clone(), expires));
     remember(&list)?;
     let reference = format!("{{\"ref\":\"refs/heads/{branch}\",\"sha\":\"{commit}\"}}");
+    if cancelled() {
+        return Ok(None);
+    }
     api("POST", &format!("{repo}/git/refs"), Some(&reference), ".ref")?;
+    // Stopped while that was on its way: take it straight down again.
+    if cancelled() {
+        api("DELETE", &format!("{repo}/git/refs/heads/{branch}"), None, "")?;
+        return Ok(None);
+    }
 
     let host = login.to_lowercase();
     Ok(Some(format!("https://{host}.github.io/{REPOSITORY}/#{expires}.{name}.{count}.{}", base64(&key, true))))

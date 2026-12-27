@@ -66,7 +66,7 @@ Find screenshots by their names or the words in them. Turn on **Find objects** (
 
 ## Sharing
 
-The share button makes a link that works for **4 minutes**. The file is encrypted on your PC (AES-256-GCM, a new key each time) before it is uploaded, and the key is only in the link.
+The share button makes a link that works for **4 minutes**. The cross on the upload card stops it. Heavy videos are sent as a lighter copy (1080p, 8 Mbps), which uploads several times faster; the copy is deleted afterwards. The file is encrypted on your PC (AES-256-GCM, a new key each time) before it is uploaded, and the key is only in the link.
 
 Everyone shares through their **own** GitHub account. Set it up once:
 

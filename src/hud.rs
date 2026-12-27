@@ -464,6 +464,16 @@ pub fn sharing(news: Receiver<Update>, page: usize, copy: impl Fn(HWND, &str) ->
         reason_font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
     }
 
+    let stop = rect(width - 32.0 * s, 12.0 * s, 22.0 * s, 22.0 * s);
+    // Whether the mouse is over the cross.
+    let on_stop = || {
+        let mut cursor = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut cursor) };
+        let at = card.at.get();
+        let (x, y) = ((cursor.x - at.x) as f32, (cursor.y - at.y) as f32);
+        x >= stop.left - 4.0 * s && x < width && y >= 0.0 && y < stop.bottom + 6.0 * s
+    };
+
     let draw = |stage: &Stage, title: &str, detail: &str, fraction: Option<f32>, time: f32, hover: bool| -> Result<()> {
         painter.begin(&card.dib, &card.dib.bounds())?;
         unsafe { painter.target.Clear(None) };
@@ -475,7 +485,12 @@ pub fn sharing(news: Receiver<Update>, page: usize, copy: impl Fn(HWND, &str) ->
             Stage::Failed => painter.broken(x, y, size, time / FINALE)?,
         }
         let left = 56.0 * s;
-        painter.text(title, rect(left, 12.0 * s, width - left - 52.0 * s, 22.0 * s), &title_font, false, 0xFFFFFF, 1.0)?;
+        // While it is on its way up, a cross stops it.
+        if *stage == Stage::Working {
+            painter.fill(stop, 11.0 * s, 0xFFFFFF, if hover { 0.28 } else { 0.12 })?;
+            painter.text("\u{2715}", stop, &small, true, 0xFFFFFF, 0.95)?;
+        }
+        painter.text(title, rect(left, 12.0 * s, width - left - 84.0 * s, 22.0 * s), &title_font, false, 0xFFFFFF, 1.0)?;
         if *stage == Stage::Failed {
             painter.text(detail, rect(left, 36.0 * s, width - left - 12.0 * s, 47.0 * s), &reason_font, false, 0xFFFFFF, 0.85)?;
         } else {
@@ -487,7 +502,8 @@ pub fn sharing(news: Receiver<Update>, page: usize, copy: impl Fn(HWND, &str) ->
             painter.fill(rect(left, 68.0 * s, long * fraction, 3.0 * s), 1.5 * s, 0xFFFFFF, 0.95)?;
             // Never says 100 before the link is there.
             let percent = if *stage == Stage::Done { 100 } else { ((fraction * 100.0) as u32).min(99) };
-            painter.text(&format!("{percent}%"), rect(width - 50.0 * s, 12.0 * s, 40.0 * s, 22.0 * s), &small, true, 0xFFFFFF, 0.85)?;
+            let from = if *stage == Stage::Working { 78.0 } else { 50.0 };
+            painter.text(&format!("{percent}%"), rect(width - from * s, 12.0 * s, 40.0 * s, 22.0 * s), &small, true, 0xFFFFFF, 0.85)?;
         }
         painter.end()
     };
@@ -501,6 +517,7 @@ pub fn sharing(news: Receiver<Update>, page: usize, copy: impl Fn(HWND, &str) ->
     // upload, so those failures are passed over until there is a result.
     let _ = draw(&stage, &title, &detail, None, 0.0, false);
     let _ = card.enter();
+    let mut stopped = false;
     while stage == Stage::Working {
         let frame = Instant::now();
         loop {
@@ -550,16 +567,24 @@ pub fn sharing(news: Receiver<Update>, page: usize, copy: impl Fn(HWND, &str) ->
         if let Some(real) = real {
             shown = if real < shown { real } else { shown + (real - shown) * 0.25 };
         }
-        let _ = draw(&stage, &title, &detail, real.map(|_| shown), started.elapsed().as_secs_f32(), false);
+        let _ = draw(&stage, &title, &detail, real.map(|_| shown), started.elapsed().as_secs_f32(), on_stop());
         card.fall();
         let _ = card.present(1.0, 0.0);
         unsafe {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                if !matches!(message.message, WM_LBUTTONUP | WM_CLOSE) {
+                if message.message == WM_LBUTTONUP && on_stop() {
+                    crate::share::cancel();
+                    stopped = true;
+                } else if !matches!(message.message, WM_LBUTTONUP | WM_CLOSE) {
                     DispatchMessageW(&message);
                 }
             }
+        }
+        if stopped {
+            card.leave()?;
+            notice("Sharing stopped", "Nothing was shared")?.linger(Duration::from_secs(3));
+            return Ok(());
         }
         std::thread::sleep(FRAME.saturating_sub(frame.elapsed()));
     }

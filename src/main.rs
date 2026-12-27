@@ -109,6 +109,7 @@ fn listen() -> Result<()> {
         SetTimer(None, 0, 60_000, None);
         // If clipping is on and has stopped for any reason, start it again.
         let watch = SetTimer(None, 0, 5_000, None);
+        share::sweep();
         if share::any_expired() {
             start(Some("--cleanup"));
         }
@@ -200,6 +201,8 @@ fn share_file(path: String) -> Result<()> {
     // An update waits for this to finish.
     let _busy = chime::Mark::new(w!("LumenSharing"));
     let page = usize::from(path.to_lowercase().ends_with(".mp4"));
+    share::listen_for_stop();
+    share::sweep();
     let (tell, news) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || upload(&path, &tell));
     let shown = hud::sharing(news, page, image::copy_text);
@@ -233,6 +236,7 @@ fn upload(path: &str, tell: &std::sync::mpsc::Sender<hud::Update>) {
         })
     });
     say(match link {
+        _ if share::cancelled() => Update::Cancelled,
         Ok(Some(link)) => {
             share::note(path);
             Update::Link(link)
@@ -246,8 +250,10 @@ fn upload(path: &str, tell: &std::sync::mpsc::Sender<hud::Update>) {
 }
 
 fn unshare() -> Result<()> {
+    let uploading = share::cancel_all();
     let removed = share::remove(true)?;
     let detail = match removed {
+        0 if uploading => "The upload was stopped".to_string(),
         0 => "Nothing was being shared".to_string(),
         1 => "1 link stops within 5 minutes".to_string(),
         n => format!("{n} links stop within 5 minutes"),
