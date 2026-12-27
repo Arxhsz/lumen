@@ -118,8 +118,15 @@ fn move_from_old_name(folder: &std::path::Path) -> Result<()> {
     }
     for name in ["settings.txt", "names.txt", "words.txt", "shares.txt", "snipping-before.txt", "pending", "source"] {
         let (from, to) = (old.join(name), folder.join(name));
-        if from.exists() && !to.exists() {
-            std::fs::rename(from, to).map_err(failed)?;
+        if !from.exists() {
+            continue;
+        }
+        // The old file is the user's own; anything already there is set aside.
+        if to.is_file() {
+            rename(&to, &folder.join(format!("{name}.new"))).map_err(failed)?;
+        }
+        if !to.exists() {
+            rename(&from, &to).map_err(failed)?;
         }
     }
     move_videos(folder);
@@ -140,27 +147,50 @@ fn move_from_old_name(folder: &std::path::Path) -> Result<()> {
 fn move_videos(folder: &std::path::Path) {
     let Ok(videos) = known_folder(&FOLDERID_Videos) else { return };
     let settings = folder.join("settings.txt");
-    let Ok(text) = std::fs::read_to_string(&settings) else { return };
+    let text = std::fs::read_to_string(&settings).unwrap_or_default();
     let before = [format!("{videos}\\SnipText"), format!("{videos}\\SnipText Clips")];
     let after = [format!("{videos}\\Lumen"), format!("{videos}\\Lumen Clips")];
-    if !text.lines().any(|line| line.trim() == format!("videos={}", before[0])) {
+    let chosen = text.lines().find_map(|line| line.trim().strip_prefix("videos="));
+    if chosen.is_some_and(|chosen| chosen != before[0]) {
         return; // a folder of the user's own choosing stays where it is
     }
     let exists = |path: &str| std::path::Path::new(path).exists();
+    // Settings that name no folder mean the old usual one.
+    let keep_old = |text: &str| {
+        if chosen.is_none() && (exists(&before[0]) || exists(&before[1])) {
+            let _ = std::fs::write(&settings, format!("{}\nvideos={}\n", text.trim_end(), before[0]));
+        }
+    };
+    let pairs = [(&before[0], &after[0]), (&before[1], &after[1])];
     if after.iter().any(|path| exists(path)) {
+        return keep_old(&text);
+    }
+    let mut moved = Vec::new();
+    for (from, to) in pairs {
+        if exists(from) {
+            if rename(from.as_ref(), to.as_ref()).is_err() {
+                for (from, to) in moved {
+                    let _ = rename(to, from);
+                }
+                return keep_old(&text);
+            }
+            moved.push((std::path::Path::new(from), std::path::Path::new(to)));
+        }
+    }
+    let line = format!("videos={}", after[0]);
+    let new = match chosen {
+        Some(_) => text.replace(&format!("videos={}", before[0]), &line),
+        None => format!("{}\n{line}\n", text.trim_end()),
+    };
+    if std::fs::write(&settings, new).is_err() {
+        for (from, to) in moved {
+            let _ = rename(to, from);
+        }
         return;
     }
-    if exists(&before[0]) && std::fs::rename(&before[0], &after[0]).is_err() {
-        return;
-    }
-    if exists(&before[1]) && std::fs::rename(&before[1], &after[1]).is_err() {
-        let _ = std::fs::rename(&after[0], &before[0]);
-        return;
-    }
-    let _ = std::fs::write(&settings, text.replace(&format!("videos={}", before[0]), &format!("videos={}", after[0])));
-    // Nicknames and shared links are filed by where the file is.
-    for name in ["names.txt", "shares.txt"] {
-        let file = folder.join(name);
+    // Nicknames are filed by where the file is.
+    {
+        let file = folder.join("names.txt");
         if let Ok(mut list) = std::fs::read_to_string(&file) {
             for (from, to) in before.iter().zip(&after) {
                 list = list.replace(&format!("{from}\\"), &format!("{to}\\"));
@@ -168,6 +198,19 @@ fn move_videos(folder: &std::path::Path) {
             let _ = std::fs::write(&file, list);
         }
     }
+}
+
+/// Renames, trying again while a program that was just stopped lets go.
+fn rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let mut done = std::fs::rename(from, to);
+    for _ in 0..10 {
+        if done.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        done = std::fs::rename(from, to);
+    }
+    done
 }
 
 fn failed(error: std::io::Error) -> windows::core::Error {
