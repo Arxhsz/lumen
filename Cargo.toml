@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 windows-numerics = "=0.2.0"
+windows-core = "=0.61.2" # what the `implement` macro expands to
 
 [build-dependencies]
 winresource = "=0.1.34"

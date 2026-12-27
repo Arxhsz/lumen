@@ -1,10 +1,20 @@
 //! What the PC plays and what the microphone hears, mixed into one track.
 //! It is read from the recording loop, on the same clock as the pictures, with
 //! silence filled in wherever a device sends nothing.
+use crate::chime::{self, Mark};
 use std::collections::VecDeque;
-use windows::core::Result;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use windows::core::{implement, Interface, Ref, Result, HRESULT};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, OpenProcess, SetThreadPriority, WaitForSingleObject, PROCESS_SYNCHRONIZE, THREAD_PRIORITY_TIME_CRITICAL,
+};
+use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 pub const RATE: u32 = 48_000; // frames a second, stereo, 16 bit
@@ -12,6 +22,7 @@ pub const RATE: u32 = 48_000; // frames a second, stereo, 16 bit
 struct Source {
     client: IAudioClient,
     capture: IAudioCaptureClient,
+    pump: Option<Pump>,
     waiting: VecDeque<i16>,
     /// How far into the future the device stamps its sound. Some speakers report
     /// when a sound will be heard instead of when it was made.
@@ -20,10 +31,99 @@ struct Source {
     mic: bool,
 }
 
+type Packets = Vec<(i64, Vec<i16>)>; // when, and the samples
+
+/// Moves everything ready into `packets`. False if the device stopped answering.
+fn drain(capture: &IAudioCaptureClient, packets: &mut Packets) -> bool {
+    unsafe {
+        loop {
+            match capture.GetNextPacketSize() {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+            let (mut data, mut frames, mut flags, mut at) = (std::ptr::null_mut(), 0, 0, 0u64);
+            if capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut at)).is_err() {
+                return true;
+            }
+            let count = frames as usize * 2;
+            let pcm = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                vec![0; count]
+            } else {
+                std::slice::from_raw_parts(data as *const i16, count).to_vec()
+            };
+            packets.push((at as i64, pcm));
+            let _ = capture.ReleaseBuffer(frames);
+        }
+    }
+}
+
+/// Empties a device as each packet arrives, on a thread of its own. "Process
+/// loopback" holds only a few hundredths of a second, whatever is asked for,
+/// so waiting for the recording loop to come round would lose sound.
+struct Pump {
+    packets: Arc<Mutex<Packets>>,
+    stop: Arc<AtomicBool>,
+    lost: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Capture clients may be used from any thread of the multithreaded apartment.
+struct Capture(IAudioCaptureClient);
+unsafe impl Send for Capture {}
+
+impl Pump {
+    fn start(capture: IAudioCaptureClient, ready: HANDLE) -> Pump {
+        let (packets, stop, lost) = (Arc::new(Mutex::new(Packets::new())), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (to, stopping, failed) = (packets.clone(), stop.clone(), lost.clone());
+        let (capture, ready) = (Capture(capture), ready.0 as isize);
+        let thread = std::thread::spawn(move || {
+            let capture = capture;
+            let ready = HANDLE(ready as *mut _);
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                let mut new = Packets::new();
+                while !stopping.load(Ordering::Relaxed) {
+                    WaitForSingleObject(ready, 100);
+                    if !drain(&capture.0, &mut new) {
+                        failed.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    if let Ok(mut held) = to.lock() {
+                        held.append(&mut new);
+                    }
+                }
+                let _ = CloseHandle(ready);
+                CoUninitialize();
+            }
+        });
+        Pump { packets, stop, lost, thread: Some(thread) }
+    }
+}
+
+impl Drop for Pump {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl Source {
     fn open(device: &IMMDevice, loopback: bool) -> Result<Source> {
+        unsafe { Source::start(device.Activate(CLSCTX_ALL, None)?, loopback, false) }
+    }
+
+    /// Everything the PC plays, on any device, apart from what one process
+    /// (and any it started) plays. Needs a recent Windows.
+    fn all_but(process: u32) -> Result<Source> {
+        unsafe { Source::start(without(process)?, true, true) }
+    }
+
+    fn start(client: IAudioClient, loopback: bool, pumped: bool) -> Result<Source> {
         unsafe {
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = WAVEFORMATEX {
                 wFormatTag: 1, // PCM
                 nChannels: 2,
@@ -37,10 +137,21 @@ impl Source {
             if loopback {
                 flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
             }
+            if pumped {
+                flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+            }
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 5_000_000, 0, &format, None)?;
             let capture: IAudioCaptureClient = client.GetService()?;
+            let ready = if pumped {
+                let ready = CreateEventW(None, false, false, None)?;
+                client.SetEventHandle(ready)?;
+                Some(ready)
+            } else {
+                None
+            };
             client.Start()?;
-            Ok(Source { client, capture, waiting: VecDeque::new(), ahead: 0, lost: false, mic: !loopback })
+            let pump = ready.map(|ready| Pump::start(capture.clone(), ready));
+            Ok(Source { client, capture, pump, waiting: VecDeque::new(), ahead: 0, lost: false, mic: !loopback })
         }
     }
 
@@ -48,31 +159,17 @@ impl Source {
     /// recording's clock: `waiting` starts at frame `given`, and `base` is when
     /// frame 0 was. A device that was unplugged simply stops adding.
     fn read(&mut self, base: i64, given: u64) {
-        let mut packets = Vec::new();
-        unsafe {
-            loop {
-                match self.capture.GetNextPacketSize() {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(_) => {
-                        self.lost = true;
-                        break;
-                    }
-                }
-                let (mut data, mut frames, mut flags, mut at) = (std::ptr::null_mut(), 0, 0, 0u64);
-                if self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut at)).is_err() {
-                    break;
-                }
-                let count = frames as usize * 2;
-                let pcm = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    vec![0; count]
-                } else {
-                    std::slice::from_raw_parts(data as *const i16, count).to_vec()
-                };
-                packets.push((at as i64, pcm));
-                let _ = self.capture.ReleaseBuffer(frames);
+        let packets = match &self.pump {
+            Some(pump) => {
+                self.lost |= pump.lost.load(Ordering::Relaxed);
+                pump.packets.lock().map(|mut held| std::mem::take(&mut *held)).unwrap_or_default()
             }
-        }
+            None => {
+                let mut packets = Vec::new();
+                self.lost |= !drain(&self.capture, &mut packets);
+                packets
+            }
+        };
         // Nothing can have been captured after now. The newest packet is the
         // freshest, so it shows how far ahead the stamps are.
         if let Some((at, pcm)) = packets.last() {
@@ -101,10 +198,75 @@ impl Drop for Source {
         unsafe {
             let _ = self.client.Stop();
         }
+        self.pump = None; // nothing signals its event any more
+    }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Activated(std::sync::mpsc::Sender<()>);
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(&self, _: Ref<'_, IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+/// A "process loopback" client that hears every process but this one's tree.
+unsafe fn without(process: u32) -> Result<IAudioClient> {
+    // On the heap, and left there if Windows never answers: it may still be reading.
+    let params = Box::into_raw(Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: process,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    }));
+    // Never cleared: clearing would free the parameters as if COM had made them.
+    let mut value = ManuallyDrop::new(PROPVARIANT::default());
+    let inner = &mut *value.Anonymous.Anonymous;
+    inner.vt = VT_BLOB;
+    inner.Anonymous.blob = BLOB { cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32, pBlobData: params.cast() };
+    let (send, done) = std::sync::mpsc::channel();
+    let handler: IActivateAudioInterfaceCompletionHandler = Activated(send).into();
+    let operation = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*value), &handler)?;
+    done.recv_timeout(std::time::Duration::from_secs(2)).map_err(|_| windows::core::Error::from(E_FAIL))?;
+    drop(Box::from_raw(params));
+    let (mut result, mut client) = (HRESULT(0), None);
+    operation.GetActivateResult(&mut result, &mut client)?;
+    result.ok()?;
+    client.ok_or_else(|| windows::core::Error::from(E_FAIL))?.cast()
+}
+
+/// The chime helper a capture is leaving out, watched in case it goes.
+struct Left(HANDLE);
+
+impl Left {
+    /// The PC's sound without our own chimes, if this Windows can do that.
+    fn out() -> Result<(Source, Left)> {
+        let process = chime::helper().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        let watch = Left(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process)? });
+        Ok((Source::all_but(process)?, watch))
+    }
+
+    fn gone(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) != WAIT_TIMEOUT }
+    }
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
     }
 }
 
 pub struct Sound {
+    left_out: Option<Left>,
+    _marks: Vec<Mark>, // tells the other processes what is being heard
     sources: Vec<Source>,
     given: u64, // frames handed out so far
     base: i64,  // the performance counter at frame 0, in 100 ns
@@ -149,9 +311,22 @@ impl Sound {
     pub fn open(pc: bool, mic: bool) -> Option<Sound> {
         let mut sources = Vec::new();
         let mut mic_missing = mic;
+        let (mut left_out, mut marks) = (None, Vec::new());
+        if pc {
+            match Left::out() {
+                Ok((source, helper)) => {
+                    sources.push(source);
+                    left_out = Some(helper);
+                }
+                Err(error) => crate::log(&format!("hearing all of the PC, so no chimes meanwhile: {}", error.message())),
+            }
+            marks.extend(Mark::new(chime::HEARING));
+        }
         unsafe {
             let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-            if pc {
+            if pc && left_out.is_none() {
+                // Where the chimes cannot be left out, they keep quiet instead.
+                marks.extend(Mark::new(chime::HEARING_ALL));
                 // Voice chat may play on its own device, so listen to that one too.
                 let mut heard = Vec::new();
                 for role in [eConsole, eCommunications] {
@@ -171,7 +346,7 @@ impl Sound {
                 }
             }
         }
-        (!sources.is_empty() || mic_missing).then_some(Sound { sources, given: 0, base: clock(), defaults: defaults(), mic_missing })
+        (!sources.is_empty() || mic_missing).then_some(Sound { left_out, _marks: marks, sources, given: 0, base: clock(), defaults: defaults(), mic_missing })
     }
 
     /// Call as the first picture is taken, so both start from the same moment.
@@ -179,10 +354,10 @@ impl Sound {
         self.base = clock();
     }
 
-    /// True once Windows has switched to another speaker or microphone, or one
-    /// of those being heard has stopped answering.
+    /// True once Windows has switched to another speaker or microphone, one of
+    /// those being heard has stopped answering, or the chime helper has gone.
     pub fn changed(&self) -> bool {
-        defaults() != self.defaults || self.sources.iter().any(|s| s.lost)
+        defaults() != self.defaults || self.sources.iter().any(|s| s.lost) || self.left_out.as_ref().is_some_and(Left::gone)
     }
 
     /// Carries on the timeline of the one being replaced.

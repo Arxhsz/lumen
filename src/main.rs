@@ -333,6 +333,13 @@ fn main() {
         None if is_setup() => setup::show(false),
         Some("--tutorial") => setup::show(true),
         Some("--listen") => listen(),
+        // Plays the chimes, so recordings can leave this one process out.
+        Some("--chimes") => {
+            if let Err(error) = chime::serve(std::env::args().nth(2).and_then(|n| n.parse().ok())) {
+                log(&format!("chimes: {}", error.message()));
+            }
+            Ok(())
+        }
         Some("--full") => full(),
         Some("--text") => snip(true),
         Some("--index") => search::background(),

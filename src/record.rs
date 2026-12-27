@@ -515,7 +515,7 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
 
         // Before the sound is picked up, so the chime is not in the video.
         if crate::chime::play(crate::chime::Chime::Start) {
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::thread::sleep(std::time::Duration::from_millis(320));
         }
         let started = Instant::now();
         if let Some(sound) = sound.as_mut() {
@@ -529,6 +529,7 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
         let mut frames = 0u32;
         let mut badge_due = std::time::Duration::ZERO;
         let mut due = std::time::Duration::ZERO;
+        let mut checked = Instant::now();
         let result = loop {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
@@ -551,6 +552,16 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
                 }
                 Ok(false) => {}
                 Err(error) => break Err(error),
+            }
+            if checked.elapsed().as_secs() >= 2 {
+                checked = Instant::now();
+                // Headphones were swapped, or the chime helper was restarted.
+                if sound.as_ref().is_some_and(Sound::changed) {
+                    if let (Some(old), Some(mut new)) = (sound.as_ref(), Sound::open(settings.sound & 1 != 0, settings.sound & 2 != 0)) {
+                        new.take_over(old);
+                        sound = Some(new);
+                    }
+                }
             }
             // Sound follows a little behind, so the devices have had time to deliver it.
             if let Some(sound) = sound.as_mut().filter(|s| s.working()) {
