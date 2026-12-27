@@ -1,6 +1,7 @@
 //! The logo in the corner while clipping is on. Clicking it saves a clip, as
 //! the key does, and it never appears in recordings or screenshots.
 use crate::draw::{Dib, Painter};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::core::{w, Result};
@@ -9,6 +10,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const SIZE: f32 = 40.0; // the window, with room round the logo for its glow
@@ -24,17 +26,71 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     match message {
         // The game or program in front keeps the keyboard.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // Held and moved, the logo is dragged; let go where it was, it saves a clip.
         WM_LBUTTONDOWN => {
-            // Once per flash, so a double click is one clip.
-            if flash().is_none() {
-                CLICKED.store(GetTickCount64(), Ordering::Relaxed);
-                crate::clip::save_now();
-                SetTimer(Some(window), 1, 16, None);
+            let (mut from, mut at) = (POINT::default(), RECT::default());
+            if GetCursorPos(&mut from).is_ok() && GetWindowRect(window, &mut at).is_ok() {
+                HELD.set(Some((from, POINT { x: at.left, y: at.top }, false)));
+                SetCapture(window);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let mut now = POINT::default();
+            if let Some((from, at, dragged)) = HELD.get().filter(|_| GetCursorPos(&mut now).is_ok()) {
+                let (x, y) = (now.x - from.x, now.y - from.y);
+                // A little give, so a shaky click is still a click.
+                if dragged || x.abs() > 5 || y.abs() > 5 {
+                    HELD.set(Some((from, at, true)));
+                    let _ = SetWindowPos(window, None, at.x + x, at.y + y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let held = HELD.take();
+            let _ = ReleaseCapture();
+            match held {
+                Some((_, _, true)) => remember(window),
+                // Once per flash, so a double click is one clip.
+                Some(_) if flash().is_none() => {
+                    CLICKED.store(GetTickCount64(), Ordering::Relaxed);
+                    crate::clip::save_now();
+                    SetTimer(Some(window), 1, 16, None);
+                }
+                _ => {}
             }
             LRESULT(0)
         }
         _ => DefWindowProcW(window, message, wparam, lparam),
     }
+}
+
+thread_local! {
+    /// While the button is down: where the mouse and the logo were, and whether
+    /// it has been dragged.
+    static HELD: Cell<Option<(POINT, POINT, bool)>> = const { Cell::new(None) };
+}
+
+fn place_file() -> Option<std::path::PathBuf> {
+    crate::config::data_folder().ok().map(|f| f.join("logo-place.txt"))
+}
+
+/// Keeps where the logo was dragged to.
+unsafe fn remember(window: HWND) {
+    let mut at = RECT::default();
+    if let (Ok(()), Some(file)) = (GetWindowRect(window, &mut at), place_file()) {
+        let _ = std::fs::write(file, format!("{} {}", at.left, at.top));
+    }
+}
+
+/// Where it was last left, if that is still on a screen.
+unsafe fn remembered(side: i32) -> Option<POINT> {
+    let text = std::fs::read_to_string(place_file()?).ok()?;
+    let (x, y) = text.trim().split_once(' ')?;
+    let at = POINT { x: x.parse().ok()?, y: y.parse().ok()? };
+    let middle = POINT { x: at.x + side / 2, y: at.y + side / 2 };
+    (!MonitorFromPoint(middle, MONITOR_DEFAULTTONULL).is_invalid()).then_some(at)
 }
 
 /// How white the logo is after a click: all the way, then fading back.
@@ -68,7 +124,9 @@ fn run() -> Result<()> {
         let side = (SIZE * scale) as i32;
         let mut work = RECT::default();
         crate::hud::corner(&mut work)?;
-        let edge = ((SIZE - LOGO) / 2.0 * scale) as i32 - (2.0 * scale) as i32;
+        // A little in from the top right corner, until it is dragged elsewhere.
+        let gap = (8.0 * scale) as i32;
+        let at = remembered(side).unwrap_or(POINT { x: work.right - side - gap, y: work.top + gap });
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
@@ -82,8 +140,7 @@ fn run() -> Result<()> {
         let window = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             class.lpszClassName, w!("Lumen clipping"), WS_POPUP,
-            // The logo itself sits in the very corner; its clear margin hangs off the screen.
-            work.right - side + edge, work.top - edge, side, side, None, None, Some(instance), None,
+            at.x, at.y, side, side, None, None, Some(instance), None,
         )?;
         let painter = Painter::new(true)?;
         let mut dib = Dib::new(side, side)?;

@@ -54,6 +54,7 @@ Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last
 - **Save right away:** your chosen length is saved at once.
 - **Auto clip kills (beta, off by default):** reads kill messages on screen in popular shooters and a few other games. It only looks at the picture and never touches the game, so it misses kills that show no matching text. Add games and phrases under *Kill words and games*.
 - Lumen's own chimes are left out of what you record. A microphone can still pick them up from speakers.
+- Click the corner logo to save a clip, or drag it wherever you like.
 - A faint logo in the corner glints, together with the one in the app, while clipping is really recording. If it stops glinting, clipping has stopped. The corner logo never appears in your recordings.
 - Keeping them on disk saves memory but writes while clipping is on: up to about 14 GB an hour at 32 Mbps with a busy screen. A lower bitrate writes less. The files are removed as they age and when clipping stops.
 

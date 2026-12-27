@@ -489,7 +489,7 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::Credits => "Open the credits",
         Action::GitHub => "For sharing videos",
         Action::UiSoundsOn => "Copy, delete and switch sounds",
-        Action::QuietOn => "No popups while Windows says quiet",
+        Action::QuietOn => "No popups on Do Not Disturb. Games still show them",
         Action::ClearLinks => "Forget this list",
         Action::CheckUpdate => "Asks GitHub for a newer version",
         Action::AutoUpdate => "Installs new versions while you are away",

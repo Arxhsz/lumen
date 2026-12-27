@@ -26,24 +26,6 @@ fn TITLES() -> [PCWSTR; 4] {
     [w!("Lumen shot"), w!("Lumen saved"), w!("Lumen notice"), w!("Lumen pill")]
 }
 
-/// A game or a video fills the screen, so pop-ups go to the very top of it.
-fn filled(screen: RECT) -> bool {
-    if crate::quiet::gaming() {
-        return true;
-    }
-    unsafe {
-        let front = GetForegroundWindow();
-        let mut class = [0u16; 32];
-        let length = GetClassNameW(front, &mut class) as usize;
-        let desktop = ["Progman", "WorkerW"].contains(&String::from_utf16_lossy(&class[..length]).as_str());
-        // A title bar means an ordinary window, however large.
-        let titled = GetWindowLongW(front, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
-        let mut at = RECT::default();
-        !front.is_invalid() && !desktop && !titled && GetWindowRect(front, &mut at).is_ok()
-            && at.left <= screen.left && at.top <= screen.top && at.right >= screen.right && at.bottom >= screen.bottom
-    }
-}
-
 /// Keeps a pop-up above everything, including windows that also ask to be on top.
 pub fn raise(window: HWND) {
     unsafe {
@@ -219,11 +201,16 @@ impl Card {
             let scale = GetDpiForSystem() as f32 / 96.0;
             let (w, h) = ((width * scale) as i32, (height * scale) as i32);
             let gap = (16.0 * scale) as i32;
-            let high = filled(screen);
-            // At the top, leave the corner to the clipping logo.
-            let side = if high && crate::clip::is_running() { (44.0 * scale) as i32 } else { gap };
+            let high = crate::quiet::gaming() || crate::quiet::filling();
+            // At the top, keep clear of the clipping logo if it is up there.
+            let mut right = screen.right - gap;
+            let mut logo = RECT::default();
+            let found = FindWindowW(w!("LumenBadge"), None).is_ok_and(|l| IsWindowVisible(l).as_bool() && GetWindowRect(l, &mut logo).is_ok());
+            if high && found && logo.right > right - w && logo.left < screen.right && logo.top < screen.top + 3 * h {
+                right = logo.left - gap / 2;
+            }
             let at = POINT {
-                x: screen.right - w - side,
+                x: right - w,
                 y: match (top, high) {
                     (true, true) => screen.top,
                     (true, false) => screen.top + gap,
