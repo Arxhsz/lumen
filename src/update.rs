@@ -162,6 +162,7 @@ pub fn check() {
         _ => return,
     };
     let automatic = || crate::config::load().is_ok_and(|s| s.auto_update);
+    tell(&version, automatic());
     if automatic() {
         while !idle() {
             std::thread::sleep(Duration::from_secs(60));
@@ -172,12 +173,16 @@ pub fn check() {
         if let Err(error) = install(&version, false) {
             crate::log(&format!("update: {}", error.message()));
         }
-        return;
     }
+}
+
+/// A notice for each new version, the first time it is seen.
+fn tell(version: &str, installs_itself: bool) {
     let Ok(file) = note_file() else { return };
     if std::fs::read_to_string(&file).is_ok_and(|t| t.lines().nth(1) != Some("told")) {
         let _ = std::fs::write(&file, format!("{version}\ntold"));
-        if let Ok(notice) = crate::hud::notice(&format!("Update {version} is ready"), "Click to see it") {
+        let detail = if installs_itself { "It installs when you are away" } else { "Click to see it" };
+        if let Ok(notice) = crate::hud::notice(&format!("Update {version} is ready"), detail) {
             notice.linger(Duration::from_secs(8));
         }
     }

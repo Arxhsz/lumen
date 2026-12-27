@@ -3,6 +3,8 @@
 //! the folder is away it stays here and is tried again until it gets there.
 use crate::config::data_folder;
 use std::path::{Component, Path, PathBuf};
+use windows::core::{w, HSTRING};
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
 /// Where finished files wait to be moved. Beside each is a `.to` file saying
 /// where it belongs.
@@ -24,11 +26,39 @@ pub fn elsewhere(folder: &str) -> bool {
 
 /// The path to write to for a file that should end up at `target`.
 pub fn begin(target: &str) -> String {
-    let local = waiting().filter(|_| elsewhere(target)).and_then(|folder| {
+    let local = waiting().filter(|_| elsewhere(target) && roomy()).and_then(|folder| {
         std::fs::create_dir_all(&folder).ok()?;
         Some(folder.join(Path::new(target).file_name()?).to_string_lossy().into_owned())
     });
-    local.unwrap_or_else(|| target.to_string())
+    local.unwrap_or_else(|| {
+        let _ = Path::new(target).parent().map(std::fs::create_dir_all);
+        target.to_string()
+    })
+}
+
+/// At least this much free beside Lumen's own data.
+const SPARE: u64 = 10 * 1024 * 1024 * 1024;
+
+fn roomy() -> bool {
+    let Ok(here) = data_folder() else { return false };
+    let mut free = 0u64;
+    let asked = unsafe { GetDiskFreeSpaceExW(&HSTRING::from(here.as_path()), Some(&mut free), None, None) };
+    asked.is_err() || free >= SPARE
+}
+
+/// True if a file of this name is already waiting to be moved.
+pub fn queued(target: &str) -> bool {
+    waiting().zip(Path::new(target).file_name()).is_some_and(|(folder, name)| folder.join(name).exists())
+}
+
+/// One process moves files at a time.
+fn turn() -> crate::Single {
+    loop {
+        if let Some(only) = crate::Single::new(w!("LumenMoving")) {
+            return only;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 /// Moves a finished file to where it belongs. Returns where it is now: the
@@ -37,6 +67,7 @@ pub fn finish(written: &str, target: &str) -> String {
     if written == target {
         return target.to_string();
     }
+    let _turn = turn();
     // Noted first, so it is tried again even if the PC is switched off mid-copy.
     let _ = std::fs::write(format!("{written}.to"), target);
     deliver(written, target).unwrap_or_else(|why| {
@@ -75,7 +106,7 @@ fn deliver(written: &str, target: &str) -> std::io::Result<String> {
 /// Tries again for everything still waiting. Cheap when nothing is.
 pub fn retry() {
     let Some(entries) = waiting().and_then(|f| std::fs::read_dir(f).ok()) else { return };
-    let Some(_only) = crate::Single::new(windows::core::w!("LumenMoving")) else { return };
+    let Some(_only) = crate::Single::new(w!("LumenMoving")) else { return };
     for note in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "to")) {
         let written = note.with_extension("").to_string_lossy().into_owned();
         match std::fs::read_to_string(&note) {

@@ -235,6 +235,9 @@ struct State {
     settings: config::Settings,
     items: Vec<Item>,
     thumbs: HashMap<String, Option<Thumb>>,
+    retried: Instant,       // when failed previews were last dropped
+    previews: Previews,     // where pictures are made
+    making: Option<String>, // the one being made
     scroll: f32,
     target: f32,
     marker: f32, // where the sidebar highlight is, sliding towards the page
@@ -382,6 +385,26 @@ fn small_picture(shot: &crate::image::Shot, wide: u32) -> (u32, u32, Vec<u8>) {
         }
     }
     (width as u32, height as u32, pixels)
+}
+
+/// Paths to picture go in, pictures come out.
+type Previews = (Sender<String>, Receiver<(String, Option<Thumb>)>);
+
+fn previewer() -> Previews {
+    let (ask, wanted) = std::sync::mpsc::channel::<String>();
+    let (done, made) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        for path in wanted {
+            let thumb = thumbnail(&path);
+            if done.send((path, thumb)).is_err() {
+                break;
+            }
+        }
+    });
+    (ask, made)
 }
 
 /// The picture for a file in the list. Explorer's, or else for a video one of
@@ -1333,12 +1356,27 @@ impl State {
                 moving = true;
             }
         }
-        // One missing picture per step, so scrolling never stalls.
-        let missing = self.visible().map(|(i, _)| self.items[i].path.clone()).find(|p| !self.thumbs.contains_key(p));
-        if let Some(path) = missing {
-            let thumb = thumbnail(&path);
+        if self.retried.elapsed().as_secs() >= 15 {
+            self.retried = Instant::now();
+            self.thumbs.retain(|_, thumb| thumb.is_some());
+        }
+        // One picture at a time, made on another thread: a big video on a slow
+        // drive must not hold up the window.
+        let mut arrived = false;
+        while let Ok((path, thumb)) = self.previews.1.try_recv() {
+            self.making = None;
             self.thumbs.insert(path, thumb);
-            moving = true;
+            arrived = true;
+        }
+        if self.making.is_none() {
+            let missing = self.visible().map(|(i, _)| self.items[i].path.clone()).find(|p| !self.thumbs.contains_key(p));
+            if let Some(path) = missing {
+                let _ = self.previews.0.send(path.clone());
+                self.making = Some(path);
+            }
+        }
+        moving |= self.making.is_some() || arrived;
+        if arrived {
             // Pictures far off screen are let go, so thousands of files cost no more than a few.
             if self.thumbs.len() > 60 {
                 let first = self.visible().next().map_or(0, |v| v.0);
@@ -1604,7 +1642,7 @@ impl State {
             };
             if self.selecting {
                 let n = self.chosen.len();
-                let label = if self.sure.is_some() { format!("Confirm: delete {n}") } else { format!("Delete {n}") };
+                let label = if self.sure.is_some() { format!("Delete {n}? Yes") } else { format!("Delete {n}") };
                 button(WIDTH - 160.0, 140.0, &label, Action::DeleteSelected, self.sure.is_some())?;
                 button(WIDTH - 252.0, 84.0, "Select all", Action::SelectAll, false)?;
                 button(WIDTH - 328.0, 68.0, "Cancel", Action::Select, false)?;
@@ -2781,6 +2819,9 @@ pub fn show(page: Option<usize>) -> Result<()> {
             settings: config::load()?,
             items: Vec::new(),
             thumbs: HashMap::new(),
+            retried: Instant::now(),
+            previews: previewer(),
+            making: None,
             scroll: 0.0,
             target: 0.0,
             marker: 0.0,

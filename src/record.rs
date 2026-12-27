@@ -48,7 +48,9 @@ pub fn stop_running() -> bool {
 pub fn new_path(videos: &str, kind: &str) -> Result<String> {
     let t = unsafe { GetLocalTime() };
     let folder = format!("{videos}\\{:04}-{:02}", t.wYear, t.wMonth);
-    if std::fs::create_dir_all(&folder).is_err() && !crate::store::elsewhere(&folder) {
+    // Not asked of another drive or a NAS: one that is off would hold up the save.
+    let away = crate::store::elsewhere(&folder);
+    if !away && std::fs::create_dir_all(&folder).is_err() {
         return Err(windows::core::Error::from(E_FAIL));
     }
     // Names that read as what they are.
@@ -62,7 +64,7 @@ pub fn new_path(videos: &str, kind: &str) -> Result<String> {
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
     // Two in the same second must not write over each other.
-    let taken = |path: &String| std::path::Path::new(path).exists();
+    let taken = |path: &String| if away { crate::store::queued(path) } else { std::path::Path::new(path).exists() };
     Ok((1..)
         .map(|n| if n == 1 { format!("{name}.mp4") } else { format!("{name} ({n}).mp4") })
         .find(|path| !taken(path))
