@@ -32,6 +32,7 @@ mod toast;
 mod tray;
 mod trim;
 mod update;
+mod wipe;
 mod window;
 
 use std::process::Command;

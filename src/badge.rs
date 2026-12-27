@@ -68,6 +68,7 @@ fn run() -> Result<()> {
         let side = (SIZE * scale) as i32;
         let mut work = RECT::default();
         crate::hud::corner(&mut work)?;
+        let edge = ((SIZE - LOGO) / 2.0 * scale) as i32 - (2.0 * scale) as i32;
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
@@ -81,8 +82,8 @@ fn run() -> Result<()> {
         let window = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             class.lpszClassName, w!("Lumen clipping"), WS_POPUP,
-            // Below where a full screen window has its close button.
-            work.right - side - 16, work.top + (48.0 * scale) as i32, side, side, None, None, Some(instance), None,
+            // The logo itself sits in the very corner; its clear margin hangs off the screen.
+            work.right - side + edge, work.top - edge, side, side, None, None, Some(instance), None,
         )?;
         let painter = Painter::new(true)?;
         let mut dib = Dib::new(side, side)?;
@@ -97,6 +98,7 @@ fn run() -> Result<()> {
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             if message.message == WM_TIMER {
+                crate::hud::raise(window);
                 if crate::record::running() != hidden {
                     hidden = !hidden;
                     let _ = ShowWindow(window, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });

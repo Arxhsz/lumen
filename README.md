@@ -100,6 +100,15 @@ You can also set a key that opens your clips, under *Settings > Clipping*.
 
 The installer offers Install, Update or Reinstall, a start-at-sign-in switch, and Uninstall, which puts the Snipping Tool key back.
 
+## Starting over
+
+Under *Settings, Storage*:
+
+- **Factory reset:** settings go back to new and clips are removed. Screenshots and videos stay.
+- **Wipe all media:** removes every screenshot, video and clip. Settings stay.
+
+Both ask first, and files go to the Recycle Bin.
+
 ## Updates
 
 The version is shown beside the name in the app. Lumen checks the GitHub releases when it starts and twice a day, and asks before updating. **Automatic updates** (Settings, More) installs a new version by itself while you are away from the PC. The download is checked against the SHA-256 published with the release.

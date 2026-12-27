@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, Tr
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WIDTH: f32 = 560.0;
-const HEIGHT: f32 = 492.0;
+const HEIGHT: f32 = 508.0;
 const CLOSE: usize = 7;
 const DELETE: usize = 8;
 const SOUND: usize = 9; // opens the sound list; its entries follow
@@ -473,7 +473,7 @@ impl Trim {
             let text = self.tip(i);
             let width = text.chars().count() as f32 * 6.4 + 18.0;
             let x = ((button.left + button.right - width) / 2.0).clamp(4.0, WIDTH - width - 4.0);
-            let at = r(x, button.bottom + 3.0, width, 18.0);
+            let at = r(x, button.bottom + 7.0, width, 20.0);
             painter.fill(at, 6.0 * s, 0x2A2A2A, 1.0)?;
             painter.text(&text, at, &painter.font(10.5 * s, false)?, true, 0xFFFFFF, 1.0)?;
         }

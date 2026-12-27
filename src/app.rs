@@ -2,13 +2,14 @@
 use crate::clip;
 use crate::player::{Viewer, SECOND};
 use crate::search;
+use crate::wipe::{self, Wipe};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use crate::field::Field;
 use crate::draw::{rect, Dib, Painter};
 use crate::{config, hud, setup};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -26,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WIDTH: f32 = 920.0;
 const HEIGHT: f32 = 685.0;
+const RED: u32 = 0xD93A40; // only for what erases
 const SIDE: f32 = 196.0; // where the content starts
 const TOP: f32 = 116.0; // where the scrolling part starts
 const INNER: f32 = WIDTH - SIDE - 20.0;
@@ -220,6 +222,9 @@ enum Action {
     AutoUpdate,
     UpdateNow,
     UpdateLater,
+    AskWipe(Wipe), // the two buttons that erase, which ask first
+    ConfirmWipe,
+    CancelWipe,
 }
 
 struct State {
@@ -275,6 +280,7 @@ struct State {
     account: Option<crate::share::Account>,
     update: Option<String>, // a newer version that is out
     offer: bool,            // asking whether to install it
+    wiping: Option<wipe::Plan>, // asking before erasing
     looking: Option<std::sync::mpsc::Receiver<std::result::Result<Option<String>, ()>>>,
     looked: &'static str, // what pressing Check found
     signing: Option<Receiver<crate::share::Account>>,
@@ -465,7 +471,7 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::Tab(1) => "Clip settings",
         Action::Tab(2) => "Search, sounds and sharing",
         Action::Tab(3) => "Links you have made",
-        Action::Tab(_) => "Resolution of videos, clips and screenshots",
+        Action::Tab(_) => "Sizes, reset and wiping",
         Action::Size(..) => "Lower makes smaller files",
         Action::CancelEdit | Action::CancelBind => "Cancel",
         Action::SaveNickname => "A name shown only in Lumen",
@@ -487,7 +493,7 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::ClearLinks => "Forget this list",
         Action::CheckUpdate => "Asks GitHub for a newer version",
         Action::AutoUpdate => "Installs new versions while you are away",
-        Action::UpdateNow | Action::UpdateLater => return None,
+        Action::UpdateNow | Action::UpdateLater | Action::AskWipe(_) | Action::ConfirmWipe | Action::CancelWipe => return None,
         Action::Link(_) => "Show the file",
         // The sidebar, cards, timeline and search box explain themselves.
         Action::Page(_) | Action::Open(_) | Action::Seek | Action::Search | Action::NameField => return None,
@@ -538,6 +544,18 @@ pub fn recycle(window: HWND, paths: &[String]) -> bool {
         ..Default::default()
     };
     unsafe { SHFileOperationW(&mut operation) == 0 && !operation.fAnyOperationsAborted.as_bool() }
+}
+
+/// The paths of the files Lumen would list from `folder`.
+pub fn files_in(folder: &str, extension: &str) -> Vec<String> {
+    find(folder, extension).into_iter().map(|item| item.path).collect()
+}
+
+/// Drops the nicknames of files that are gone.
+pub fn forget_names(gone: &[String]) {
+    let mut all = names();
+    all.retain(|path, _| !gone.contains(path));
+    save_names(&all);
 }
 
 fn starts_at_sign_in() -> bool {
@@ -636,6 +654,12 @@ impl State {
 
     fn tab_area(i: usize) -> D2D_RECT_F {
         rect(WIDTH - 20.0 - 5.0 * 84.0 + i as f32 * 84.0, 60.0, 84.0, 30.0)
+    }
+
+    /// Left of the tabs, clear of their track.
+    fn clear_links() -> D2D_RECT_F {
+        let first = Self::tab_area(0);
+        rect(first.left - 110.0, first.top, 96.0, 30.0)
     }
 
     /// Left of the share button, on videos and clips.
@@ -1039,6 +1063,15 @@ impl State {
         if self.splash.is_some() {
             return vec![(Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0))];
         }
+        if self.wiping.is_some() {
+            let [_, cancel, confirm] = Self::offering();
+            return vec![
+                (Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0)),
+                (Action::Minimise, rect(WIDTH - 92.0, 0.0, 46.0, 40.0)),
+                (Action::CancelWipe, cancel),
+                (Action::ConfirmWipe, confirm),
+            ];
+        }
         if self.offer {
             let [_, later, now] = Self::offering();
             return vec![
@@ -1090,11 +1123,14 @@ impl State {
         } else if self.tab == 3 {
             areas.extend((0..self.links.len().min(9)).map(|i| (Action::Link(i), rect(SIDE, row_at(i), INNER, ROW_HEIGHT))));
             if !self.links.is_empty() {
-                areas.push((Action::ClearLinks, rect(SIDE + 190.0, 60.0, 110.0, 30.0)));
+                areas.push((Action::ClearLinks, Self::clear_links()));
             }
         } else if self.tab == 4 {
             for line in 0..3 {
                 areas.extend(config::SIZES.iter().zip(Self::segments(line, 4)).map(|(&v, a)| (Action::Size(line, v), a)));
+            }
+            for (line, what) in [(3, Wipe::Reset), (4, Wipe::Media)] {
+                areas.push((Action::AskWipe(what), rect(WIDTH - 132.0, row_at(line) + 10.0, 94.0, 32.0)));
             }
         } else if self.tab == 2 {
             areas.push((Action::SearchOn, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
@@ -1575,7 +1611,8 @@ impl State {
                 if self.links.is_empty() {
                     painter.text("No links yet. Press the share button on a file.", r(SIDE, 280.0, INNER, 30.0), &painter.font(14.0 * s, false)?, true, WHITE, 0.55 * shown)?;
                 } else {
-                    let b = r(SIDE + 190.0, 60.0, 110.0, 30.0);
+                    let a = Self::clear_links();
+                    let b = r(a.left, a.top, a.right - a.left, a.bottom - a.top);
                     painter.fill(b, 15.0 * s, WHITE, (0.08 + 0.1 * glow(Action::ClearLinks)) * shown)?;
                     painter.text("Clear list", b, &body, true, WHITE, shown)?;
                 }
@@ -1586,6 +1623,13 @@ impl State {
                 for line in 0..3 {
                     let labels = config::SIZES.map(|v| if v == 0 { "Full".into() } else { format!("{v}p") });
                     slider(line, &labels, &config::SIZES.map(|v| Action::Size(line, v)), self.anim[17 + line])?;
+                }
+                row(3, "Factory reset", "Settings as new, and clips removed. Screenshots and videos stay")?;
+                row(4, "Wipe all media", "Every screenshot, video and clip. Settings stay")?;
+                for (line, label, what) in [(3, "Reset", Wipe::Reset), (4, "Wipe", Wipe::Media)] {
+                    let b = r(WIDTH - 132.0, row_at(line) + 10.0 + rise, 94.0, 32.0);
+                    painter.fill(b, 16.0 * s, RED, (0.85 + 0.15 * glow(Action::AskWipe(what))) * shown)?;
+                    painter.text(label, b, &body, true, WHITE, shown)?;
                 }
             } else if self.tab == 2 {
                 row(0, "Search inside screenshots", "Finds the words in them. Stays on this PC")?;
@@ -1776,6 +1820,36 @@ impl State {
             }
         }
 
+        if let Some(plan) = &self.wiping {
+            let [card, cancel, confirm] = Self::offering();
+            painter.fill(r(0.0, 40.0, WIDTH, HEIGHT - 40.0), 0.0, 0x000000, 0.62)?;
+            painter.fill(at(rect(card.left - 1.0, card.top - 1.0, card.right - card.left + 2.0, card.bottom - card.top + 2.0)), 17.0 * s, WHITE, 0.12)?;
+            painter.fill(at(card), 16.0 * s, 0x141414, 1.0)?;
+            let count = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+            let (title, about, kept, word) = match plan.wipe {
+                Wipe::Reset => (
+                    "Factory reset?",
+                    format!("Settings go back to new. {} to the Recycle Bin.", count(plan.clips.len(), "clip")),
+                    "Clipping turns off. Screenshots and videos stay.",
+                    "Reset",
+                ),
+                Wipe::Media => (
+                    "Wipe all media?",
+                    format!("{}, {} and {}", count(plan.shots.len(), "screenshot"), count(plan.videos.len(), "video"), count(plan.clips.len(), "clip")),
+                    "To the Recycle Bin, even pictures other apps saved there.",
+                    "Wipe all",
+                ),
+            };
+            painter.text(title, r(card.left + 24.0, card.top + 20.0, 300.0, 24.0), &painter.font(16.0 * s, true)?, false, WHITE, 1.0)?;
+            painter.text(&about, r(card.left + 24.0, card.top + 52.0, 400.0, 20.0), &body, false, WHITE, 0.8)?;
+            painter.text(kept, r(card.left + 24.0, card.top + 74.0, 400.0, 20.0), &small, false, WHITE, 0.5)?;
+            for (b, label, action, solid) in [(cancel, "Cancel", Action::CancelWipe, true), (confirm, word, Action::ConfirmWipe, false)] {
+                let (colour, alpha) = if solid { (WHITE, 1.0 - 0.14 * glow(action)) } else { (RED, 0.85 + 0.15 * glow(action)) };
+                painter.fill(at(b), 18.0 * s, colour, alpha)?;
+                painter.text(label, at(b), &body, true, if solid { 0x000000 } else { WHITE }, 1.0)?;
+            }
+        }
+
         // The name of the button under the mouse, once it has rested there.
         let named = self.hover.filter(|_| self.hovered.elapsed().as_secs_f32() > 0.45 && self.armed.is_none());
         let named = named.and_then(|a| Some((tip(a, self.page, self.selecting)?, self.areas().into_iter().find(|x| x.0 == a)?.1)));
@@ -1799,7 +1873,7 @@ impl State {
         if self.page == 3 {
             let first = Self::tab_area(0);
             painter.fill(r(first.left - 2.0, 58.0, 424.0, 34.0), 17.0 * s, WHITE, 0.07)?;
-            for (i, label) in ["General", "Clipping", "More", "Links", "Size"].iter().enumerate() {
+            for (i, label) in ["General", "Clipping", "More", "Links", "Storage"].iter().enumerate() {
                 let a = Self::tab_area(i);
                 let on = self.tab == i;
                 if on {
@@ -1865,6 +1939,18 @@ impl State {
             self.sure = None;
         }
         match action {
+            Action::AskWipe(what) => {
+                if crate::update::busy() {
+                    if let Ok(notice) = hud::notice("Not just now", "Finish recording, sharing or editing first") {
+                        notice.linger(Duration::from_secs(4));
+                    }
+                } else {
+                    self.wiping = Some(wipe::plan(&self.settings, what));
+                }
+            }
+            Action::CancelWipe => self.wiping = None,
+            // Carried out by the caller, which holds no state while files go.
+            Action::ConfirmWipe => {}
             Action::Share(i) => {
                 if let (Some(item), Ok(exe)) = (self.items.get(i), std::env::current_exe()) {
                     let _ = std::process::Command::new(exe).arg("--share").arg(&item.path).spawn();
@@ -2141,7 +2227,7 @@ impl State {
             self.bubble.held = Some(Held { from: (x, y), grip, moved: false, at: Instant::now() });
             return true;
         }
-        if self.splash.is_some() || self.offer || self.editing.is_some() || self.page >= 3 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
+        if self.splash.is_some() || self.offer || self.wiping.is_some() || self.editing.is_some() || self.page >= 3 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
             return false;
         }
         let at = (x, y + self.scroll);
@@ -2212,6 +2298,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     let mut fill = None; // into or out of full screen
     let mut browse = None;
     let mut remove = None;
+    let mut erase = None;
     let handled = STATE.with(|cell| {
         let mut borrow = cell.try_borrow_mut().ok()?;
         let state = borrow.as_mut()?;
@@ -2348,6 +2435,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     } else if action == Action::DeleteSelected && state.sure.is_some() {
                         remove = Some(state.chosen.iter().cloned().collect::<Vec<_>>());
                         state.sure = None;
+                    } else if action == Action::ConfirmWipe {
+                        erase = state.wiping.take().filter(|_| !crate::update::busy());
                     } else if matches!(action, Action::ChangeVideos | Action::ChangePictures) {
                         browse = Some(action);
                     } else if action == Action::FullScreen {
@@ -2362,6 +2451,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     redraw(window);
                 }
             }
+            // While asking about a wipe, Esc cancels and other keys do nothing.
+            WM_KEYDOWN if state.wiping.is_some() => {
+                if wparam.0 == VK_ESCAPE.0 as usize {
+                    state.wiping = None;
+                    redraw(window);
+                }
+            }
+            WM_CHAR if state.wiping.is_some() => {}
             WM_CHAR if state.typing && state.editing.is_none() => {
                 state.sync_search();
                 if wparam.0 == 13 {
@@ -2469,6 +2566,33 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     });
     // Deleting and the folder dialog can run their own message loops, so the
     // state must be free while they do.
+    if let Some(plan) = erase {
+        let done = wipe::run(window, &plan);
+        STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.thumbs.clear();
+                state.lengths.clear();
+                state.index.clear();
+                state.sights.clear();
+                state.links.clear();
+                (state.selecting, state.hover) = (false, None);
+                state.chosen.clear();
+                state.reload(); // picks up reset settings too
+            }
+        });
+        if done {
+            crate::chime::play(crate::chime::Chime::Delete);
+        }
+        let (title, detail) = match (done, plan.wipe) {
+            (true, Wipe::Reset) => ("Lumen is reset", "Removed clips are in the Recycle Bin"),
+            (true, Wipe::Media) => ("All media wiped", "It is in the Recycle Bin"),
+            (false, _) => ("Not everything was removed", "A file may be open in another app"),
+        };
+        if let Ok(notice) = hud::notice(title, detail) {
+            notice.linger(Duration::from_secs(4));
+        }
+        redraw(window);
+    }
     if let Some(paths) = remove {
         if recycle(window, &paths) {
             crate::chime::play(crate::chime::Chime::Delete);
@@ -2643,6 +2767,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             account: None,
             update: crate::update::waiting(),
             offer: crate::update::waiting().is_some(),
+            wiping: None,
             looking: None,
             looked: "",
             signing: None,

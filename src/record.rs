@@ -438,6 +438,7 @@ fn badge(class: PCWSTR, x: i32, y: i32, width: i32, height: i32) -> Result<HWND>
 }
 
 fn draw_badge(window: HWND, painter: &Painter, dib: &Dib, seconds: f32, scale: f32) -> Result<()> {
+    crate::hud::raise(window);
     painter.begin(dib, &dib.bounds())?;
     let all = rect(0.0, 0.0, dib.width as f32, dib.height as f32);
     painter.fill(all, 0.0, 0x121212, 1.0)?;

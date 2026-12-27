@@ -151,6 +151,13 @@ pub fn load() -> Result<Settings> {
     Ok(settings)
 }
 
+/// Every setting back to how it started.
+pub fn reset() {
+    if let Ok(path) = file() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 impl Settings {
     pub fn save(&self) -> Result<()> {
         let on = |flag: bool| if flag { "on" } else { "off" };

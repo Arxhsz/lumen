@@ -110,11 +110,12 @@ fn exists(name: PCWSTR) -> bool {
 fn idle() -> bool {
     let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     let away = unsafe { GetLastInputInfo(&mut last).as_bool() && GetTickCount().wrapping_sub(last.dwTime) >= 300_000 };
-    away && !crate::record::running()
-        && !crate::trim::is_open()
-        && !exists(w!("LumenVideoEdit"))
-        && !exists(w!("LumenSharing"))
-        && !crate::quiet::gaming()
+    away && !busy() && !crate::quiet::gaming()
+}
+
+/// Recording, sharing, or a clip or video being edited.
+pub fn busy() -> bool {
+    crate::record::running() || crate::trim::is_open() || exists(w!("LumenVideoEdit")) || exists(w!("LumenSharing"))
 }
 
 /// Downloads and starts the installer, which closes this Lumen, puts the new

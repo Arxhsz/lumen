@@ -26,23 +26,49 @@ fn TITLES() -> [PCWSTR; 4] {
     [w!("Lumen shot"), w!("Lumen saved"), w!("Lumen notice"), w!("Lumen pill")]
 }
 
-/// Where a showing pop-up should rest: just above the nearest one under it, or
-/// at the bottom once nothing is.
-fn resting(me: HWND, screen: RECT, y: i32, h: i32, gap: i32) -> i32 {
-    let mut rest = screen.bottom - h - gap;
+/// A game or a video fills the screen, so pop-ups go to the very top of it.
+fn filled(screen: RECT) -> bool {
+    if crate::quiet::gaming() {
+        return true;
+    }
+    unsafe {
+        let front = GetForegroundWindow();
+        let mut class = [0u16; 32];
+        let length = GetClassNameW(front, &mut class) as usize;
+        let desktop = ["Progman", "WorkerW"].contains(&String::from_utf16_lossy(&class[..length]).as_str());
+        // A title bar means an ordinary window, however large.
+        let titled = GetWindowLongW(front, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
+        let mut at = RECT::default();
+        !front.is_invalid() && !desktop && !titled && GetWindowRect(front, &mut at).is_ok()
+            && at.left <= screen.left && at.top <= screen.top && at.right >= screen.right && at.bottom >= screen.bottom
+    }
+}
+
+/// Keeps a pop-up above everything, including windows that also ask to be on top.
+pub fn raise(window: HWND) {
+    unsafe {
+        let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// Where a showing pop-up should rest: next to the nearest one between it and
+/// the edge it stacks from, or at that edge once nothing is.
+fn resting(me: HWND, screen: RECT, y: i32, h: i32, gap: i32, high: bool) -> i32 {
+    let mut rest = if high { screen.top } else { screen.bottom - h - gap };
     for title in TITLES() {
         let mut after = None;
         while let Ok(window) = unsafe { FindWindowExW(None, after, w!("STATIC"), title) } {
             after = Some(window);
             let mut other = RECT::default();
             let showing = window != me && unsafe { IsWindowVisible(window).as_bool() && GetWindowRect(window, &mut other).is_ok() };
-            let under = other.top > y || (other.top == y && window.0 as usize > me.0 as usize);
-            if showing && under && other.right > screen.left && other.left < screen.right && other.bottom <= screen.bottom {
-                rest = rest.min(other.top - h - gap / 2);
+            let past = if high { other.top < y } else { other.top > y };
+            let ahead = past || (other.top == y && window.0 as usize > me.0 as usize);
+            if showing && ahead && other.right > screen.left && other.left < screen.right && other.bottom <= screen.bottom {
+                rest = if high { rest.max(other.bottom + gap / 2) } else { rest.min(other.top - h - gap / 2) };
             }
         }
     }
-    rest.max(screen.top)
+    rest.clamp(screen.top, (screen.bottom - h).max(screen.top))
 }
 
 /// Where cards go: the main screen's free area. Tests can send them to another
@@ -74,8 +100,8 @@ fn open_lumen(page: usize) {
 
 /// Where the next pop-up of height `h` goes: at the bottom of `screen`, or just
 /// above the ones already showing there (they may belong to other processes).
-pub fn free_spot(screen: RECT, h: i32, gap: i32) -> i32 {
-    let mut y = screen.bottom - h - gap;
+pub fn free_spot(screen: RECT, h: i32, gap: i32, high: bool) -> i32 {
+    let mut y = if high { screen.top } else { screen.bottom - h - gap };
     for title in TITLES() {
         let mut after = None;
         while let Ok(window) = unsafe { FindWindowExW(None, after, w!("STATIC"), title) } {
@@ -83,11 +109,11 @@ pub fn free_spot(screen: RECT, h: i32, gap: i32) -> i32 {
             let mut other = RECT::default();
             let showing = unsafe { IsWindowVisible(window).as_bool() && GetWindowRect(window, &mut other).is_ok() };
             if showing && other.right > screen.left && other.left < screen.right && other.bottom <= screen.bottom {
-                y = y.min(other.top - h - gap / 2);
+                y = if high { y.max(other.bottom + gap / 2) } else { y.min(other.top - h - gap / 2) };
             }
         }
     }
-    y.max(screen.top)
+    y.clamp(screen.top, (screen.bottom - h).max(screen.top))
 }
 
 pub struct Card {
@@ -96,6 +122,7 @@ pub struct Card {
     pub painter: Painter,
     at: Cell<POINT>,
     screen: RECT,
+    high: bool, // stacked from the top, over a game
     stacks: bool, // falls into place when the one under it goes
     pub scale: f32,
 }
@@ -108,7 +135,7 @@ impl Card {
         }
         let mut at = self.at.get();
         let gap = (16.0 * self.scale) as i32;
-        let rest = resting(self.window, self.screen, at.y, self.dib.height, gap);
+        let rest = resting(self.window, self.screen, at.y, self.dib.height, gap, self.high);
         if rest == at.y {
             return false;
         }
@@ -143,6 +170,7 @@ impl Card {
             }
             // Repaint when the mouse moves over it, and while the logo glints.
             let now = hover.then_some((x as i32, y as i32));
+            raise(self.window);
             let glinting = started.elapsed() < Duration::from_millis(1000);
             let repaint = now != last || glinting;
             if repaint {
@@ -191,9 +219,16 @@ impl Card {
             let scale = GetDpiForSystem() as f32 / 96.0;
             let (w, h) = ((width * scale) as i32, (height * scale) as i32);
             let gap = (16.0 * scale) as i32;
+            let high = filled(screen);
+            // At the top, leave the corner to the clipping logo.
+            let side = if high && crate::clip::is_running() { (44.0 * scale) as i32 } else { gap };
             let at = POINT {
-                x: screen.right - w - gap,
-                y: if top { screen.top + gap } else { free_spot(screen, h, gap) },
+                x: screen.right - w - side,
+                y: match (top, high) {
+                    (true, true) => screen.top,
+                    (true, false) => screen.top + gap,
+                    _ => free_spot(screen, h, gap, high),
+                },
             };
             let window = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | style,
@@ -201,7 +236,7 @@ impl Card {
                 at.x, at.y, w, h, None, None, None, None,
             )?;
             let stacks = !top;
-            Ok(Card { window, dib: Dib::new(w, h)?, painter: Painter::new(true)?, at: Cell::new(at), screen, stacks, scale })
+            Ok(Card { window, dib: Dib::new(w, h)?, painter: Painter::new(true)?, at: Cell::new(at), screen, stacks, high, scale })
         }
     }
 
@@ -209,7 +244,9 @@ impl Card {
     fn present(&self, shown: f32, slide: f32) -> Result<()> {
         let ease = 1.0 - (1.0 - shown.clamp(0.0, 1.0)).powi(3);
         let rest = self.at.get();
-        let at = POINT { x: rest.x, y: rest.y + ((1.0 - ease) * slide * self.scale) as i32 };
+        // Cards at the top come down into place, the others rise.
+        let from = if self.high { -slide } else { slide };
+        let at = POINT { x: rest.x, y: rest.y + ((1.0 - ease) * from * self.scale) as i32 };
         let size = SIZE { cx: self.dib.width, cy: self.dib.height };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -224,6 +261,7 @@ impl Card {
             )?;
             let _ = ShowWindow(self.window, SW_SHOWNOACTIVATE);
         }
+        raise(self.window);
         Ok(())
     }
 }

@@ -127,9 +127,9 @@ pub fn stop() {
 }
 
 pub fn words_file() -> Result<std::path::PathBuf> {
-    let path = crate::setup::install_folder()?.join("words.txt");
+    let path = config::data_folder()?.join("words.txt");
     if !path.exists() {
-        let _ = std::fs::create_dir_all(crate::setup::install_folder()?);
+        let _ = std::fs::create_dir_all(config::data_folder()?);
         let _ = std::fs::write(&path, WORDS);
     }
     Ok(path)
@@ -767,7 +767,7 @@ fn sweep(folder: &std::path::Path) {
 
 /// Where a clip waits while its length is being picked.
 pub fn pending() -> Result<String> {
-    Ok(crate::setup::install_folder()?.join("pending").to_string_lossy().into_owned())
+    Ok(config::data_folder()?.join("pending").to_string_lossy().into_owned())
 }
 
 /// Joins finished pieces into one MP4 without encoding the picture again.
