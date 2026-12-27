@@ -1,4 +1,5 @@
 //! Freezes the screen and lets the user drag a box with a moving glow.
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use crate::draw::{rect, Dib, Painter};
 use crate::image::Shot;
 use std::cell::RefCell;
@@ -25,6 +26,7 @@ struct State {
     scale: f32,
     label: &'static str,
     done: bool,
+    over: bool, // the mouse is on the cross
 }
 
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
@@ -57,12 +59,32 @@ impl State {
         }
     }
 
+    /// The pill at the top, and the cross in it, in the overlay's pixels.
+    fn hint_areas(&self) -> (D2D_RECT_F, D2D_RECT_F) {
+        let s = self.scale;
+        let pill = rect(self.hint.0 - 170.0 * s, self.hint.1, 340.0 * s, 48.0 * s);
+        let cross = rect(pill.right - 42.0 * s, pill.top + 7.0 * s, 34.0 * s, 34.0 * s);
+        (pill, cross)
+    }
+
+    fn over_cross(&self, at: POINT) -> bool {
+        let a = self.hint_areas().1;
+        let (x, y) = (at.x as f32, at.y as f32);
+        x >= a.left && x < a.right && y >= a.top && y < a.bottom
+    }
+
     fn draw_hint(&self) -> Result<()> {
         let s = self.scale;
-        let area = rect(self.hint.0 - 140.0 * s, self.hint.1, 280.0 * s, 38.0 * s);
-        self.painter.fill(area, 19.0 * s, 0x101014, 0.92)?;
-        let font = self.painter.font(14.0 * s, false)?;
-        self.painter.text(self.label, area, &font, true, 0xFFFFFF, 1.0)
+        let (pill, cross) = self.hint_areas();
+        let (what, how) = self.label.split_once("   ").unwrap_or((self.label, ""));
+        self.painter.fill(pill, 24.0 * s, 0x0C0C0C, 0.96)?;
+        self.painter.logo(pill.left + 18.0 * s, pill.top + 14.0 * s, 20.0 * s)?;
+        let title = D2D_RECT_F { left: pill.left + 48.0 * s, top: pill.top + 5.0 * s, right: cross.left, bottom: pill.top + 26.0 * s };
+        self.painter.text(what, title, &self.painter.font(13.5 * s, true)?, false, 0xFFFFFF, 1.0)?;
+        let under = D2D_RECT_F { top: pill.top + 25.0 * s, bottom: pill.top + 43.0 * s, ..title };
+        self.painter.text(how, under, &self.painter.font(11.0 * s, false)?, false, 0xFFFFFF, 0.6)?;
+        self.painter.fill(cross, 17.0 * s, 0xFFFFFF, if self.over { 0.24 } else { 0.1 })?;
+        self.painter.text("\u{E8BB}", cross, &self.painter.icons(10.0 * s)?, true, 0xFFFFFF, 1.0)
     }
 
     /// Radiant white light spilling out of the box. Every pixel gets the light it
@@ -178,6 +200,23 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let _ = EndPaint(window, &paint);
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
+            WM_LBUTTONDOWN if state.over_cross(point(lparam)) => {
+                state.selection = RECT::default();
+                state.done = true;
+            }
+            WM_MOUSEMOVE if state.start.is_none() => {
+                let over = state.over_cross(point(lparam));
+                if over != state.over {
+                    state.over = over;
+                    let _ = InvalidateRect(Some(window), None, false);
+                }
+                // An arrow on the cross, crosshairs everywhere else.
+                let _ = SetCursor(LoadCursorW(None, if over { IDC_ARROW } else { IDC_CROSS }).ok());
+            }
+            WM_SETCURSOR if state.over => {
+                let _ = SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+                return Some(LRESULT(1));
+            }
             WM_LBUTTONDOWN => {
                 state.start = Some(point(lparam));
                 SetCapture(window);
@@ -254,10 +293,24 @@ pub fn whole() -> Result<Shot> {
 /// The dragged area of the screen, or `None` if cancelled.
 pub fn select(label: &'static str) -> Result<Option<Shot>> {
     unsafe {
-        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let mut x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let mut y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let mut width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let mut height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        // Tests stay off the main screen with `LUMEN_SCREEN=2`.
+        let test = std::env::var_os("LUMEN_SCREEN").is_some();
+        if test {
+            // The other screen may be on either side.
+            for beside in [GetSystemMetrics(SM_CXSCREEN) + 100, -100] {
+                let found = MonitorFromPoint(POINT { x: beside, y: 100 }, MONITOR_DEFAULTTONULL);
+                let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if !found.is_invalid() && GetMonitorInfoW(found, &mut info).as_bool() {
+                    let a = info.rcMonitor;
+                    (x, y, width, height) = (a.left, a.top, a.right - a.left, a.bottom - a.top);
+                    break;
+                }
+            }
+        }
 
         let mut screen = Dib::new(width, height)?;
         let desktop = GetDC(None);
@@ -273,7 +326,8 @@ pub fn select(label: &'static str) -> Result<Option<Shot>> {
         }
 
         let scale = GetDpiForSystem() as f32 / 96.0;
-        let hint = ((GetSystemMetrics(SM_CXSCREEN) / 2 - x) as f32, (-y) as f32 + 28.0 * scale);
+        let middle = if test { width / 2 } else { GetSystemMetrics(SM_CXSCREEN) / 2 - x };
+        let hint = (middle as f32, if test { 0.0 } else { (-y) as f32 } + 28.0 * scale);
         STATE.with(|cell| -> Result<()> {
             *cell.borrow_mut() = Some(State {
                 screen,
@@ -287,6 +341,7 @@ pub fn select(label: &'static str) -> Result<Option<Shot>> {
                 scale,
                 label,
                 done: false,
+                over: false,
             });
             Ok(())
         })?;

@@ -15,8 +15,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WIDTH: f32 = 560.0;
-const HEIGHT: f32 = 534.0;
-const CLOSE: usize = 7; // the buttons after it choose the sound
+const HEIGHT: f32 = 492.0;
+const CLOSE: usize = 7;
+const SOUND: usize = 8; // opens the sound list; its entries follow
 const VIEW: (f32, f32, f32, f32) = (20.0, 48.0, 520.0, 293.0); // the preview
 const STRIP: (f32, f32, f32, f32) = (30.0, 356.0, 500.0, 52.0); // the timeline
 const LENGTHS: [(&str, i64); 5] = [("5s", 5), ("15s", 15), ("30s", 30), ("1m", 60), ("3m", 180)];
@@ -69,6 +70,7 @@ struct Trim {
     note: &'static str,
     tracks: usize, // sound tracks in the file
     sound: usize,  // which of `choices` is picked
+    menu: bool,    // the sound list is open
     painter: Painter,
     scale: f32,
     fresh: bool, // just clipped, not yet under Clips
@@ -281,10 +283,16 @@ impl Trim {
         // Only lengths shorter than the video, then "All".
         let shown = (self.presets() + 1).min(5);
         let pick = |i: usize| if i < shown { rect(20.0 + i as f32 * 54.0, 436.0, 48.0, 34.0) } else { rect(0.0, 0.0, 0.0, 0.0) };
-        let mut all = vec![pick(0), pick(1), pick(2), pick(3), pick(4), rect(340.0, 436.0, 80.0, 34.0), rect(428.0, 436.0, 112.0, 34.0), rect(WIDTH - 46.0, 0.0, 46.0, 36.0)];
+        let mut all = vec![pick(0), pick(1), pick(2), pick(3), pick(4), rect(434.0, 436.0, 48.0, 34.0), rect(492.0, 436.0, 48.0, 34.0), rect(WIDTH - 46.0, 0.0, 46.0, 36.0)];
         let count = choices(self.tracks).len();
-        let wide = (520.0 - 6.0 * count.saturating_sub(1) as f32) / count.max(1) as f32;
-        all.extend((0..count).map(|i| rect(20.0 + i as f32 * (wide + 6.0), 482.0, wide, 34.0)));
+        if count > 0 {
+            all.push(rect(326.0, 436.0, 98.0, 34.0));
+        }
+        if self.menu {
+            // The list opens upwards from its button.
+            let top = 430.0 - 38.0 * count as f32;
+            all.extend((0..count).map(|i| rect(326.0, top + i as f32 * 38.0, 98.0, 34.0)));
+        }
         all
     }
 
@@ -335,29 +343,57 @@ impl Trim {
         let summary = if self.note.is_empty() { summary } else { self.note.to_string() };
         painter.text(&summary, r(20.0, 414.0, 520.0, 18.0), &body, true, 0xFFFFFF, 0.75)?;
 
-        for (i, area) in self.buttons().iter().enumerate().skip(CLOSE + 1) {
-            let choice = i - CLOSE - 1;
-            let on = choice == self.sound;
-            let at = r(area.left, area.top, area.right - area.left, area.bottom - area.top);
-            painter.fill(at, 17.0 * s, 0xFFFFFF, if on { 1.0 } else { 0.11 })?;
-            // One icon in the middle, or two side by side.
-            let symbols: Vec<char> = choices(self.tracks)[choice].0.chars().collect();
-            let icons = painter.icons(16.0 * s)?;
-            for (n, symbol) in symbols.iter().enumerate() {
-                let shift = (n as f32 - (symbols.len() as f32 - 1.0) / 2.0) * 28.0 * s;
+        // One icon in the middle, or two side by side.
+        let symbols = |chosen: usize, at: D2D_RECT_F, ink: u32| -> Result<()> {
+            let glyphs: Vec<char> = choices(self.tracks)[chosen].0.chars().collect();
+            let icons = painter.icons(15.0 * s)?;
+            for (n, glyph) in glyphs.iter().enumerate() {
+                let shift = (n as f32 - (glyphs.len() as f32 - 1.0) / 2.0) * 25.0 * s;
                 let spot = D2D_RECT_F { left: at.left + shift, right: at.right + shift, ..at };
-                painter.text(&symbol.to_string(), spot, &icons, true, if on { 0x000000 } else { 0xFFFFFF }, 1.0)?;
+                painter.text(&glyph.to_string(), spot, &icons, true, ink, 1.0)?;
             }
-        }
-        for (i, area) in self.buttons().iter().take(CLOSE).enumerate() {
-            let main = i == 6;
-            painter.fill(r(area.left, area.top, area.right - area.left, area.bottom - area.top), 17.0 * s, 0xFFFFFF, if main { 1.0 } else { 0.11 })?;
+            Ok(())
+        };
+        let scaled = |a: D2D_RECT_F| r(a.left, a.top, a.right - a.left, a.bottom - a.top);
+        let buttons = self.buttons();
+        for (i, area) in buttons.iter().take(CLOSE).enumerate() {
             if area.right <= area.left {
                 continue;
             }
-            let label = if i < 5 { if i < self.presets() { LENGTHS[i].0 } else { "All" } } else if i == 5 { if self.playing || self.starting { "Stop" } else { "Play" } } else { "Save clip" };
-            let at = r(area.left, area.top, area.right - area.left, area.bottom - area.top);
-            painter.text(label, at, &body, true, if main { 0x000000 } else { 0xFFFFFF }, 1.0)?;
+            let main = i == 6;
+            let at = scaled(*area);
+            painter.fill(at, 17.0 * s, 0xFFFFFF, if main { 1.0 } else { 0.11 })?;
+            let ink = if main { 0x000000 } else { 0xFFFFFF };
+            let label = match i {
+                5 if self.playing || self.starting => "\u{E71A}",
+                5 => "\u{E768}",
+                6 => "\u{E74E}",
+                _ if i < self.presets() => LENGTHS[i].0,
+                _ => "All",
+            };
+            if i < 5 {
+                painter.text(label, at, &body, true, ink, 1.0)?;
+            } else {
+                painter.text(label, at, &painter.icons(15.0 * s)?, true, ink, 1.0)?;
+            }
+        }
+        if let Some(button) = buttons.get(SOUND) {
+            let at = scaled(*button);
+            painter.fill(at, 17.0 * s, 0xFFFFFF, if self.menu { 0.22 } else { 0.11 })?;
+            symbols(self.sound, D2D_RECT_F { right: at.right - 22.0 * s, ..at }, 0xFFFFFF)?;
+            let arrow = D2D_RECT_F { left: at.right - 30.0 * s, ..at };
+            painter.text("\u{E70E}", arrow, &painter.icons(10.0 * s)?, true, 0xFFFFFF, 0.7)?;
+        }
+        let entries = buttons.get(SOUND + 1..).unwrap_or_default();
+        if let (Some(first), Some(last)) = (entries.first(), entries.last()) {
+            let back = r(first.left - 6.0, first.top - 6.0, first.right - first.left + 12.0, last.bottom - first.top + 12.0);
+            painter.fill(back, 20.0 * s, 0x1C1C1C, 0.98)?;
+            for (n, entry) in entries.iter().enumerate() {
+                let at = scaled(*entry);
+                let on = n == self.sound;
+                painter.fill(at, 17.0 * s, 0xFFFFFF, if on { 1.0 } else { 0.08 })?;
+                symbols(n, at, if on { 0x000000 } else { 0xFFFFFF })?;
+            }
         }
         painter.end()?;
         unsafe {
@@ -569,7 +605,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = state.pointer(lparam);
-                if y >= STRIP.1 - 8.0 && y <= STRIP.1 + STRIP.3 + 8.0 {
+                if !state.menu && y >= STRIP.1 - 8.0 && y <= STRIP.1 + STRIP.3 + 8.0 {
                     let (a, b) = ((x - state.x_of(state.from)).abs(), (x - state.x_of(state.to)).abs());
                     let was_playing = state.playing || state.starting;
                     state.halt();
@@ -615,7 +651,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 } else if state.dragging.take().is_some() {
                     let _ = ReleaseCapture();
                 } else {
-                    match state.hit(x, y) {
+                    let hit = state.hit(x, y);
+                    if !matches!(hit, Some(i) if i >= SOUND) {
+                        state.menu = false;
+                    }
+                    match hit {
                         Some(i @ 0..5) => {
                             state.halt();
                             state.to = state.length;
@@ -630,9 +670,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                             save = true;
                         }
                         Some(CLOSE) => close = true,
-                        Some(i) if i > CLOSE => {
-                            state.halt();
-                            state.sound = i - CLOSE - 1;
+                        Some(SOUND) => {
+                            state.halt(); // the video would cover the list
+                            state.menu = !state.menu;
+                        }
+                        Some(i) if i > SOUND => {
+                            state.menu = false;
+                            state.sound = i - SOUND - 1;
                             state.note = "";
                             // The player is set up again to match.
                             if let Some(player) = state.player.take() {
@@ -729,6 +773,7 @@ pub fn show(path: &str) -> Result<()> {
             note: "",
             tracks,
             sound: choices(tracks).len().saturating_sub(1), // everything
+            menu: false,
             painter: Painter::new(true)?,
             scale,
             fresh,

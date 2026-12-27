@@ -45,14 +45,20 @@ pub fn new_path(videos: &str, kind: &str) -> Result<String> {
     let t = unsafe { GetLocalTime() };
     let folder = format!("{videos}\\{:04}-{:02}", t.wYear, t.wMonth);
     std::fs::create_dir_all(&folder).map_err(|_| windows::core::Error::from(E_FAIL))?;
+    // Names that read as what they are.
+    let label = match kind {
+        "Rec" => "Recording",
+        "Kill" => "Kill clip",
+        other => other,
+    };
     let name = format!(
-        "{folder}\\{kind}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        "{folder}\\{label} {:04}-{:02}-{:02} {:02}.{:02}.{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
     // Two in the same second must not write over each other.
     let taken = |path: &String| std::path::Path::new(path).exists();
     Ok((1..)
-        .map(|n| if n == 1 { format!("{name}.mp4") } else { format!("{name}_{n}.mp4") })
+        .map(|n| if n == 1 { format!("{name}.mp4") } else { format!("{name} ({n}).mp4") })
         .find(|path| !taken(path))
         .unwrap_or_default())
 }

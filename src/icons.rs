@@ -31,7 +31,10 @@ pub fn path(symbol: char) -> Option<(&'static str, bool)> {
         '\u{E767}' => "M3 9 H7 L12 5 V19 L7 15 H3 Z M15.5 9 C17 10.5 17 13.5 15.5 15 M18.5 6.5 C22 9.5 22 14.5 18.5 17.5", // sound
         '\u{E7F4}' => "R3 4 18 12 2 M8 20 H16 M12 16 V20", // the PC
         '\u{E720}' => "R9 3 6 11 3 M5.5 11 C5.5 19.5 18.5 19.5 18.5 11 M12 17.5 V21", // microphone
+        '\u{E71A}' => "R6 6 12 12 2", // stop
+        '\u{E74E}' => "M4 4 H16 L20 8 V20 H4 Z M8 4 V9 H15 V4 M7 20 V13 H17 V20", // save
+        '\u{E70E}' => "M6 15 L12 9 L18 15", // opens upwards
         _ => return None,
     };
-    Some((path, symbol == '\u{E768}'))
+    Some((path, symbol == '\u{E768}' || symbol == '\u{E71A}'))
 }

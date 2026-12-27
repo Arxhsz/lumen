@@ -33,16 +33,21 @@ pub fn known_folder(id: &GUID) -> Result<String> {
     }
 }
 
-/// Pictures\Screenshots\Snip_<date>_<time>.png
+/// Pictures\Screenshots\Screenshot <date> <time>.png
 pub fn new_path() -> Result<String> {
     let folder = crate::config::load()?.pictures;
     unsafe {
         std::fs::create_dir_all(&folder).map_err(|_| windows::core::Error::from(E_FAIL))?;
         let t = GetLocalTime();
-        Ok(format!(
-            "{folder}\\Snip_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}-{:03}.png",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
-        ))
+        let name = format!(
+            "{folder}\\Screenshot {:04}-{:02}-{:02} {:02}.{:02}.{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        );
+        // Two in the same second must not write over each other.
+        Ok((1..)
+            .map(|n| if n == 1 { format!("{name}.png") } else { format!("{name} ({n}).png") })
+            .find(|path| !std::path::Path::new(path).exists())
+            .unwrap_or_default())
     }
 }
 

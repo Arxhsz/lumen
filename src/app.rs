@@ -374,7 +374,7 @@ impl State {
         };
         let names = names();
         for item in &mut self.items {
-            item.kill = item.name.starts_with("Kill_");
+            item.kill = item.name.starts_with("Kill");
             if let Some((nickname, kill)) = names.get(&item.path) {
                 item.nickname = nickname.clone();
                 item.kill |= kill;
