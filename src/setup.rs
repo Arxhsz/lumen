@@ -350,7 +350,7 @@ fn uninstall() -> Result<()> {
         let _ = std::fs::remove_file(folder.join("shares.txt"));
     }
     let _ = std::fs::remove_file(folder.join("listener.log"));
-    for name in ["CREDITS.txt", "version.txt", "record.log", "search-index.txt", "logo.ico", "settings.txt.new", "names.txt.new", "words.txt.new", "shares.txt.new"] {
+    for name in ["CREDITS.txt", "version.txt", "record.log", "search-index.txt", "object-index.txt", "logo.ico", "settings.txt.new", "names.txt.new", "words.txt.new", "shares.txt.new"] {
         let _ = std::fs::remove_file(folder.join(name));
     }
     let _ = std::fs::remove_dir_all(folder.join("source"));

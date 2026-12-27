@@ -18,6 +18,7 @@ mod hud;
 mod icons;
 mod image;
 mod menu;
+mod objects;
 mod overlay;
 mod player;
 mod record;

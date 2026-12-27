@@ -2,7 +2,7 @@
 use crate::clip;
 use crate::player::{Viewer, SECOND};
 use crate::search;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use crate::draw::{rect, Dib, Painter};
 use crate::{config, hud, setup};
 use std::cell::RefCell;
@@ -193,9 +193,11 @@ enum Action {
     BindOpen,
     ClearOpen,
     SearchOn,
+    ObjectsOn,
     SoundsOn,
     Tutorial,
     Credits,
+    GitHub,
 }
 
 struct State {
@@ -218,7 +220,7 @@ struct State {
     editing: Option<(String, String)>, // file being named, and the text
     tab: usize, // which half of Settings
     binding: Option<usize>, // which clip key is being chosen
-    anim: [f32; 13],        // where each switch and slider is on its way
+    anim: [f32; 14],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
@@ -234,8 +236,16 @@ struct State {
     typing: bool, // the search box has the keyboard
     typed: Instant,
     index: search::Index,
-    reading: Option<Receiver<(String, u64, String)>>,
-    left: (usize, usize), // screenshots read, and how many there are to read
+    worker: Option<(Sender<search::Job>, Receiver<search::Found>)>,
+    waiting: HashSet<String>, // screenshots handed to the worker and not back yet
+    left: (usize, usize),     // screenshots read, and how many there are to read
+    sights: search::Sights,
+    asked: Option<(String, Vec<Vec<f32>>)>, // the search, as the model sees it
+    others: Vec<Vec<f32>>,
+    asking: bool,
+    no_model: bool, // object search will not run on this PC
+    account: Option<crate::share::Account>,
+    signing: Option<Receiver<crate::share::Account>>,
     opening: bool,        // choosing the key that opens Clips
 }
 
@@ -467,11 +477,23 @@ impl State {
             }
         }
         if self.page == 0 && !self.query.is_empty() {
-            let (index, query) = (&self.index, &self.query);
-            self.items.retain(|item| {
-                let words = index.get(&item.path).map_or("", |entry| entry.1.as_str());
-                search::matches(query, &format!("{} {} {words}", item.name.to_lowercase(), item.nickname.to_lowercase()))
-            });
+            let query = self.query.clone();
+            let asked = self.asked.as_ref().filter(|a| self.settings.objects && a.0 == query);
+            let mut ranked: Vec<(f32, Item)> = std::mem::take(&mut self.items)
+                .into_iter()
+                .filter_map(|item| {
+                    let words = self.index.get(&item.path).filter(|_| self.settings.search).map_or("", |e| e.1.as_str());
+                    // Words and names first, then pictures of the thing, surest first.
+                    if search::matches(&query, &format!("{} {} {words}", item.name.to_lowercase(), item.nickname.to_lowercase())) {
+                        return Some((2.0, item));
+                    }
+                    let sight = self.sights.get(&item.path)?;
+                    let score = crate::objects::score(&sight.1, &asked?.1, &self.others);
+                    (score >= crate::objects::FOUND).then_some((score, item))
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            self.items = ranked.into_iter().map(|r| r.1).collect();
         }
         let items = &self.items;
         self.chosen.retain(|path| items.iter().any(|item| item.path == *path));
@@ -616,7 +638,7 @@ impl State {
     }
 
     /// The position every switch and slider is heading for.
-    fn goals(&self) -> [f32; 13] {
+    fn goals(&self) -> [f32; 14] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             FPS.iter().position(|&v| v == self.settings.fps).unwrap_or(1) as f32,
@@ -632,6 +654,7 @@ impl State {
             flag(self.settings.auto_kill),
             flag(self.settings.search),
             flag(self.settings.sounds),
+            flag(self.settings.objects),
         ]
     }
 
@@ -662,50 +685,118 @@ impl State {
         true
     }
 
-    /// Starts reading the screenshots that have not been read yet.
+    fn send(&mut self, job: search::Job) {
+        let job = match &self.worker {
+            Some((jobs, _)) => match jobs.send(job) {
+                Ok(()) => return,
+                Err(gone) => gone.0, // it rested; start another
+            },
+            None => job,
+        };
+        let worker = search::worker();
+        let _ = worker.0.send(job);
+        self.worker = Some(worker);
+        self.waiting.clear();
+    }
+
+    /// Hands over the screenshots that have not been read or looked at yet.
     fn read_words(&mut self) {
-        if !self.settings.search || self.reading.is_some() {
-            return;
+        let (read, look) = (self.settings.search, self.settings.objects);
+        let todo: Vec<(String, u64, bool, bool)> = self
+            .listed
+            .iter()
+            .filter(|(path, _)| self.page == 0 && !self.waiting.contains(path))
+            .map(|(path, bytes)| {
+                let unread = read && self.index.get(path).is_none_or(|e| e.0 != *bytes);
+                let unseen = look && self.sights.get(path).is_none_or(|e| e.0 != *bytes);
+                (path.clone(), *bytes, unread, unseen)
+            })
+            .filter(|t| (t.2 || t.3) && !search::online_only(&t.0))
+            .collect();
+        if self.waiting.is_empty() {
+            self.left = (0, 0);
         }
-        let todo: Vec<(String, u64)> =
-            self.listed.iter().filter(|(path, bytes)| self.index.get(path).is_none_or(|e| e.0 != *bytes) && !search::online_only(path)).cloned().collect();
-        if !todo.is_empty() {
-            self.left = (0, todo.len());
-            self.reading = Some(search::read(todo));
+        for (path, bytes, read, look) in todo {
+            self.send(search::Job::Picture { path: path.clone(), bytes, read, look });
+            self.waiting.insert(path);
+            self.left.1 += 1;
         }
     }
 
-    /// Takes in what has been read. True to draw again.
+    /// Takes in what the worker has found. True to draw again.
     fn take_words(&mut self) -> bool {
-        let Some(reading) = &self.reading else { return false };
         let mut new = false;
-        let done = loop {
-            match reading.try_recv() {
-                Ok((path, bytes, words)) => {
-                    self.index.insert(path, (bytes, words));
+        let mut gone = false;
+        let mut answered = false;
+        while let Some((_, found)) = &self.worker {
+            match found.try_recv() {
+                Ok(search::Found::Picture { path, bytes, words, sight }) => {
+                    self.waiting.remove(&path);
                     self.left.0 += 1;
+                    if let Some(words) = words.filter(|_| self.settings.search) {
+                        self.index.insert(path.clone(), (bytes, words));
+                    }
+                    if let Some(sight) = sight.filter(|_| self.settings.objects) {
+                        self.sights.insert(path, (bytes, sight));
+                    }
                     new = true;
                 }
-                Err(TryRecvError::Empty) => break false,
-                Err(TryRecvError::Disconnected) => break true,
+                Ok(search::Found::Asked { query, asked, others }) => {
+                    self.asking = query != self.query;
+                    self.asked = Some((query, asked));
+                    self.others = others;
+                    answered = true;
+                }
+                Ok(search::Found::NoModel) => (self.asking, self.no_model) = (false, true),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.worker = None;
+                    gone = true;
+                }
             }
-        };
+        }
+        if gone {
+            self.waiting.clear();
+            self.asking = false;
+        }
+        let done = new && self.waiting.is_empty();
         if done {
-            self.reading = None;
             // Pictures that are gone are forgotten.
             let listed: HashSet<&str> = self.listed.iter().map(|l| l.0.as_str()).collect();
             if self.page == 0 {
                 self.index.retain(|path, _| listed.contains(path.as_str()));
+                self.sights.retain(|path, _| listed.contains(path.as_str()));
             }
         }
         if done || new && self.left.0 % 10 == 0 {
-            search::save(&self.index);
+            if self.settings.search {
+                search::save(&self.index);
+            }
+            if self.settings.objects {
+                search::save_sights(&self.sights);
+            }
         }
         // Not while a delete is waiting for its second click.
-        if new && self.page == 0 && !self.query.is_empty() && self.armed.is_none() {
+        if (new || answered) && self.page == 0 && !self.query.is_empty() && self.armed.is_none() {
             self.reload();
         }
-        new || done
+        new || answered || gone
+    }
+
+    /// Looks up the GitHub sign-in, first opening GitHub's own if asked to.
+    fn check_account(&mut self, sign_in: bool) {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if sign_in {
+                let _ = crate::share::sign_in();
+            }
+            let _ = send.send(crate::share::account());
+        });
+        self.signing = Some(receive);
+    }
+
+    fn busy(&self) -> bool {
+        !self.waiting.is_empty() || self.asking
     }
 
     fn search_box() -> D2D_RECT_F {
@@ -717,6 +808,11 @@ impl State {
         (self.scroll, self.target) = (0.0, 0.0);
         self.reload();
         self.read_words();
+        self.asking = self.settings.objects && !self.query.is_empty();
+        if self.asking {
+            let query = self.query.clone();
+            self.send(search::Job::Ask(query));
+        }
     }
 
     fn folder(&self) -> String {
@@ -827,9 +923,13 @@ impl State {
             }
         } else if self.tab == 2 {
             areas.push((Action::SearchOn, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
-            areas.push((Action::SoundsOn, rect(WIDTH - 80.0, row_at(1) + 15.0, 42.0, 22.0)));
-            areas.push((Action::Tutorial, rect(WIDTH - 132.0, row_at(2) + 10.0, 94.0, 32.0)));
-            areas.push((Action::Credits, rect(WIDTH - 132.0, row_at(3) + 10.0, 94.0, 32.0)));
+            areas.push((Action::ObjectsOn, rect(WIDTH - 80.0, row_at(1) + 15.0, 42.0, 22.0)));
+            areas.push((Action::SoundsOn, rect(WIDTH - 80.0, row_at(2) + 15.0, 42.0, 22.0)));
+            areas.push((Action::Tutorial, rect(WIDTH - 132.0, row_at(3) + 10.0, 94.0, 32.0)));
+            areas.push((Action::Credits, rect(WIDTH - 132.0, row_at(4) + 10.0, 94.0, 32.0)));
+            if self.signing.is_none() && !matches!(self.account, Some(crate::share::Account::In(_))) {
+                areas.push((Action::GitHub, rect(WIDTH - 132.0, row_at(5) + 10.0, 94.0, 32.0)));
+            }
         } else if self.tab == 1 {
             if self.settings.open_key.is_some() && !self.opening {
                 areas.push((Action::ClearOpen, rect(WIDTH - 66.0, row_at(7) + 10.0, 26.0, 32.0)));
@@ -929,8 +1029,11 @@ impl State {
         }
         moving |= self.watch();
         moving |= self.take_words();
+        if let Some(Ok(account)) = self.signing.as_ref().map(Receiver::try_recv) {
+            (self.account, self.signing, moving) = (Some(account), None, true);
+        }
         // The glow round the search box, the delete prompt and button names.
-        let searching = self.reading.is_some() && self.typing || self.typed.elapsed().as_secs_f32() < 0.9;
+        let searching = self.busy() && self.typing || self.typed.elapsed().as_secs_f32() < 0.9;
         moving |= self.page == 0 && searching;
         moving |= self.armed.is_some_and(|(_, at)| at.elapsed().as_secs_f32() < 0.25);
         moving |= self.hover.is_some_and(|a| tip(a, self.page).is_some()) && (0.45..0.65).contains(&self.hovered.elapsed().as_secs_f32());
@@ -1123,8 +1226,11 @@ impl State {
                 painter.text("\u{E8BB}", at(cross), &painter.icons(10.0 * s)?, true, WHITE, 1.0)?;
             }
             if let Some(drag) = self.drag.as_ref().filter(|d| d.moved) {
-                let (x, y) = (drag.from.0.min(drag.to.0), drag.from.1.min(drag.to.1) - self.scroll);
-                let (w, h) = ((drag.from.0 - drag.to.0).abs(), (drag.from.1 - drag.to.1).abs());
+                // Kept inside the list, so the box is always whole.
+                let across = |v: f32| v.clamp(SIDE - 12.0, SIDE + INNER + 12.0);
+                let down = |v: f32| (v - self.scroll).clamp(TOP - 2.0, HEIGHT - 6.0);
+                let (x, y) = (across(drag.from.0.min(drag.to.0)), down(drag.from.1.min(drag.to.1)));
+                let (w, h) = (across(drag.from.0.max(drag.to.0)) - x, down(drag.from.1.max(drag.to.1)) - y);
                 painter.fill(r(x, y, w, h), 4.0 * s, WHITE, 0.14)?;
                 for edge in [r(x, y, w, 1.0), r(x, y + h - 1.0, w, 1.0), r(x, y, 1.0, h), r(x + w - 1.0, y, 1.0, h)] {
                     painter.fill(edge, 0.0, WHITE, 0.7)?;
@@ -1136,7 +1242,13 @@ impl State {
                     1 => "No videos yet. Hold PrtScn to record.",
                     _ => "No clips yet. Turn clipping on under Settings.",
                 };
-                let empty = if self.page == 0 && !self.query.is_empty() { "No screenshot matches that." } else { empty };
+                let empty = match () {
+                    _ if self.page != 0 || self.query.is_empty() => empty,
+                    _ if self.busy() => "Searching...",
+                    _ if self.settings.objects && self.no_model => "No match. Object search can't run on this PC.",
+                    _ if self.settings.objects => "No screenshot matches that.",
+                    _ => "No match. To search for things, turn on Find objects in Settings, More.",
+                };
                 painter.text(empty, r(SIDE, 280.0, INNER, 30.0), &painter.font(14.0 * s, false)?, true, WHITE, 0.55 * shown)?;
             }
             painter.unclip();
@@ -1153,7 +1265,7 @@ impl State {
                 let b = Self::search_box();
                 let time = self.shine.elapsed().as_secs_f32();
                 // The same drifting white light as the box dragged for a screenshot.
-                let lively = if self.reading.is_some() && self.typing {
+                let lively = if self.busy() && self.typing {
                     1.0
                 } else {
                     (1.0 - self.typed.elapsed().as_secs_f32() / 0.9).clamp(0.0, 1.0)
@@ -1165,7 +1277,12 @@ impl State {
                 painter.fill(at(b), 17.0 * s, WHITE, (if self.typing { 0.14 } else { 0.08 + 0.06 * glow(Action::Search) }) * shown)?;
                 painter.text("\u{E721}", r(b.left + 4.0, b.top, 28.0, 34.0), &painter.icons(12.0 * s)?, true, WHITE, 0.6 * shown)?;
                 let (words, strength) = if self.query.is_empty() && !self.typing {
-                    ((if self.settings.search { "Search words or names" } else { "Search names" }).to_string(), 0.45)
+                    let hint = match (self.settings.search, self.settings.objects) {
+                        (_, true) => "Search words or things",
+                        (true, false) => "Search words or names",
+                        (false, false) => "Search names",
+                    };
+                    (hint.to_string(), 0.45)
                 } else {
                     (format!("{}{}", self.query, if self.typing { "|" } else { "" }), 1.0)
                 };
@@ -1173,8 +1290,8 @@ impl State {
                 if !self.query.is_empty() {
                     painter.text("\u{E8BB}", r(b.right - 32.0, b.top, 30.0, 34.0), &painter.icons(8.0 * s)?, true, WHITE, 0.7 * shown)?;
                 }
-                if self.reading.is_some() && self.typing {
-                    let note = format!("Reading {} of {}", self.left.0, self.left.1);
+                if !self.waiting.is_empty() && self.typing {
+                    let note = format!("Looking through {} of {}", self.left.0, self.left.1);
                     painter.text(&note, r(b.left + 12.0, b.bottom + 1.0, 200.0, 16.0), &small, false, WHITE, 0.55 * shown)?;
                 }
             }
@@ -1227,13 +1344,26 @@ impl State {
             };
             if self.tab == 2 {
                 row(0, "Search inside screenshots", "Finds the words in them. Stays on this PC")?;
-                row(1, "Sound effects", "For screenshots, clips and recording")?;
-                row(2, "Tutorial", "See how everything works again")?;
+                row(1, "Find objects too", "Search for things, like car or city. Also on this PC")?;
+                row(2, "Sound effects", "For screenshots, clips and recording")?;
+                row(3, "Tutorial", "See how everything works again")?;
+                row(4, "Credits", "The example art and the search model")?;
                 toggle(0, Action::SearchOn, self.anim[11])?;
-                toggle(1, Action::SoundsOn, self.anim[12])?;
-                button(2, "Show", Action::Tutorial)?;
-                row(3, "Picture credits", "Who made the example art in the tutorial")?;
-                button(3, "Open", Action::Credits)?;
+                toggle(1, Action::ObjectsOn, self.anim[13])?;
+                toggle(2, Action::SoundsOn, self.anim[12])?;
+                button(3, "Show", Action::Tutorial)?;
+                button(4, "Open", Action::Credits)?;
+                use crate::share::Account;
+                let (about, label) = match (&self.account, self.signing.is_some()) {
+                    (_, true) => ("Checking. If a window opened, finish there".to_string(), None),
+                    (Some(Account::In(name)), _) => (format!("Signed in as {name}. Sharing is ready"), None),
+                    (Some(Account::Missing), _) => ("Sharing needs the free GitHub CLI".to_string(), Some("Get it")),
+                    _ => ("Sign in once to share videos".to_string(), Some("Sign in")),
+                };
+                row(5, "GitHub", &about)?;
+                if let Some(label) = label {
+                    button(5, label, Action::GitHub)?;
+                }
             } else if self.tab == 1 {
                 row(7, "Key that opens Clips", if self.opening { "Press it with Ctrl, Alt or Shift. Esc cancels" } else { "Opens Lumen on your clips from anywhere" })?;
                 let pill = Self::open_pill();
@@ -1433,13 +1563,27 @@ impl State {
                 self.settings.search = !self.settings.search;
                 if !self.settings.search {
                     // Off also means what was read is not kept.
-                    self.reading = None;
                     self.index.clear();
                     search::forget();
                 }
             }
+            Action::ObjectsOn => {
+                self.settings.objects = !self.settings.objects;
+                if !self.settings.objects {
+                    self.sights.clear();
+                    self.asked = None;
+                    search::forget_sights();
+                }
+            }
             Action::SoundsOn => self.settings.sounds = !self.settings.sounds,
             Action::Tutorial => crate::start(Some("--tutorial")),
+            Action::GitHub => match self.account {
+                Some(crate::share::Account::Missing) => {
+                    hud::play("https://cli.github.com");
+                    self.account = None;
+                }
+                _ => self.check_account(true),
+            },
             Action::Credits => {
                 if let Ok(folder) = crate::setup::install_folder() {
                     let file = folder.join("CREDITS.txt");
@@ -1496,6 +1640,9 @@ impl State {
                     self.tab = tab;
                     (self.binding, self.opening) = (None, false);
                     self.turned = Instant::now();
+                    if tab == 2 && self.signing.is_none() {
+                        self.check_account(false);
+                    }
                 }
             }
             Action::CancelBind => self.binding = None,
@@ -1594,7 +1741,7 @@ impl State {
         }
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
             | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::RemoveKey(_) | Action::AutoKill
-            | Action::ClearOpen | Action::SearchOn | Action::SoundsOn) {
+            | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn) {
             let _ = self.settings.save();
         }
         false
@@ -2045,7 +2192,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             editing: None,
             tab: 0,
             binding: None,
-            anim: [0.0; 13],
+            anim: [0.0; 14],
             hovered: Instant::now(),
             turned: Instant::now(),
             shine: Instant::now(),
@@ -2060,8 +2207,16 @@ pub fn show(page: Option<usize>) -> Result<()> {
             typing: false,
             typed: Instant::now() - std::time::Duration::from_secs(9),
             index: search::load(),
-            reading: None,
+            worker: None,
+            waiting: HashSet::new(),
             left: (0, 0),
+            sights: search::load_sights(),
+            asked: None,
+            others: Vec::new(),
+            asking: false,
+            no_model: false,
+            account: None,
+            signing: None,
             opening: false,
         };
         state.page = page.unwrap_or(0);

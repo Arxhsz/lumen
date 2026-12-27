@@ -34,7 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const LENGTHS: [u32; 6] = [5, 15, 30, 60, 120, 180];
 pub const LABELS: [&str; 6] = ["5s", "15s", "30s", "1m", "2m", "3m"];
 const KEEP: i64 = 180 * 10_000_000; // the longest a clip can be
-const PIECE: i64 = 40_000_000; // 4 s in 100 ns units
+// Windows leaves a few handles behind for every piece it writes, so pieces are not short.
+const PIECE: i64 = 120_000_000; // 12 s in 100 ns units
 const STOP: PCWSTR = w!("LumenClipStop");
 const RUNNING: PCWSTR = w!("LumenClipper");
 

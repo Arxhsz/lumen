@@ -28,6 +28,8 @@ pub struct Settings {
     pub open_key: Option<(u32, u32)>,
     /// Read the words in screenshots so they can be searched for.
     pub search: bool,
+    /// Also find screenshots by what is in them.
+    pub objects: bool,
     pub sounds: bool,
 }
 
@@ -56,6 +58,7 @@ pub fn load() -> Result<Settings> {
         auto_kill: false,
         open_key: None,
         search: true,
+        objects: false,
         sounds: true,
     };
     for line in std::fs::read_to_string(file()?).unwrap_or_default().lines() {
@@ -90,6 +93,7 @@ pub fn load() -> Result<Settings> {
                 settings.open_key = value.split_once(':').and_then(|(vk, mods)| Some((vk.parse().ok()?, mods.parse::<u32>().ok()? & 7)));
             }
             Some(("search", value)) => settings.search = value != "off",
+            Some(("objects", value)) => settings.objects = value == "on",
             Some(("sounds", value)) => settings.sounds = value != "off",
             _ => {}
         }
@@ -108,7 +112,7 @@ impl Settings {
             on(self.clip_auto), on(self.auto_kill)
         );
         let open = self.open_key.map_or_else(String::new, |(vk, mods)| format!("{vk}:{mods}"));
-        let text = format!("{text}open_key={open}\nsearch={}\nsounds={}\n", on(self.search), on(self.sounds));
+        let text = format!("{text}open_key={open}\nsearch={}\nsounds={}\nobjects={}\n", on(self.search), on(self.sounds), on(self.objects));
         let path = file()?;
         let written = std::path::Path::new(&path)
             .parent()

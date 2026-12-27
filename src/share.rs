@@ -56,6 +56,24 @@ fn gh() -> Command {
     Command::new(installed.ok().filter(|p| std::path::Path::new(p).exists()).unwrap_or_else(|| "gh".into()))
 }
 
+/// Who sharing is signed in as.
+pub enum Account {
+    Missing, // GitHub's program is not on this PC
+    Out,
+    In(String),
+}
+
+/// Asks GitHub's program; this takes a moment, so not from a window's thread.
+pub fn account() -> Account {
+    match gh().args(["api", "user", "--jq", ".login"]).creation_flags(0x0800_0000).output() {
+        Err(_) => Account::Missing,
+        Ok(answer) => match String::from_utf8_lossy(&answer.stdout).trim() {
+            name if answer.status.success() && !name.is_empty() => Account::In(name.to_string()),
+            _ => Account::Out,
+        },
+    }
+}
+
 /// Makes sure there is a GitHub sign-in, opening GitHub's own if not. Lumen
 /// never sees the password. False if the person closed it.
 pub fn sign_in() -> Result<bool> {
