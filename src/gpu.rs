@@ -75,7 +75,6 @@ fn best_adapter() -> Result<IDXGIAdapter1> {
 
 impl Gpu {
     pub fn new(monitor: HMONITOR, path: &str, width: u32, height: u32, fps: u32, mbps: u32, hevc: bool, sound: bool,
-        memory: Option<&IMFByteStream>,
     ) -> Result<Gpu> {
         unsafe {
             let (mut device, mut context) = (None, None);
@@ -114,7 +113,7 @@ impl Gpu {
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
             let manager = manager.ok_or_else(missing)?;
             manager.ResetDevice(&device, token)?;
-            let (video, input) = Video::create(path, width, height, fps, mbps, hevc, sound, Some(&manager), memory)?;
+            let (video, input) = Video::create(path, width, height, fps, mbps, hevc, sound, Some(&manager))?;
 
             // A few textures that go round: one is reused once the encoder is done with it.
             let mut raw = std::ptr::null_mut();

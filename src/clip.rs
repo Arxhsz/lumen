@@ -10,6 +10,7 @@ use crate::record::{new_path, Video};
 use crate::sound::Sound;
 use crate::{config, gpu, hud, log};
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,7 @@ use windows::core::{BOOL, w, Result, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CoInitializeEx, IStream, COINIT_MULTITHREADED, STREAM_SEEK_END, STREAM_SEEK_SET};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -28,7 +29,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT,
 };
-use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const LENGTHS: [u32; 6] = [5, 15, 30, 60, 120, 180];
@@ -152,37 +152,80 @@ fn triggers() -> (Vec<String>, Vec<String>) {
 
 /// Four seconds of picture, as a finished MP4 of exactly its own size.
 struct Piece {
-    bytes: Arc<Vec<u8>>,
-    finishing: Option<JoinHandle<Result<Vec<u8>>>>,
+    video: Arc<Held>,
+    sound: Arc<Held>,
+    finishing: Option<JoinHandle<Result<()>>>,
     start: i64,
     end: i64,
 }
 
 impl Piece {
-    /// Takes in the video once its thread has finished it. `wait` waits for that.
+    /// Lets its thread finish writing the files. `wait` waits for that.
     fn collect(&mut self, wait: bool) {
         if !self.finishing.as_ref().is_some_and(|f| wait || f.is_finished()) {
             return;
         }
-        match self.finishing.take().map(JoinHandle::join) {
-            Some(Ok(Ok(bytes))) => self.bytes = Arc::new(bytes),
-            Some(Ok(Err(error))) => log(&format!("clip piece: {}", error.message())),
-            _ => {}
+        if let Some(Ok(Err(error))) = self.finishing.take().map(JoinHandle::join) {
+            log(&format!("clip piece: {}", error.message()));
         }
     }
 }
 
-/// Everything written to a memory stream, and nothing more.
-fn contents(stream: &IStream) -> Result<Vec<u8>> {
-    unsafe {
-        let mut length = 0;
-        stream.Seek(0, STREAM_SEEK_END, Some(&mut length))?;
-        stream.Seek(0, STREAM_SEEK_SET, None)?;
-        let mut bytes = vec![0u8; length as usize];
-        let mut read = 0;
-        stream.Read(bytes.as_mut_ptr().cast(), length as u32, Some(&mut read)).ok()?;
-        bytes.truncate(read as usize);
-        Ok(bytes)
+/// A file of the last few minutes, removed once nothing needs it.
+struct Held(PathBuf);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The files for one piece: its video and its sound.
+fn files() -> Result<(Held, Held)> {
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let folder = buffer()?;
+    std::fs::create_dir_all(&folder).map_err(|_| windows::core::Error::from(E_FAIL))?;
+    let n = MADE.fetch_add(1, Ordering::Relaxed);
+    Ok((Held(folder.join(format!("{n}.mp4"))), Held(folder.join(format!("{n}.pcm")))))
+}
+
+/// Where the pieces wait: beside the settings, so it is never synced.
+fn buffer() -> Result<PathBuf> {
+    Ok(config::data_folder()?.join("buffer"))
+}
+
+/// Removes what a clipper that did not end cleanly left behind.
+pub fn empty_buffer() {
+    if let Ok(folder) = buffer() {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+/// For each sound: when, then the two lengths and the samples.
+fn write_sound(path: &Path, sounds: &[Heard]) -> Result<()> {
+    let mut out = Vec::new();
+    for (time, first, second) in sounds {
+        out.extend(time.to_le_bytes());
+        out.extend((first.len() as u32).to_le_bytes());
+        out.extend((second.len() as u32).to_le_bytes());
+        out.extend(first.iter().chain(second).flat_map(|s| s.to_le_bytes()));
+    }
+    std::fs::write(path, out).map_err(|_| windows::core::Error::from(E_FAIL))
+}
+
+fn read_sound(path: &Path, into: &mut Vec<Heard>) {
+    let Ok(bytes) = std::fs::read(path) else { return };
+    let mut rest = bytes.as_slice();
+    while let Some((head, tail)) = rest.split_first_chunk::<16>() {
+        let time = i64::from_le_bytes(head[..8].try_into().unwrap_or_default());
+        let length = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap_or_default()) as usize * 2;
+        let (first, second) = (length(8), length(12));
+        if tail.len() < first + second {
+            break;
+        }
+        let samples = |b: &[u8]| b.chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])).collect();
+        into.push((time, samples(&tail[..first]), samples(&tail[first..first + second])));
+        rest = &tail[first + second..];
     }
 }
 
@@ -190,14 +233,6 @@ fn contents(stream: &IStream) -> Result<Vec<u8>> {
 /// multithreaded apartment), which Rust cannot know.
 struct Move<T>(T);
 unsafe impl<T> Send for Move<T> {}
-
-fn memory() -> Result<(IStream, IMFByteStream)> {
-    unsafe {
-        let stream = SHCreateMemStream(None).ok_or(E_OUTOFMEMORY)?;
-        let bytes = MFCreateMFByteStreamOnStream(&stream)?;
-        Ok((stream, bytes))
-    }
-}
 
 pub fn run() -> Result<()> {
     unsafe {
@@ -215,6 +250,8 @@ pub fn run() -> Result<()> {
                 sweep(std::path::Path::new(&folder));
             }
         }
+
+        empty_buffer();
 
         // Raw input hears the key even while a game has the keyboard.
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -392,11 +429,11 @@ fn session(stop: HANDLE) -> Result<()> {
     let (width, height) = canvas();
     let fps = settings.fps;
 
-    let (stream, bytes) = memory()?;
+    let (mut current, mut current_sound) = files()?;
     // The same codec and quality as recordings, from the General settings.
     let (mbps, hevc) = (settings.mbps, settings.hevc);
-    let mut card = gpu::Gpu::new(monitor, "", width, height, fps, mbps, hevc, false, Some(&bytes))?;
-    let (mut current, mut current_start) = (stream, 0i64);
+    let mut card = gpu::Gpu::new(monitor, &current.0.to_string_lossy(), width, height, fps, mbps, hevc, false)?;
+    let mut current_start = 0i64;
     let mut watching = Source::Screen(monitor);
     let mut candidate = focused();
     if let Some(source) = candidate {
@@ -420,7 +457,7 @@ fn session(stop: HANDLE) -> Result<()> {
     let pictures = settings.auto_kill.then(|| reader(words, kill_sender));
     let any_game = std::env::var_os("LUMEN_ANY_GAME").is_some(); // for tests
 
-    let mut next: Option<Receiver<Move<Result<(Video, IStream)>>>> = None;
+    let mut next: Option<Receiver<Move<Result<(Video, Held, Held)>>>> = None;
     let mut due = Duration::ZERO;
     let mut checked = Instant::now();
     let mut looked = Instant::now();
@@ -499,9 +536,9 @@ fn session(stop: HANDLE) -> Result<()> {
             let manager = Move(card.manager());
             std::thread::spawn(move || {
                 let manager = manager;
-                let made = memory().and_then(|(stream, bytes)| {
-                    let (video, _) = Video::create("", width, height, fps, mbps, hevc, false, Some(&manager.0), Some(&bytes))?;
-                    Ok((video, stream))
+                let made = files().and_then(|(file, sound)| {
+                    let (video, _) = Video::create(&file.0.to_string_lossy(), width, height, fps, mbps, hevc, false, Some(&manager.0))?;
+                    Ok((video, file, sound))
                 });
                 let _ = send.send(Move(made));
             });
@@ -515,18 +552,23 @@ fn session(stop: HANDLE) -> Result<()> {
             });
             if let Some(Move(made)) = ready {
                 next = None;
-                let (video, stream) = match made {
+                let (video, file, heard_file) = match made {
                     Ok(made) => made,
                     Err(error) => break Err(error),
                 };
-                let old = Move((card.swap(video), std::mem::replace(&mut current, stream)));
-                // Finishing also copies the video out of its roomy stream.
+                let done = Arc::new(std::mem::replace(&mut current, file));
+                let done_sound = Arc::new(std::mem::replace(&mut current_sound, heard_file));
+                // What was heard during this piece goes to disk beside it.
+                let split = sounds.iter().position(|s| s.0 >= now).unwrap_or(sounds.len());
+                let taken: Vec<Heard> = sounds.drain(..split).collect();
+                let old = Move(card.swap(video));
+                let path = done_sound.0.clone();
                 let finishing = std::thread::spawn(move || {
                     let old = old;
-                    old.0 .0.finish()?;
-                    contents(&old.0 .1)
+                    old.0.finish()?;
+                    write_sound(&path, &taken)
                 });
-                pieces.push_back(Piece { bytes: Arc::default(), finishing: Some(finishing), start: current_start, end: now });
+                pieces.push_back(Piece { video: done, sound: done_sound, finishing: Some(finishing), start: current_start, end: now });
                 current_start = now;
                 rotate = false;
             }
@@ -534,10 +576,6 @@ fn session(stop: HANDLE) -> Result<()> {
         let _ = rotate;
         while pieces.front().is_some_and(|p| p.end < now - KEEP) {
             pieces.pop_front();
-        }
-        let oldest = pieces.front().map_or(current_start, |p| p.start);
-        while sounds.front().is_some_and(|s| s.0 < oldest) {
-            sounds.pop_front();
         }
 
         // Saving needs every piece; otherwise take them in as they finish.
@@ -551,7 +589,7 @@ fn session(stop: HANDLE) -> Result<()> {
             kill_save = None;
             // A kill, or "save now": the chosen length. Otherwise everything,
             // for the length to be picked in the window.
-            save(&pieces, &sounds, now, &settings, by_kill);
+            save(&pieces, now, &settings, by_kill);
         }
 
         if checked.elapsed() >= Duration::from_secs(2) {
@@ -612,14 +650,14 @@ fn settings_stamp() -> Option<std::time::SystemTime> {
     std::fs::metadata(path.ok()?).ok()?.modified().ok()
 }
 
-type Part = (Arc<Vec<u8>>, i64, i64); // video, start and end
+type Part = (Arc<Held>, Arc<Held>, i64, i64); // video, sound, start and end
 
 /// When, then what was heard: everything in the first, unless the PC and the
 /// microphone are both on, when they are the first and second.
 type Heard = (i64, Vec<i16>, Vec<i16>);
 
 /// Writes what is held as one video, on its own thread so clipping carries on.
-fn save(pieces: &VecDeque<Piece>, sounds: &VecDeque<Heard>, now: i64, settings: &config::Settings, by_kill: bool) {
+fn save(pieces: &VecDeque<Piece>, now: i64, settings: &config::Settings, by_kill: bool) {
     let ask = !by_kill && !settings.clip_auto;
     let wanted = if by_kill {
         KILL
@@ -631,14 +669,17 @@ fn save(pieces: &VecDeque<Piece>, sounds: &VecDeque<Heard>, now: i64, settings: 
     let parts: Vec<Part> = pieces
         .iter()
         .filter(|p| p.end > now - wanted)
-        .map(|p| (p.bytes.clone(), p.start, p.end))
+        .map(|p| (p.video.clone(), p.sound.clone(), p.start, p.end))
         .collect();
-    let (Some(begin), Some(end)) = (parts.first().map(|p| p.1), parts.last().map(|p| p.2)) else { return };
-    let sounds: Vec<Heard> = sounds.iter().filter(|s| s.0 >= begin).cloned().collect();
+    let (Some(begin), Some(end)) = (parts.first().map(|p| p.2), parts.last().map(|p| p.3)) else { return };
     let clips = settings.clips();
     std::thread::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let mut sounds = Vec::new();
+        for part in &parts {
+            read_sound(&part.1 .0, &mut sounds);
         }
         // What is still to be chosen from waits outside the clips folder.
         let folder = if ask { pending() } else { Ok(clips.clone()) };
@@ -707,10 +748,7 @@ pub fn pending() -> Result<String> {
 fn join(parts: &[Part], sounds: &[Heard], path: &str) -> Result<()> {
     let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     unsafe {
-        let open = |bytes: &[u8]| -> Result<IMFSourceReader> {
-            let stream = SHCreateMemStream(Some(bytes)).ok_or(E_OUTOFMEMORY)?;
-            MFCreateSourceReaderFromByteStream(&MFCreateMFByteStreamOnStream(&stream)?, None)
-        };
+        let open = |file: &Held| -> Result<IMFSourceReader> { MFCreateSourceReaderFromURL(&HSTRING::from(file.0.as_path()), None) };
         let kind = parts
             .iter()
             .find_map(|p| open(&p.0).and_then(|r| r.GetNativeMediaType(video, 0)).ok())
@@ -733,10 +771,10 @@ fn join(parts: &[Part], sounds: &[Heard], path: &str) -> Result<()> {
         }
         writer.BeginWriting()?;
 
-        let begin = parts[0].1;
+        let begin = parts[0].2;
         let mut heard = sounds.iter().peekable();
-        for (bytes, start, end) in parts {
-            let reader = match open(bytes) {
+        for (file, _, start, end) in parts {
+            let reader = match open(file) {
                 Ok(reader) => reader,
                 Err(error) => {
                     log(&format!("skipping part of a clip: {}", error.message()));

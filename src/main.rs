@@ -97,6 +97,9 @@ fn listen() -> Result<()> {
             return Ok(());
         }
         let _tray = tray::Tray::new()?;
+        if !clip::is_running() {
+            clip::empty_buffer();
+        }
         if config::load().is_ok_and(|s| s.clip) {
             start(Some("--clip"));
         }

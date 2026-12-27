@@ -226,7 +226,7 @@ fn encode(
 ) -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let video = Video::create(&path, width, height, fps, mbps, hevc, sound, None, None)?.0;
+        let video = Video::create(&path, width, height, fps, mbps, hevc, sound, None)?.0;
         for packet in frames {
             match packet {
                 Packet::Picture(frame) => {
@@ -244,21 +244,21 @@ impl Video {
     /// Falls back to H.264 if this computer cannot make HEVC.
     pub fn create(
         path: &str, width: u32, height: u32, fps: u32, mbps: u32, hevc: bool, sound: bool,
-        card: Option<&IMFDXGIDeviceManager>, memory: Option<&IMFByteStream>,
+        card: Option<&IMFDXGIDeviceManager>,
     ) -> Result<(Video, IMFMediaType)> {
         if hevc {
-            if let Ok(made) = Self::open(path, width, height, fps, mbps, &MFVideoFormat_HEVC, sound, card, memory) {
+            if let Ok(made) = Self::open(path, width, height, fps, mbps, &MFVideoFormat_HEVC, sound, card) {
                 return Ok(made);
             }
         }
-        Self::open(path, width, height, fps, mbps, &MFVideoFormat_H264, sound, card, memory)
+        Self::open(path, width, height, fps, mbps, &MFVideoFormat_H264, sound, card)
     }
 
     /// With a graphics device the input is the screen's own BGRA textures;
     /// without one it is NV12 in memory. Also returns the input type.
     fn open(
         path: &str, width: u32, height: u32, fps: u32, mbps: u32, codec: &windows::core::GUID,
-        sound: bool, card: Option<&IMFDXGIDeviceManager>, memory: Option<&IMFByteStream>,
+        sound: bool, card: Option<&IMFDXGIDeviceManager>,
     ) -> Result<(Video, IMFMediaType)> {
         unsafe {
             let mut options = None;
@@ -268,12 +268,8 @@ impl Video {
             if let Some(manager) = card {
                 options.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, manager)?;
             }
-            if memory.is_some() {
-                options.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-            }
             let name = HSTRING::from(path);
-            let url = if memory.is_some() { PCWSTR::null() } else { PCWSTR(name.as_ptr()) };
-            let writer = MFCreateSinkWriterFromURL(url, memory, &options)?;
+            let writer = MFCreateSinkWriterFromURL(PCWSTR(name.as_ptr()), None, &options)?;
 
             let pair = |a: u32, b: u32| ((a as u64) << 32) | b as u64;
             let kind = |format: &windows::core::GUID| -> Result<IMFMediaType> {
@@ -504,7 +500,7 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
         let mic_missing = sound.as_ref().is_some_and(|s| s.mic_missing);
         // The graphics card does the work; the processor only if that is not possible.
         let monitor = MonitorFromRect(&screen, MONITOR_DEFAULTTOPRIMARY);
-        let mut recorder: Box<dyn Recorder> = match gpu::Gpu::new(monitor, &path, width, height, settings.fps, settings.mbps, settings.hevc, heard, None) {
+        let mut recorder: Box<dyn Recorder> = match gpu::Gpu::new(monitor, &path, width, height, settings.fps, settings.mbps, settings.hevc, heard) {
             Ok(card) => Box::new(card),
             Err(_) => Box::new(Cpu::new(&path, screen, width, height, settings.fps, settings.mbps, settings.hevc, heard)?),
         };

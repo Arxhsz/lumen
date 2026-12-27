@@ -40,7 +40,7 @@ Press **PrtScn** and drag a box. The picture is saved and copied, and its text c
 
 ## Clipping
 
-Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last 3 minutes of screen and sound in memory, not on disk, and the clip key (F8 to begin with, up to three keys) saves it.
+Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last 3 minutes of screen and sound in a small rolling folder on disk, and the clip key (F8 to begin with, up to three keys) saves it.
 
 <img src="tutorial/setup.png" alt="Clipping settings" width="640">
 
@@ -52,7 +52,7 @@ Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last
 - **Auto clip kills (beta, off by default):** reads kill messages on screen in popular shooters and a few other games. It only looks at the picture and never touches the game, so it misses kills that show no matching text. Add games and phrases under *Kill words and games*.
 - Lumen's own chimes are left out of what you record. A microphone can still pick them up from speakers.
 - A faint logo in the corner glints, together with the one in the app, while clipping is really recording. If it stops glinting, clipping has stopped. The corner logo never appears in your recordings.
-- At 32 Mbps, 3 busy minutes can take about 750 MB of memory. A lower bitrate takes less.
+- Keeping them on disk saves memory but writes while clipping is on: up to about 14 GB an hour at 32 Mbps with a busy screen. A lower bitrate writes less. The files are removed as they age and when clipping stops.
 
 <img src="tutorial/clips.png" alt="The Clips page" width="640">
 
