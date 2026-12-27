@@ -24,13 +24,15 @@ const SNIP_VALUE: PCWSTR = w!("PrintScreenKeyForSnippingEnabled");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WIDTH: f32 = 600.0;
 const HEIGHT: f32 = 640.0;
+/// How far the install page is lifted, to leave room under Uninstall.
+const LIFT: f32 = 32.0;
 
-/// (picture, title, lines). The pictures show made-up screenshots and clips.
+/// (picture, title, lines). The pictures show shots from free games (see CREDITS.md) in made-up lists.
 const PAGES: [(&[u8], &str, [&str; 3]); 6] = [
     (include_bytes!("../tutorial/screenshots.png"), "Screenshot", [
         "Tap PrtScn and drag a box around what you want",
         "Shift + PrtScn grabs the whole screen at once",
-        "It saves, copies, and lands in Lumen",
+        "It saves, copies, and you can search its words",
     ]),
     (include_bytes!("../tutorial/words.png"), "Copy text", [
         "Ctrl + PrtScn copies the words in a box you drag",
@@ -39,7 +41,7 @@ const PAGES: [(&[u8], &str, [&str; 3]); 6] = [
     ]),
     (include_bytes!("../tutorial/videos.png"), "Record video", [
         "Hold PrtScn to record the whole screen",
-        "Press it again, or click the red dot, to stop",
+        "Press it again, or click the white stop button",
         "Trim, rename or share it from Videos",
     ]),
     (include_bytes!("../tutorial/setup.png"), "Set up clipping", [
@@ -111,6 +113,17 @@ fn remove_old_shortcuts() -> Result<()> {
 }
 
 fn stop_running_copies() {
+    // A recording is finished and saved, not cut off, and clipping lets go cleanly.
+    if crate::record::stop_running() {
+        // A long recording takes a while to finish writing.
+        for _ in 0..80 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if !crate::record::running() {
+                break;
+            }
+        }
+    }
+    crate::clip::stop();
     let others = format!("PID ne {}", std::process::id());
     for program in ["lumen.exe", "sniptext.exe"] {
         let _ = Command::new("taskkill")
@@ -337,7 +350,10 @@ fn uninstall() -> Result<()> {
         let _ = std::fs::remove_file(folder.join("shares.txt"));
     }
     let _ = std::fs::remove_file(folder.join("listener.log"));
-    let _ = std::fs::remove_file(folder.join("version.txt"));
+    for name in ["CREDITS.txt", "version.txt", "record.log", "search-index.txt", "logo.ico", "settings.txt.new", "names.txt.new", "words.txt.new", "shares.txt.new"] {
+        let _ = std::fs::remove_file(folder.join(name));
+    }
+    let _ = std::fs::remove_dir_all(folder.join("source"));
     let _ = std::fs::remove_file(folder.join("words.txt"));
     let _ = std::fs::remove_file(folder.join("names.txt"));
     let _ = std::fs::remove_dir_all(folder.join("pending")); // recordings never answered
@@ -368,13 +384,14 @@ struct State {
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
 
 /// 0 = main button, 1 = uninstall link, 2 = close.
-fn areas(scale: f32) -> [D2D_RECT_F; 5] {
+fn areas(scale: f32, tutorial: bool) -> [D2D_RECT_F; 5] {
+    let up = if tutorial { 0.0 } else { LIFT };
     [
-        rect(120.0 * scale, BUTTON * scale, 360.0 * scale, 42.0 * scale),
-        rect(230.0 * scale, LINK * scale, 140.0 * scale, 26.0 * scale),
+        rect(120.0 * scale, (BUTTON - up) * scale, 360.0 * scale, 42.0 * scale),
+        rect(230.0 * scale, (LINK - up) * scale, 140.0 * scale, 26.0 * scale),
         rect((WIDTH - 46.0) * scale, 0.0, 46.0 * scale, 40.0 * scale),
-        rect(230.0 * scale, 307.0 * scale, 140.0 * scale, 22.0 * scale), // Made by
-        rect(120.0 * scale, 419.0 * scale, 360.0 * scale, 30.0 * scale), // start at sign-in
+        rect(230.0 * scale, (307.0 - LIFT) * scale, 140.0 * scale, 22.0 * scale), // Made by
+        rect(120.0 * scale, (419.0 - LIFT) * scale, 360.0 * scale, 30.0 * scale), // start at sign-in
     ]
 }
 
@@ -385,7 +402,7 @@ impl State {
         let dib = Dib::new(client.right, client.bottom)?;
         let (s, painter) = (self.scale, &self.painter);
         let line = |y: f32, h: f32| rect(0.0, y * s, client.right as f32, h * s);
-        let [main, link, close, _, _] = areas(s);
+        let [main, link, close, _, _] = areas(s, self.page.is_some());
         painter.begin(&dib, &dib.bounds())?;
         painter.fill(rect(0.0, 0.0, client.right as f32, client.bottom as f32), 0.0, 0x000000, 0.66)?;
         if self.hover == Some(2) {
@@ -421,10 +438,10 @@ impl State {
             painter.end()?;
             return unsafe { BitBlt(dc, 0, 0, client.right, client.bottom, Some(dib.dc), 0, 0, SRCCOPY) };
         }
-        painter.text("Lumen", line(248.0, 36.0), &painter.font(26.0 * s, true)?, true, 0xFFFFFF, 1.0)?;
-        painter.text("Screenshots, text and screen recording", line(284.0, 22.0), &painter.font(13.0 * s, false)?, true, 0xFFFFFF, 0.6)?;
+        painter.text("Lumen", line(248.0 - LIFT, 36.0), &painter.font(26.0 * s, true)?, true, 0xFFFFFF, 1.0)?;
+        painter.text("Screenshots, text and screen recording", line(284.0 - LIFT, 22.0), &painter.font(13.0 * s, false)?, true, 0xFFFFFF, 0.6)?;
 
-        painter.fill(rect(120.0 * s, 350.0 * s, 360.0 * s, 138.0 * s), 8.0 * s, 0xFFFFFF, 0.07)?;
+        painter.fill(rect(120.0 * s, (350.0 - LIFT) * s, 360.0 * s, 138.0 * s), 8.0 * s, 0xFFFFFF, 0.07)?;
         let icons = painter.icons(15.0 * s)?;
         let font = painter.font(13.0 * s, false)?;
         let points = [
@@ -434,27 +451,27 @@ impl State {
             ("\u{E713}", "Turns off the Snipping Tool PrtScn key"),
         ];
         for (i, (glyph, text)) in points.iter().enumerate() {
-            let y = (359.0 + i as f32 * 30.0) * s;
+            let y = (359.0 - LIFT + i as f32 * 30.0) * s;
             painter.text(glyph, rect(134.0 * s, y, 26.0 * s, 30.0 * s), &icons, true, 0xFFFFFF, 0.9)?;
             painter.text(text, rect(172.0 * s, y, 300.0 * s, 30.0 * s), &font, false, 0xFFFFFF, 0.92)?;
         }
         // The one choice to make: a switch on its row.
         let on = self.at_sign_in;
         let glow = if self.hover == Some(4) { 0.08 } else { 0.0 };
-        painter.fill(rect(424.0 * s, 424.0 * s, 40.0 * s, 20.0 * s), 10.0 * s, 0xFFFFFF, if on { 1.0 } else { 0.18 + glow })?;
+        painter.fill(rect(424.0 * s, (424.0 - LIFT) * s, 40.0 * s, 20.0 * s), 10.0 * s, 0xFFFFFF, if on { 1.0 } else { 0.18 + glow })?;
         let knob = if on { 447.0 } else { 427.0 };
-        painter.fill(rect(knob * s, 427.0 * s, 14.0 * s, 14.0 * s), 7.0 * s, if on { 0x000000 } else { 0xFFFFFF }, 1.0)?;
+        painter.fill(rect(knob * s, (427.0 - LIFT) * s, 14.0 * s, 14.0 * s), 7.0 * s, if on { 0x000000 } else { 0xFFFFFF }, 1.0)?;
 
-        painter.text("Made by Arxhsz", line(310.0, 16.0), &painter.font(11.0 * s, false)?, true, 0xFFFFFF, if self.hover == Some(3) { 1.0 } else { 0.5 })?;
+        painter.text("Made by Arxhsz", line(310.0 - LIFT, 16.0), &painter.font(11.0 * s, false)?, true, 0xFFFFFF, if self.hover == Some(3) { 1.0 } else { 0.5 })?;
         painter.fill(main, 6.0 * s, 0xFFFFFF, if self.hover == Some(0) { 0.86 } else { 1.0 })?;
         let label = if self.finished { "Done" } else { self.offer };
         painter.text(label, main, &painter.font(14.0 * s, true)?, true, 0x000000, 1.0)?;
         if !self.message.is_empty() {
-            painter.text(&self.message, line(LINK, 26.0), &font, true, 0xFFFFFF, 0.9)?;
+            painter.text(&self.message, line(LINK - LIFT, 26.0), &font, true, 0xFFFFFF, 0.9)?;
         } else if self.installed {
             painter.text("Uninstall", link, &font, true, 0xFFFFFF, if self.hover == Some(1) { 1.0 } else { 0.55 })?;
         }
-        painter.logo((client.right as f32 - 96.0 * s) / 2.0, 144.0 * s, 96.0 * s)?;
+        painter.logo((client.right as f32 - 96.0 * s) / 2.0, (144.0 - LIFT) * s, 96.0 * s)?;
         painter.end()?;
         unsafe {
             BitBlt(dc, 0, 0, client.right, client.bottom, Some(dib.dc), 0, 0, SRCCOPY)
@@ -464,7 +481,7 @@ impl State {
     fn hit(&self, lparam: LPARAM) -> Option<usize> {
         let x = (lparam.0 & 0xFFFF) as i16 as f32;
         let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-        areas(self.scale).iter().position(|a| x >= a.left && x < a.right && y >= a.top && y < a.bottom)
+        areas(self.scale, self.page.is_some()).iter().position(|a| x >= a.left && x < a.right && y >= a.top && y < a.bottom)
     }
 
     fn click(&mut self, button: usize) -> bool {
@@ -543,7 +560,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_NCHITTEST => {
                 let mut at = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
                 let _ = ScreenToClient(window, &mut at);
-                let title = (at.y as f32) < 40.0 * state.scale && (at.x as f32) < areas(state.scale)[2].left;
+                let title = (at.y as f32) < 40.0 * state.scale && (at.x as f32) < areas(state.scale, false)[2].left;
                 return Some(LRESULT(if title { HTCAPTION } else { HTCLIENT } as isize));
             }
             WM_TIMER => {

@@ -171,7 +171,7 @@ impl State {
             let done = self.done == Some(i);
             let glyph = if done { "\u{E73E}" } else { GLYPHS[i] };
             let label = if done { "Copied" } else if i == 2 && self.cropping { "Drag on it" } else { BUTTONS[i] };
-            let left = D2D_RECT_F { left: area.left + 2.0 * s, right: area.left + 28.0 * s, ..*area };
+            let left = D2D_RECT_F { left: area.left + 1.0 * s, right: area.left + 25.0 * s, ..*area };
             painter.text(glyph, left, &glyphs, true, ink, 1.0)?;
             painter.text(label, D2D_RECT_F { left: left.right, ..*area }, &font, false, ink, 1.0)?;
         }
@@ -281,7 +281,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     if message == WM_GETMINMAXINFO {
         let info = &mut *(lparam.0 as *mut MINMAXINFO);
         let s = GetDpiForWindow(window) as f32 / 96.0;
-        info.ptMinTrackSize = POINT { x: (640.0 * s) as i32, y: (460.0 * s) as i32 };
+        info.ptMinTrackSize = POINT { x: (700.0 * s) as i32, y: (460.0 * s) as i32 };
         return LRESULT(0);
     }
     let mut close = false;
@@ -417,7 +417,7 @@ pub fn show(shot: Shot, path: String, fresh: bool) -> Result<bool> {
         RegisterClassW(&class);
 
         let s = GetDpiForSystem() as f32 / 96.0;
-        let (width, height) = ((680.0 * s) as i32, (640.0 * s) as i32);
+        let (width, height) = ((720.0 * s) as i32, (640.0 * s) as i32);
         // Keep a single window: the new one takes the old one's place.
         let (mut left, mut top) = ((GetSystemMetrics(SM_CXSCREEN) - width) / 2, ((GetSystemMetrics(SM_CYSCREEN) - height) / 2).max(0));
         let (mut width, mut height) = (width, height);

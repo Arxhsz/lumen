@@ -658,6 +658,9 @@ fn save(pieces: &VecDeque<Piece>, sounds: &VecDeque<Heard>, now: i64, settings: 
             }
             Ok(path)
         });
+        if saved.is_ok() {
+            crate::chime::play(crate::chime::Chime::Clip);
+        }
         match saved {
             Ok(path) if ask => {
                 if let Ok(exe) = std::env::current_exe() {

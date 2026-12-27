@@ -9,6 +9,16 @@ const CLICKED: u32 = WM_APP + 2;
 
 pub struct Tray(NOTIFYICONDATAW);
 
+fn close_windows() {
+    for class in [w!("LumenApp"), w!("LumenClip"), w!("LumenWindow")] {
+        let mut last = None;
+        while let Ok(open) = unsafe { FindWindowExW(None, last, class, PCWSTR::null()) } {
+            let _ = unsafe { PostMessageW(Some(open), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            last = Some(open);
+        }
+    }
+}
+
 fn menu(window: HWND) {
     let clipping = crate::config::load().is_ok_and(|s| s.clip);
     let items = vec![
@@ -37,6 +47,10 @@ fn menu(window: HWND) {
         }
         7 => crate::app::open_at(3),
         4 => unsafe {
+            // Everything of Lumen's goes: windows first, so a clip waiting
+            // in its window is kept, then recording and clipping.
+            close_windows();
+            crate::record::stop_running();
             crate::clip::stop();
             let _ = DestroyWindow(window);
             std::process::exit(0);

@@ -71,5 +71,10 @@ Copy `target/release/lumen.exe` to `LumenSetup.exe` and run it to install.
 
 - **Watch inside Lumen:** click a video or clip to play it, with full screen (F), space to pause and the arrow keys to jump.
 - **Live lists:** new screenshots, videos and clips appear while the page is open.
-- **Clipping indicator:** a small pill shows while clipping is on, with buttons for Lumen and its menu. It is left out of recordings and screenshots.
+- **Clipping indicator:** a small logo shows while clipping is on. Clicks pass through it, and it is left out of recordings.
+- **Search:** find screenshots by the words in them or their names. It runs on your PC and can be turned off under Settings, then More.
+- **Sounds, tooltips and a key for Clips:** soft sounds you can turn off, button names on hover, and your own shortcut that opens Lumen on Clips.
+- **Quit Lumen** (tray menu) closes everything and stops clipping.
 - **Installer:** offers Install, Update or Reinstall, a start-at-sign-in switch, and Uninstall.
+
+Pictures in the tutorial come from free games; see [CREDITS.md](CREDITS.md).

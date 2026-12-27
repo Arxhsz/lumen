@@ -31,6 +31,10 @@ static KEYS_READY: AtomicBool = AtomicBool::new(false);
 static STOP_CLICKED: AtomicBool = AtomicBool::new(false);
 
 /// Asks a running recording to finish. False if nothing is recording.
+pub fn running() -> bool {
+    unsafe { OpenEventW(EVENT_MODIFY_STATE, false, STOP_EVENT).map(|event| CloseHandle(event)).is_ok() }
+}
+
 pub fn stop_running() -> bool {
     unsafe {
         let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, STOP_EVENT) else { return false };
@@ -420,7 +424,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     DefWindowProcW(window, message, wparam, lparam)
 }
 
-/// The little "recording" badge: a pulsing red dot and the time. Click it to stop.
+/// The "recording" pill: the logo, the time and a stop button. Click it to stop.
 /// Windows leaves it out of the video.
 fn badge(class: PCWSTR, x: i32, y: i32, width: i32, height: i32) -> Result<HWND> {
     unsafe {
@@ -440,17 +444,16 @@ fn badge(class: PCWSTR, x: i32, y: i32, width: i32, height: i32) -> Result<HWND>
 fn draw_badge(window: HWND, painter: &Painter, dib: &Dib, seconds: f32, scale: f32) -> Result<()> {
     painter.begin(dib, &dib.bounds())?;
     let all = rect(0.0, 0.0, dib.width as f32, dib.height as f32);
-    painter.fill(all, 0.0, 0x000000, 1.0)?;
-    // A soft breathing dot.
+    painter.fill(all, 0.0, 0x121212, 1.0)?;
+    let r = |x: f32, y: f32, w: f32, h: f32| rect(x * scale, y * scale, w * scale, h * scale);
+    // The logo breathes while it records.
     let beat = 0.5 + 0.5 * (seconds * 3.4).cos();
-    let centre = (20.0 * scale, dib.height as f32 / 2.0);
-    let dot = |radius: f32, alpha: f32| {
-        painter.fill(rect(centre.0 - radius, centre.1 - radius, 2.0 * radius, 2.0 * radius), radius, 0xFFFFFF, alpha)
-    };
-    dot((7.0 + 4.0 * beat) * scale, 0.28 * beat)?;
-    dot(5.5 * scale, 0.65 + 0.35 * beat)?;
+    painter.fill(r(7.0, 6.0, 24.0, 24.0), 12.0 * scale, 0xFFFFFF, 0.06 + 0.2 * beat)?;
+    painter.logo(12.0 * scale, 11.0 * scale, 14.0 * scale)?;
     let time = format!("{}:{:02}", seconds as u64 / 60, seconds as u64 % 60);
-    painter.text(&time, rect(36.0 * scale, 0.0, 56.0 * scale, all.bottom), &painter.font(13.0 * scale, true)?, false, 0xFFFFFF, 1.0)?;
+    painter.text(&time, r(39.0, 0.0, 52.0, 36.0), &painter.font(13.0 * scale, true)?, false, 0xFFFFFF, 1.0)?;
+    painter.fill(r(92.0, 6.0, 24.0, 24.0), 12.0 * scale, 0xFFFFFF, 1.0)?;
+    painter.fill(r(100.0, 14.0, 8.0, 8.0), 2.0 * scale, 0x000000, 1.0)?;
     painter.end()?;
     unsafe {
         let dc = GetDC(Some(window));
@@ -494,7 +497,7 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
         RegisterClassW(&class);
 
         let scale = GetDpiForSystem() as f32 / 96.0;
-        let (badge_w, badge_h) = ((92.0 * scale) as i32, (32.0 * scale) as i32);
+        let (badge_w, badge_h) = ((124.0 * scale) as i32, (36.0 * scale) as i32);
         let gap = (14.0 * scale) as i32;
         let mut sound = Sound::open(settings.sound & 1 != 0, settings.sound & 2 != 0);
         let heard = sound.as_ref().is_some_and(Sound::working);
@@ -505,11 +508,15 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
             Ok(card) => Box::new(card),
             Err(_) => Box::new(Cpu::new(&path, screen, width, height, settings.fps, settings.mbps, settings.hevc, heard)?),
         };
-        let dot = badge(class.lpszClassName, screen.right - badge_w - gap, screen.top + gap, badge_w, badge_h)?;
+        let dot = badge(class.lpszClassName, screen.right - badge_w - gap, screen.top + gap + (40.0 * scale) as i32, badge_w, badge_h)?;
         watch_keys(dot);
         let painter = Painter::new(false)?;
         let face = Dib::new(badge_w, badge_h)?;
 
+        // Before the sound is picked up, so the chime is not in the video.
+        if crate::chime::play(crate::chime::Chime::Start) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         let started = Instant::now();
         if let Some(sound) = sound.as_mut() {
             sound.begin();

@@ -1,6 +1,8 @@
 //! The small window that opens on a saved clip: pick the part to keep.
 use crate::draw::{rect, Dib, Painter};
 use std::cell::RefCell;
+use std::time::Instant;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -11,13 +13,14 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WIDTH: f32 = 560.0;
 const HEIGHT: f32 = 492.0;
 const CLOSE: usize = 7;
-const SOUND: usize = 8; // opens the sound list; its entries follow
+const DELETE: usize = 8;
+const SOUND: usize = 9; // opens the sound list; its entries follow
 const VIEW: (f32, f32, f32, f32) = (20.0, 48.0, 520.0, 293.0); // the preview
 const STRIP: (f32, f32, f32, f32) = (30.0, 356.0, 500.0, 52.0); // the timeline
 const LENGTHS: [(&str, i64); 5] = [("5s", 5), ("15s", 15), ("30s", 30), ("1m", 60), ("3m", 180)];
@@ -71,6 +74,13 @@ struct Trim {
     tracks: usize, // sound tracks in the file
     sound: usize,  // which of `choices` is picked
     menu: bool,    // the sound list is open
+    video: bool,   // editing a video, not a clip
+    opened: Instant, // when the sound list opened
+    fast: bool,      // the timer is running at animation speed
+    sure: Option<Instant>, // delete clicked once
+    hover: Option<usize>,
+    hovered: Instant,
+    tipped: bool,
     painter: Painter,
     scale: f32,
     fresh: bool, // just clipped, not yet under Clips
@@ -282,20 +292,62 @@ impl Trim {
     }
 
     fn buttons(&self) -> Vec<D2D_RECT_F> {
-        // Only lengths shorter than the video, then "All".
-        let shown = (self.presets() + 1).min(5);
-        let pick = |i: usize| if i < shown { rect(20.0 + i as f32 * 54.0, 436.0, 48.0, 34.0) } else { rect(0.0, 0.0, 0.0, 0.0) };
-        let mut all = vec![pick(0), pick(1), pick(2), pick(3), pick(4), rect(434.0, 436.0, 48.0, 34.0), rect(492.0, 436.0, 48.0, 34.0), rect(WIDTH - 46.0, 0.0, 46.0, 36.0)];
+        // Clips offer lengths shorter than the clip, then "All". Videos do not.
+        let shown = if self.video { 0 } else { (self.presets() + 1).min(5) };
         let count = choices(self.tracks).len();
-        if count > 0 {
-            all.push(rect(326.0, 436.0, 98.0, 34.0));
-        }
+        // The sound button is only as wide as its icons.
+        let sound = match choices(self.tracks).get(self.sound) {
+            Some(choice) if choice.0.chars().count() > 1 => 98.0,
+            Some(_) => 72.0,
+            None => 0.0,
+        };
+        let lengths = if shown == 0 { 0.0 } else { shown as f32 * 54.0 + 12.0 };
+        let total = lengths + if count == 0 { 0.0 } else { sound + 10.0 } + 48.0 * 3.0 + 20.0;
+        let left = (WIDTH - total) / 2.0;
+        let none = rect(0.0, 0.0, 0.0, 0.0);
+        let pick = |i: usize| if i < shown { rect(left + i as f32 * 54.0, 436.0, 48.0, 34.0) } else { none };
+        let from = left + lengths;
+        let play = from + if count == 0 { 0.0 } else { sound + 10.0 };
+        let mut all = vec![
+            pick(0), pick(1), pick(2), pick(3), pick(4),
+            rect(play, 436.0, 48.0, 34.0),
+            rect(play + 58.0, 436.0, 48.0, 34.0),
+            rect(WIDTH - 46.0, 0.0, 46.0, 36.0),
+            rect(play + 116.0, 436.0, 48.0, 34.0),
+            if count == 0 { none } else { rect(from, 436.0, sound, 34.0) },
+        ];
         if self.menu {
             // The list opens upwards from its button.
             let top = 430.0 - 38.0 * count as f32;
-            all.extend((0..count).map(|i| rect(326.0, top + i as f32 * 38.0, 98.0, 34.0)));
+            let x = from + sound / 2.0 - 49.0;
+            all.extend((0..count).map(|i| rect(x, top + i as f32 * 38.0, 98.0, 34.0)));
         }
         all
+    }
+
+    /// What the button under the mouse does.
+    fn tip(&self, i: usize) -> String {
+        let what = if self.video { "video" } else { "clip" };
+        match i {
+            0..5 if i < self.presets() => format!("Last {}", LENGTHS[i].0),
+            0..5 => "The whole clip".into(),
+            5 if self.playing || self.starting => "Stop".into(),
+            5 => "Play".into(),
+            6 => format!("Save as a new {what}"),
+            CLOSE if self.fresh => "Close and keep the whole clip".into(),
+            CLOSE => "Close".into(),
+            DELETE => format!("Delete this {what}"),
+            _ => {
+                let chosen = if i == SOUND { self.sound } else { i - SOUND - 1 };
+                match choices(self.tracks).get(chosen).map(|c| c.1) {
+                    Some(Some(0)) => "No sound",
+                    Some(Some(2)) => "PC sound only",
+                    Some(Some(3)) => "Microphone only",
+                    _ => "All the sound",
+                }
+                .into()
+            }
+        }
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
@@ -312,7 +364,7 @@ impl Trim {
         unsafe { painter.target.Clear(None) };
         painter.fill(rect(0.0, 0.0, width as f32, height as f32), 0.0, 0x000000, 0.74)?;
         painter.logo(16.0 * s, 10.0 * s, 20.0 * s)?;
-        painter.text("Your clip", r(44.0, 0.0, 200.0, 40.0), &bold, false, 0xFFFFFF, 1.0)?;
+        painter.text(if self.video { "Edit video" } else { "Your clip" }, r(44.0, 0.0, 200.0, 40.0), &bold, false, 0xFFFFFF, 1.0)?;
         painter.text("\u{E8BB}", r(WIDTH - 46.0, 0.0, 46.0, 36.0), &painter.icons(10.0 * s)?, true, 0xFFFFFF, 0.9)?;
 
         let view = r(VIEW.0, VIEW.1, VIEW.2, VIEW.3);
@@ -342,7 +394,13 @@ impl Trim {
         painter.fill(r(head - 5.0, STRIP.1 - 11.0, 10.0, 10.0), 5.0 * s, 0xFFFFFF, 1.0)?;
         let seconds = |t: i64| format!("{}:{:04.1}", t / (60 * SECOND), (t % (60 * SECOND)) as f64 / SECOND as f64);
         let summary = format!("{} to {}   \u{2022}   {:.0} s", seconds(self.from), seconds(self.to), (self.to - self.from) as f64 / SECOND as f64);
-        let summary = if self.note.is_empty() { summary } else { self.note.to_string() };
+        let summary = if self.sure.is_some() {
+            format!("Click the bin again to delete the whole {}", if self.video { "video" } else { "clip" })
+        } else if self.note.is_empty() {
+            summary
+        } else {
+            self.note.to_string()
+        };
         painter.text(&summary, r(20.0, 414.0, 520.0, 18.0), &body, true, 0xFFFFFF, 0.75)?;
 
         // One icon in the middle, or two side by side.
@@ -379,7 +437,13 @@ impl Trim {
                 painter.text(label, at, &painter.icons(15.0 * s)?, true, ink, 1.0)?;
             }
         }
-        if let Some(button) = buttons.get(SOUND) {
+        if let Some(button) = buttons.get(DELETE) {
+            let at = scaled(*button);
+            let armed = self.sure.is_some();
+            painter.fill(at, 17.0 * s, 0xFFFFFF, if armed { 1.0 } else { 0.11 })?;
+            painter.text("\u{E74D}", at, &painter.icons(15.0 * s)?, true, if armed { 0x000000 } else { 0xFFFFFF }, 1.0)?;
+        }
+        if let Some(button) = buttons.get(SOUND).filter(|b| b.right > b.left) {
             let at = scaled(*button);
             painter.fill(at, 17.0 * s, 0xFFFFFF, if self.menu { 0.22 } else { 0.11 })?;
             symbols(self.sound, D2D_RECT_F { right: at.right - 22.0 * s, ..at }, 0xFFFFFF)?;
@@ -388,14 +452,29 @@ impl Trim {
         }
         let entries = buttons.get(SOUND + 1..).unwrap_or_default();
         if let (Some(first), Some(last)) = (entries.first(), entries.last()) {
-            let back = r(first.left - 6.0, first.top - 6.0, first.right - first.left + 12.0, last.bottom - first.top + 12.0);
-            painter.fill(back, 20.0 * s, 0x1C1C1C, 0.98)?;
+            let t = (self.opened.elapsed().as_secs_f32() / 0.18).min(1.0);
+            let shown = 1.0 - (1.0 - t).powi(3);
+            let drop = (1.0 - shown) * 12.0;
+            let back = r(first.left - 6.0, first.top - 6.0 + drop, first.right - first.left + 12.0, last.bottom - first.top + 12.0);
+            painter.fill(back, 20.0 * s, 0x1C1C1C, 0.98 * shown)?;
             for (n, entry) in entries.iter().enumerate() {
-                let at = scaled(*entry);
+                let at = r(entry.left, entry.top + drop, entry.right - entry.left, entry.bottom - entry.top);
                 let on = n == self.sound;
-                painter.fill(at, 17.0 * s, 0xFFFFFF, if on { 1.0 } else { 0.08 })?;
-                symbols(n, at, if on { 0x000000 } else { 0xFFFFFF })?;
+                painter.fill(at, 17.0 * s, 0xFFFFFF, if on { 1.0 } else { 0.08 } * shown)?;
+                if t > 0.3 {
+                    symbols(n, at, if on { 0x000000 } else { 0xFFFFFF })?;
+                }
             }
+        }
+        // The name of the button the mouse rests on, under it.
+        let wait = self.hovered.elapsed().as_secs_f32() - 0.45;
+        if let Some((i, button)) = self.hover.filter(|_| wait > 0.0).and_then(|i| Some((i, buttons.get(i)?))) {
+            let text = self.tip(i);
+            let width = text.chars().count() as f32 * 6.4 + 18.0;
+            let x = ((button.left + button.right - width) / 2.0).clamp(4.0, WIDTH - width - 4.0);
+            let at = r(x, button.bottom + 3.0, width, 18.0);
+            painter.fill(at, 6.0 * s, 0x2A2A2A, 1.0)?;
+            painter.text(&text, at, &painter.font(10.5 * s, false)?, true, 0xFFFFFF, 1.0)?;
         }
         painter.end()?;
         unsafe {
@@ -525,9 +604,9 @@ fn keep(window: HWND) {
     // Part of a kill clip is still a kill clip.
     let kind = if path.rsplit('\\').next().is_some_and(|n| n.starts_with("Kill")) { "Kill" } else { "Clip" };
     // Part of a video stays with the videos; everything else is a clip.
-    let video = !fresh && crate::config::load().is_ok_and(|s| path.starts_with(&format!("{}\\", s.videos.trim_end_matches('\\'))));
+    let is_video = !fresh && crate::config::load().is_ok_and(|s| path.starts_with(&format!("{}\\", s.videos.trim_end_matches('\\'))));
     let saved = crate::config::load().and_then(|settings| {
-        if video {
+        if is_video {
             crate::record::new_path(&settings.videos, "Rec")
         } else {
             crate::record::new_path(&settings.clips(), kind)
@@ -550,7 +629,7 @@ fn keep(window: HWND) {
             }
             // Hidden, not closed, until the card has gone: closing ends the program.
             let _ = unsafe { ShowWindow(window, SW_HIDE) };
-            let (title, detail) = if video { ("Video saved", "It is under Videos in Lumen") } else { ("Clip saved", "It is under Clips in Lumen") };
+            let (title, detail) = if is_video { ("Video saved", "It is under Videos in Lumen") } else { ("Clip saved", "It is under Clips in Lumen") };
             if let Ok(notice) = crate::hud::notice(title, detail) {
                 notice.linger(std::time::Duration::from_secs(3));
             }
@@ -585,7 +664,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         _ => {}
     }
-    let (mut close, mut save) = (false, false);
+    let (mut close, mut save, mut delete) = (false, false, false);
     let handled = STATE.with(|cell| {
         let mut borrow = cell.try_borrow_mut().ok()?;
         let state = borrow.as_mut()?;
@@ -633,8 +712,39 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 state.move_to(x);
                 redraw(window);
             }
+            WM_MOUSEMOVE | WM_MOUSELEAVE => {
+                let now = if message == WM_MOUSEMOVE {
+                    let (x, y) = state.pointer(lparam);
+                    state.hit(x, y)
+                } else {
+                    None
+                };
+                if now != state.hover {
+                    (state.hover, state.hovered) = (now, Instant::now());
+                    if std::mem::take(&mut state.tipped) {
+                        redraw(window);
+                    }
+                }
+                let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut track);
+            }
             // Read the preview once the mouse has been handled, not for every move.
             WM_TIMER => {
+                if !state.tipped && state.hover.is_some() && state.hovered.elapsed().as_millis() > 450 {
+                    state.tipped = true;
+                    redraw(window);
+                }
+                if state.sure.is_some_and(|at| at.elapsed().as_secs() >= 3) {
+                    state.sure = None;
+                    redraw(window);
+                }
+                if state.fast {
+                    redraw(window);
+                    if state.opened.elapsed().as_millis() > 220 {
+                        state.fast = false;
+                        SetTimer(Some(window), 1, 50, None);
+                    }
+                }
                 if state.follow() {
                     redraw(window);
                 }
@@ -654,6 +764,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     let _ = ReleaseCapture();
                 } else {
                     let hit = state.hit(x, y);
+                    if hit != Some(DELETE) {
+                        state.sure = None;
+                    }
                     if !matches!(hit, Some(i) if i >= SOUND) {
                         state.menu = false;
                     }
@@ -672,9 +785,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                             save = true;
                         }
                         Some(CLOSE) => close = true,
+                        Some(DELETE) if state.sure.is_some() => delete = true,
+                        Some(DELETE) => state.sure = Some(Instant::now()),
                         Some(SOUND) => {
                             state.halt(); // the video would cover the list
                             state.menu = !state.menu;
+                            if state.menu {
+                                (state.opened, state.fast) = (Instant::now(), true);
+                                SetTimer(Some(window), 1, 15, None);
+                            }
                         }
                         Some(i) if i > SOUND => {
                             state.menu = false;
@@ -699,6 +818,27 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     if save {
         let _ = UpdateWindow(window);
         keep(window);
+    }
+    // Deleting takes the whole file, so nothing is kept first.
+    if delete {
+        if let Some(state) = STATE.with(|cell| cell.borrow_mut().take()) {
+            let Trim { path, video, player, reader, .. } = state;
+            if let Some(player) = player {
+                let _ = player.Shutdown();
+            }
+            drop(reader);
+            let _ = ShowWindow(window, SW_HIDE);
+            let what = if video { "Video" } else { "Clip" };
+            let (title, detail) = if crate::app::recycle(window, &[path]) {
+                (format!("{what} deleted"), "It is in the Recycle Bin")
+            } else {
+                (format!("{what} not deleted"), "Another program may be using it")
+            };
+            if let Ok(notice) = crate::hud::notice(&title, detail) {
+                notice.linger(std::time::Duration::from_secs(3));
+            }
+        }
+        let _ = DestroyWindow(window);
     }
     if close {
         // Closed without saving: a new clip is kept whole.
@@ -745,8 +885,9 @@ unsafe extern "system" fn video_procedure(window: HWND, message: u32, wparam: WP
 pub fn show(path: &str) -> Result<()> {
     let fresh = crate::clip::pending().is_ok_and(|folder| path.starts_with(&folder));
     unsafe {
+        let is_video = !fresh && crate::config::load().is_ok_and(|s| path.starts_with(&format!("{}\\", s.videos.trim_end_matches('\\'))));
         // One clip window at a time. Another new clip goes straight to Clips.
-        let _only = CreateMutexW(None, false, OPEN)?;
+        let _only = CreateMutexW(None, false, if is_video { w!("LumenVideoEdit") } else { OPEN })?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if fresh {
                 keep_whole(path)?;
@@ -776,6 +917,13 @@ pub fn show(path: &str) -> Result<()> {
             tracks,
             sound: choices(tracks).len().saturating_sub(1), // everything
             menu: false,
+            video: is_video,
+            opened: Instant::now(),
+            fast: false,
+            sure: None,
+            hover: None,
+            hovered: Instant::now(),
+            tipped: false,
             painter: Painter::new(true)?,
             scale,
             fresh,
@@ -807,8 +955,10 @@ pub fn show(path: &str) -> Result<()> {
         };
         RegisterClassW(&class);
         let (width, height) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32);
+        // A clip window floats over the game; a video editor is an ordinary window.
+        let (above, name) = if is_video { (WINDOW_EX_STYLE(0), w!("Lumen video")) } else { (WS_EX_TOPMOST, w!("Lumen clip")) };
         let window = CreateWindowExW(
-            WS_EX_TOPMOST, class.lpszClassName, w!("Lumen clip"), WS_CAPTION | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+            above, class.lpszClassName, name, WS_CAPTION | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
             (GetSystemMetrics(SM_CXSCREEN) - width) / 2, (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
             width, height, None, None, Some(instance), None,
         )?;
@@ -837,7 +987,10 @@ pub fn show(path: &str) -> Result<()> {
         DwmExtendFrameIntoClientArea(window, &windows::Win32::UI::Controls::MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 })?;
         SetWindowPos(window, None, 0, 0, width, height, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)?;
         SetTimer(Some(window), 1, 50, None);
-        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(window, if is_video { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        if is_video {
+            let _ = SetForegroundWindow(window);
+        }
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             DispatchMessageW(&message);

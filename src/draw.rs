@@ -203,6 +203,58 @@ impl Painter {
         Ok(())
     }
 
+    /// The snipping box's radiant light, round a pill-shaped box.
+    pub fn halo(&self, area: D2D_RECT_F, scale: f32, time: f32, strength: f32) -> Result<()> {
+        let reach = 26.0 * scale;
+        let place = rect(
+            (area.left - reach).floor(),
+            (area.top - reach).floor(),
+            (area.right - area.left + 2.0 * reach).ceil(),
+            (area.bottom - area.top + 2.0 * reach).ceil(),
+        );
+        let (width, height) = ((place.right - place.left) as u32, (place.bottom - place.top) as u32);
+        let (cx, cy) = ((area.left + area.right) / 2.0, (area.top + area.bottom) / 2.0);
+        let radius = (area.bottom - area.top) / 2.0;
+        let flat = ((area.right - area.left) / 2.0 - radius).max(0.0);
+        // The same drifting waves of brightness as the dragged box.
+        const STEPS: usize = 256;
+        let breathe = 1.0 + 0.07 * (time * 1.7).sin();
+        let waves: Vec<f32> = (0..STEPS)
+            .map(|step| {
+                let a = step as f32 / STEPS as f32 * std::f32::consts::TAU;
+                let flow = 0.34 * (a - time * 3.0).sin() + 0.14 * (2.0 * a + time * 2.0).sin() + 0.08 * (5.0 * a - time * 4.0).sin();
+                (0.9 + flow) * breathe
+            })
+            .collect();
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for (n, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            let x = place.left + (n as u32 % width) as f32 + 0.5 - cx;
+            let y = place.top + (n as u32 / width) as f32 + 0.5 - cy;
+            let distance = (x - x.clamp(-flat, flat)).hypot(y) - radius;
+            if distance < -1.0 || distance >= reach {
+                continue;
+            }
+            // The wide box is squashed to a circle so the waves travel evenly.
+            let turn = (y * 4.0).atan2(x) / std::f32::consts::TAU + 0.5;
+            let power = waves[(turn * STEPS as f32) as usize % STEPS];
+            let d = distance.max(0.0) / scale / power;
+            let light = 0.62 * (-d / 1.6).exp() + 0.34 * (-d / 6.0).exp() + 0.16 * (-d / 13.0).exp();
+            let fade = 1.0 - distance.max(0.0) / reach;
+            pixel.fill((light * power * fade * strength * 255.0).clamp(0.0, 255.0) as u8);
+        }
+        let properties = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            let size = D2D_SIZE_U { width, height };
+            let bitmap = self.target.CreateBitmap(size, Some(pixels.as_ptr().cast()), width * 4, &properties)?;
+            self.target.DrawBitmap(&bitmap, Some(&place), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+        Ok(())
+    }
+
     /// Nothing is drawn outside `area` until `unclip`.
     pub fn clip(&self, area: D2D_RECT_F) {
         unsafe { self.target.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED) }
@@ -222,46 +274,34 @@ impl Painter {
         self.spark(x + size * 0.82, y + size * 0.18, size * 0.2)
     }
 
-    /// The logo with a soft light passing over it: `time` is seconds since the
-    /// pass began, and after one second the logo is plain again.
+    /// The logo, twinkling: `time` is seconds since it began. The big star
+    /// draws in while the small one spins up and flares, then both settle.
     pub fn glare(&self, x: f32, y: f32, size: f32, time: f32) -> Result<()> {
-        let strength = if time < 1.0 { (time.max(0.0) * std::f32::consts::PI).sin() } else { 0.0 };
-        // The same centre and size `logo` uses.
-        let (cx, cy, r) = if size < 28.0 {
-            (x + size * 0.5, y + size * 0.5, size * 0.54)
-        } else {
-            (x + size * 0.42, y + size * 0.58, size * 0.44)
-        };
-        if strength > 0.01 {
-            let reach = r * 2.3;
-            unsafe {
-                let stops = [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba(0xFFFFFF, 0.42 * strength) },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba(0xFFFFFF, 0.0) },
-                ];
-                let stops = self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-                let shape = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                    center: Vector2 { X: cx, Y: cy },
-                    gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
-                    radiusX: reach,
-                    radiusY: reach,
-                };
-                let brush = self.target.CreateRadialGradientBrush(&shape, None, &stops)?;
-                self.target.FillRectangle(&D2D_RECT_F { left: cx - reach, top: cy - reach, right: cx + reach, bottom: cy + reach }, &brush);
-            }
+        if time >= 1.1 {
+            return self.logo(x, y, size);
         }
-        self.logo(x, y, size)?;
-        if strength > 0.01 {
-            // A small glint crossing from the lower left to the upper right.
-            let travel = time * 2.0 - 1.0;
-            self.spark(cx + travel * r * 0.8, cy - travel * r * 0.8, r * 0.42 * strength)?;
+        let t = (time / 1.1).max(0.0);
+        let swell = (t * std::f32::consts::PI).sin().powi(2);
+        let turn = (1.0 - (1.0 - t).powi(3)) * std::f32::consts::FRAC_PI_2;
+        if size < 28.0 {
+            return self.star(x + size * 0.5, y + size * 0.5, size * 0.54 * (1.0 - 0.18 * swell), turn);
         }
-        Ok(())
+        self.spark(x + size * 0.42, y + size * 0.58, size * 0.44 * (1.0 - 0.16 * swell))?;
+        let (cx, cy) = (x + size * 0.82, y + size * 0.18);
+        let halo = size * 0.34 * swell;
+        self.fill(rect(cx - halo, cy - halo, 2.0 * halo, 2.0 * halo), halo, 0xFFFFFF, 0.16 * swell)?;
+        self.star(cx, cy, size * (0.2 + 0.2 * swell), turn)
     }
 
     fn spark(&self, cx: f32, cy: f32, r: f32) -> Result<()> {
+        self.star(cx, cy, r, 0.0)
+    }
+
+    /// A four-pointed star, turned by `turn`.
+    fn star(&self, cx: f32, cy: f32, r: f32, turn: f32) -> Result<()> {
         let pinch = r * 0.16;
-        let point = |x: f32, y: f32| Vector2 { X: cx + x, Y: cy + y };
+        let (sin, cos) = turn.sin_cos();
+        let point = |x: f32, y: f32| Vector2 { X: cx + x * cos - y * sin, Y: cy + x * sin + y * cos };
         let brush = self.brush(0xFFFFFF, 1.0)?;
         unsafe {
             let shape = self.target.GetFactory()?.CreatePathGeometry()?;

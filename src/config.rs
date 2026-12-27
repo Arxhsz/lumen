@@ -24,6 +24,11 @@ pub struct Settings {
     pub clip_auto: bool,
     /// Save a clip when a kill shows on screen in a game.
     pub auto_kill: bool,
+    /// Opens Lumen on Clips from anywhere. Written like a clip key.
+    pub open_key: Option<(u32, u32)>,
+    /// Read the words in screenshots so they can be searched for.
+    pub search: bool,
+    pub sounds: bool,
 }
 
 fn file() -> Result<String> {
@@ -49,6 +54,9 @@ pub fn load() -> Result<Settings> {
         clip_keys: vec![(0x77, 0)], // F8
         clip_auto: false,
         auto_kill: false,
+        open_key: None,
+        search: true,
+        sounds: true,
     };
     for line in std::fs::read_to_string(file()?).unwrap_or_default().lines() {
         match line.split_once('=') {
@@ -78,6 +86,11 @@ pub fn load() -> Result<Settings> {
             }
             Some(("clip_auto", value)) => settings.clip_auto = value == "on",
             Some(("auto_kill", value)) => settings.auto_kill = value == "on",
+            Some(("open_key", value)) => {
+                settings.open_key = value.split_once(':').and_then(|(vk, mods)| Some((vk.parse().ok()?, mods.parse::<u32>().ok()? & 7)));
+            }
+            Some(("search", value)) => settings.search = value != "off",
+            Some(("sounds", value)) => settings.sounds = value != "off",
             _ => {}
         }
     }
@@ -94,6 +107,8 @@ impl Settings {
             self.clip_keys.iter().map(|(vk, mods)| format!("{vk}:{mods}")).collect::<Vec<_>>().join(","),
             on(self.clip_auto), on(self.auto_kill)
         );
+        let open = self.open_key.map_or_else(String::new, |(vk, mods)| format!("{vk}:{mods}"));
+        let text = format!("{text}open_key={open}\nsearch={}\nsounds={}\n", on(self.search), on(self.sounds));
         let path = file()?;
         let written = std::path::Path::new(&path)
             .parent()

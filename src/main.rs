@@ -9,6 +9,7 @@
 
 mod app;
 mod badge;
+mod chime;
 mod clip;
 mod config;
 mod draw;
@@ -20,6 +21,7 @@ mod menu;
 mod overlay;
 mod player;
 mod record;
+mod search;
 mod setup;
 mod share;
 mod sound;
@@ -33,7 +35,7 @@ use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_SNAPSHOT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_SNAPSHOT};
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, SetTimer, WM_TIMER, GetMessageW, MessageBoxW, MB_ICONERROR, MSG, WM_HOTKEY};
 
 /// A named lock. `None` means another process already holds it.
@@ -102,9 +104,13 @@ fn listen() -> Result<()> {
         if share::any_expired() {
             start(Some("--cleanup"));
         }
+        let mut opener = None;
+        set_opener(&mut opener);
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            if message.message == WM_HOTKEY {
+            if message.message == WM_HOTKEY && message.wParam.0 == OPENER as usize {
+                app::open_at(2);
+            } else if message.message == WM_HOTKEY {
                 if let Some((_, _, key, action)) = keys.get(message.wParam.0) {
                     if action.is_some() {
                         start(*action);
@@ -114,6 +120,7 @@ fn listen() -> Result<()> {
                     }
                 }
             } else if message.message == WM_TIMER && message.hwnd.is_invalid() && message.wParam.0 == watch {
+                set_opener(&mut opener);
                 if config::load().is_ok_and(|s| s.clip) && !clip::is_running() {
                     start(Some("--clip"));
                 }
@@ -127,6 +134,37 @@ fn listen() -> Result<()> {
         }
     }
     Ok(())
+}
+
+const OPENER: i32 = 100;
+
+/// Registers the chosen "open Clips" key whenever it changes.
+fn set_opener(now: &mut Option<(u32, u32)>) {
+    let Ok(settings) = config::load() else { return };
+    if settings.open_key == *now {
+        return;
+    }
+    *now = settings.open_key;
+    unsafe {
+        let _ = UnregisterHotKey(None, OPENER);
+        if let Some((key, mods)) = *now {
+            // Settings count Ctrl 1, Alt 2; Windows counts them the other way.
+            let mut held = MOD_NOREPEAT;
+            for (bit, flag) in [(1, MOD_CONTROL), (2, MOD_ALT), (4, MOD_SHIFT)] {
+                if mods & bit != 0 {
+                    held |= flag;
+                }
+            }
+            if let Err(error) = RegisterHotKey(None, OPENER, held, key) {
+                log(&format!("could not register the Clips key: {error}"));
+                std::thread::spawn(|| {
+                    if let Ok(notice) = hud::notice("That key is taken", "Pick another to open Clips, under Settings") {
+                        notice.linger(std::time::Duration::from_secs(4));
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// True if the key is still down after a moment.

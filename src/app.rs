@@ -1,6 +1,8 @@
 //! Lumen: saved screenshots, saved videos and settings.
 use crate::clip;
 use crate::player::{Viewer, SECOND};
+use crate::search;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use crate::draw::{rect, Dib, Painter};
 use crate::{config, hud, setup};
 use std::cell::RefCell;
@@ -186,6 +188,14 @@ enum Action {
     FullScreen,
     ClosePlayer,
     Seek,
+    Search,
+    ClearSearch,
+    BindOpen,
+    ClearOpen,
+    SearchOn,
+    SoundsOn,
+    Tutorial,
+    Credits,
 }
 
 struct State {
@@ -208,7 +218,7 @@ struct State {
     editing: Option<(String, String)>, // file being named, and the text
     tab: usize, // which half of Settings
     binding: Option<usize>, // which clip key is being chosen
-    anim: [f32; 11],        // where each switch and slider is on its way
+    anim: [f32; 13],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
@@ -218,6 +228,15 @@ struct State {
     seeking: bool,
     size: (f32, f32),   // of the window, in unscaled units
     watched: Instant,   // when the folder was last looked at
+    listed: Vec<(String, u64)>, // what was in it then
+    lengths: HashMap<String, (u64, Option<u32>)>, // of videos, in seconds, by file size
+    query: String,
+    typing: bool, // the search box has the keyboard
+    typed: Instant,
+    index: search::Index,
+    reading: Option<Receiver<(String, u64, String)>>,
+    left: (usize, usize), // screenshots read, and how many there are to read
+    opening: bool,        // choosing the key that opens Clips
 }
 
 const MODES: [(&str, bool); 2] = [("Let me choose", false), ("Save right away", true)];
@@ -327,6 +346,62 @@ fn thumbnail(path: &str) -> Option<Thumb> {
     }
 }
 
+/// How long a video is, read from its header: the `mvhd` box inside `moov`.
+fn seconds_long(path: &str) -> Option<u32> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut end = file.metadata().ok()?.len();
+    let mut at = 0u64;
+    while at + 8 <= end {
+        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut head = [0u8; 16];
+        file.read_exact(&mut head[..8]).ok()?;
+        let mut size = u32::from_be_bytes(head[..4].try_into().ok()?) as u64;
+        let mut skip = 8;
+        if size == 1 {
+            file.read_exact(&mut head[8..]).ok()?;
+            (size, skip) = (u64::from_be_bytes(head[8..].try_into().ok()?), 16);
+        }
+        if size < skip {
+            return None;
+        }
+        match &head[4..8] {
+            b"moov" => (end, at) = (at + size, at + skip),
+            b"mvhd" => {
+                let mut body = [0u8; 32];
+                file.read_exact(&mut body).ok()?;
+                let number = |from: usize, len: usize| body[from..from + len].iter().fold(0u64, |n, &b| n << 8 | b as u64);
+                let (scale, length) = if body[0] == 1 { (number(20, 4), number(24, 8)) } else { (number(12, 4), number(16, 4)) };
+                return (scale > 0).then(|| ((length + scale / 2) / scale) as u32);
+            }
+            _ => at += size,
+        }
+    }
+    None
+}
+
+/// The name of a button, shown when the mouse rests on it.
+fn tip(action: Action, page: usize) -> Option<&'static str> {
+    Some(match action {
+        Action::Close => "Close",
+        Action::Minimise => "Minimise",
+        Action::Reveal(_) => "Show in folder",
+        Action::Delete(_) => "Delete",
+        Action::Share(_) => "Copy a link for 4 minutes",
+        Action::Rename(_) => "Name or rename",
+        Action::Trim(_) if page == 1 => "Edit video",
+        Action::Trim(_) => "Edit clip",
+        Action::PlayPause => "Play or pause (Space)",
+        Action::FullScreen => "Full screen (F)",
+        Action::ClosePlayer => "Close the video",
+        Action::CancelEdit | Action::CancelBind => "Cancel",
+        Action::RemoveKey(_) | Action::ClearOpen => "Remove this key",
+        Action::ClearSearch => "Clear the search",
+        Action::Select => "Pick several",
+        _ => return None,
+    })
+}
+
 fn age(modified: SystemTime) -> String {
     let seconds = modified.elapsed().map(|d| d.as_secs()).unwrap_or(0);
     match seconds {
@@ -382,6 +457,7 @@ impl State {
             2 => find(&self.settings.clips(), "mp4"),
             _ => Vec::new(),
         };
+        self.listed = self.items.iter().map(|item| (item.path.clone(), item.bytes)).collect();
         let names = names();
         for item in &mut self.items {
             item.kill = item.name.starts_with("Kill");
@@ -389,6 +465,13 @@ impl State {
                 item.nickname = nickname.clone();
                 item.kill |= kill;
             }
+        }
+        if self.page == 0 && !self.query.is_empty() {
+            let (index, query) = (&self.index, &self.query);
+            self.items.retain(|item| {
+                let words = index.get(&item.path).map_or("", |entry| entry.1.as_str());
+                search::matches(query, &format!("{} {} {words}", item.name.to_lowercase(), item.nickname.to_lowercase()))
+            });
         }
         let items = &self.items;
         self.chosen.retain(|path| items.iter().any(|item| item.path == *path));
@@ -441,7 +524,7 @@ impl State {
     }
 
     fn tab_area(i: usize) -> D2D_RECT_F {
-        rect(WIDTH - 20.0 - 2.0 * 100.0 + i as f32 * 100.0, 60.0, 100.0, 30.0)
+        rect(WIDTH - 20.0 - 3.0 * 90.0 + i as f32 * 90.0, 60.0, 90.0, 30.0)
     }
 
     /// Left of the share button, on videos and clips.
@@ -515,6 +598,10 @@ impl State {
         (0..count).map(|i| rect(right - (count - i) as f32 * 118.0 + 6.0, row_at(3) + 10.0, 112.0, 32.0)).collect()
     }
 
+    fn open_pill() -> D2D_RECT_F {
+        rect(WIDTH - 38.0 - 130.0, row_at(7) + 10.0, 130.0, 32.0)
+    }
+
     /// The two ways the clip key can work.
     fn modes() -> impl Iterator<Item = D2D_RECT_F> {
         let y = row_at(1) + (ROW_HEIGHT - 28.0) / 2.0;
@@ -529,7 +616,7 @@ impl State {
     }
 
     /// The position every switch and slider is heading for.
-    fn goals(&self) -> [f32; 11] {
+    fn goals(&self) -> [f32; 13] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             FPS.iter().position(|&v| v == self.settings.fps).unwrap_or(1) as f32,
@@ -543,6 +630,8 @@ impl State {
             clip::LENGTHS.iter().position(|&v| v == self.settings.clip_seconds).unwrap_or(2) as f32,
             flag(self.settings.clip_auto),
             flag(self.settings.auto_kill),
+            flag(self.settings.search),
+            flag(self.settings.sounds),
         ]
     }
 
@@ -556,19 +645,78 @@ impl State {
             return false;
         }
         let now = find(&self.folder(), if self.page == 0 { "png" } else { "mp4" });
-        let same = now.len() == self.items.len()
-            && now.iter().zip(&self.items).all(|(a, b)| a.path == b.path && a.bytes == b.bytes);
+        let same = now.len() == self.listed.len() && now.iter().zip(&self.listed).all(|(a, b)| a.path == b.0 && a.bytes == b.1);
         if same {
             return false;
         }
         // A file still being written had no picture yet; try it again.
         for item in &now {
-            if self.items.iter().all(|old| old.path != item.path || old.bytes != item.bytes) {
+            if self.listed.iter().all(|old| old.0 != item.path || old.1 != item.bytes) {
                 self.thumbs.remove(&item.path);
             }
         }
         self.reload();
+        if self.typing || !self.query.is_empty() {
+            self.read_words();
+        }
         true
+    }
+
+    /// Starts reading the screenshots that have not been read yet.
+    fn read_words(&mut self) {
+        if !self.settings.search || self.reading.is_some() {
+            return;
+        }
+        let todo: Vec<(String, u64)> =
+            self.listed.iter().filter(|(path, bytes)| self.index.get(path).is_none_or(|e| e.0 != *bytes) && !search::online_only(path)).cloned().collect();
+        if !todo.is_empty() {
+            self.left = (0, todo.len());
+            self.reading = Some(search::read(todo));
+        }
+    }
+
+    /// Takes in what has been read. True to draw again.
+    fn take_words(&mut self) -> bool {
+        let Some(reading) = &self.reading else { return false };
+        let mut new = false;
+        let done = loop {
+            match reading.try_recv() {
+                Ok((path, bytes, words)) => {
+                    self.index.insert(path, (bytes, words));
+                    self.left.0 += 1;
+                    new = true;
+                }
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
+        if done {
+            self.reading = None;
+            // Pictures that are gone are forgotten.
+            let listed: HashSet<&str> = self.listed.iter().map(|l| l.0.as_str()).collect();
+            if self.page == 0 {
+                self.index.retain(|path, _| listed.contains(path.as_str()));
+            }
+        }
+        if done || new && self.left.0 % 10 == 0 {
+            search::save(&self.index);
+        }
+        // Not while a delete is waiting for its second click.
+        if new && self.page == 0 && !self.query.is_empty() && self.armed.is_none() {
+            self.reload();
+        }
+        new || done
+    }
+
+    fn search_box() -> D2D_RECT_F {
+        rect(SIDE + 190.0, 60.0, 254.0, 34.0)
+    }
+
+    fn searched(&mut self) {
+        self.typed = Instant::now();
+        (self.scroll, self.target) = (0.0, 0.0);
+        self.reload();
+        self.read_words();
     }
 
     fn folder(&self) -> String {
@@ -641,13 +789,20 @@ impl State {
             areas.push((Action::Page(i), rect(10.0, 72.0 + i as f32 * 46.0, 170.0, 40.0)));
         }
         if self.page == 3 {
-            areas.extend((0..2).map(|i| (Action::Tab(i), Self::tab_area(i))));
+            areas.extend((0..3).map(|i| (Action::Tab(i), Self::tab_area(i))));
         }
         if let Some(i) = self.edited() {
             let [_, nickname, file, cross] = Self::editor(self.place(i));
             areas.push((Action::SaveNickname, nickname));
             areas.push((Action::RenameFile, file));
             areas.push((Action::CancelEdit, cross));
+        }
+        if self.page == 0 {
+            let b = Self::search_box();
+            if !self.query.is_empty() {
+                areas.push((Action::ClearSearch, rect(b.right - 32.0, b.top, 32.0, 34.0)));
+            }
+            areas.push((Action::Search, b));
         }
         if self.page < 3 {
             if self.selecting {
@@ -670,7 +825,16 @@ impl State {
                 }
                 areas.push((Action::Open(i), area));
             }
+        } else if self.tab == 2 {
+            areas.push((Action::SearchOn, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
+            areas.push((Action::SoundsOn, rect(WIDTH - 80.0, row_at(1) + 15.0, 42.0, 22.0)));
+            areas.push((Action::Tutorial, rect(WIDTH - 132.0, row_at(2) + 10.0, 94.0, 32.0)));
+            areas.push((Action::Credits, rect(WIDTH - 132.0, row_at(3) + 10.0, 94.0, 32.0)));
         } else if self.tab == 1 {
+            if self.settings.open_key.is_some() && !self.opening {
+                areas.push((Action::ClearOpen, rect(WIDTH - 66.0, row_at(7) + 10.0, 26.0, 32.0)));
+            }
+            areas.push((Action::BindOpen, Self::open_pill()));
             areas.push((Action::Clip, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
             areas.extend(MODES.iter().zip(Self::modes()).map(|(m, a)| (Action::ClipAuto(m.1), a)));
             areas.extend(clip::LENGTHS.iter().zip(Self::segments(2, 6)).map(|(&v, a)| (Action::ClipSeconds(v), a)));
@@ -764,9 +928,24 @@ impl State {
             }
         }
         moving |= self.watch();
+        moving |= self.take_words();
+        // The glow round the search box, the delete prompt and button names.
+        let searching = self.reading.is_some() && self.typing || self.typed.elapsed().as_secs_f32() < 0.9;
+        moving |= self.page == 0 && searching;
+        moving |= self.armed.is_some_and(|(_, at)| at.elapsed().as_secs_f32() < 0.25);
+        moving |= self.hover.is_some_and(|a| tip(a, self.page).is_some()) && (0.45..0.65).contains(&self.hovered.elapsed().as_secs_f32());
         if let Some(viewer) = &mut self.viewer {
             moving |= viewer.poll();
             return moving || self.seeking;
+        }
+        // One video's length per step, like the pictures below.
+        if self.page == 1 || self.page == 2 {
+            let unread = self.visible().map(|(i, _)| &self.items[i]).find(|item| self.lengths.get(&item.path).is_none_or(|l| l.0 != item.bytes));
+            if let Some((path, bytes)) = unread.map(|item| (item.path.clone(), item.bytes)) {
+                let length = seconds_long(&path);
+                self.lengths.insert(path, (bytes, length));
+                moving = true;
+            }
         }
         // One missing picture per step, so scrolling never stalls.
         let missing = self.visible().map(|(i, _)| self.items[i].path.clone()).find(|p| !self.thumbs.contains_key(p));
@@ -862,8 +1041,10 @@ impl State {
                     let name = if item.nickname.is_empty() { age(item.modified) } else { item.nickname.clone() };
                     let name = if item.kill { format!("Kill  \u{00B7}  {name}") } else { name };
                     painter.text(&name, r(x, a.top + 16.0, 300.0, 22.0), &title, false, WHITE, shown)?;
-                    let about = format!("{:.1} MB  \u{00B7}  {}", item.bytes as f64 / 1_048_576.0, item.name);
-                    painter.text(&about, r(x, a.top + 41.0, 300.0, 18.0), &small, false, WHITE, 0.5 * shown)?;
+                    let long = self.lengths.get(&item.path).and_then(|l| l.1);
+                    let long = long.map_or_else(String::new, |t| format!("{}:{:02}  \u{00B7}  ", t / 60, t % 60));
+                    let about = format!("{long}{:.1} MB  \u{00B7}  {}", item.bytes as f64 / 1_048_576.0, item.name);
+                    painter.text(&about, r(x, a.top + 41.0, 340.0, 18.0), &small, false, WHITE, 0.55 * shown)?;
                     painter.text("\u{E768}", at(picture), &icons, true, WHITE, (0.55 + 0.45 * over) * shown)?;
                 }
                 if self.selecting {
@@ -883,26 +1064,31 @@ impl State {
                 }
                 // The folder button: always on videos, on hover for pictures.
                 let visibility = if self.selecting { 0.0 } else if self.page == 0 { over } else { shown };
+                let asking = self.armed.filter(|a| a.0 == i).map_or(0.0, |a| {
+                    let t = (a.1.elapsed().as_secs_f32() / 0.2).min(1.0);
+                    1.0 - (1.0 - t).powi(3)
+                });
+                let under = visibility * (1.0 - asking);
                 if visibility > 0.01 {
                     let b = self.reveal_button(a);
                     painter.fill(at(b), 8.0 * s, 0x000000, 0.65 * visibility)?;
                     painter.fill(at(b), 8.0 * s, WHITE, (0.08 + 0.18 * glow(Action::Reveal(i))) * visibility)?;
                     painter.text("\u{E838}", at(b), &icons, true, WHITE, visibility)?;
                 }
-                if self.page > 0 && visibility > 0.01 {
+                if self.page > 0 && under > 0.01 {
                     for (b, glyph, action) in
                         [(self.rename_button(a), "\u{E70F}", Action::Rename(i)), (self.trim_button(a), "\u{E8C6}", Action::Trim(i))]
                     {
-                        painter.fill(at(b), 8.0 * s, 0x000000, 0.65 * visibility)?;
-                        painter.fill(at(b), 8.0 * s, WHITE, (0.08 + 0.18 * glow(action)) * visibility)?;
-                        painter.text(glyph, at(b), &icons, true, WHITE, visibility)?;
+                        painter.fill(at(b), 8.0 * s, 0x000000, 0.65 * under)?;
+                        painter.fill(at(b), 8.0 * s, WHITE, (0.08 + 0.18 * glow(action)) * under)?;
+                        painter.text(glyph, at(b), &icons, true, WHITE, under)?;
                     }
                 }
-                if visibility > 0.01 {
+                if under > 0.01 {
                     let b = self.share_button(a);
-                    painter.fill(at(b), 8.0 * s, 0x000000, 0.65 * visibility)?;
-                    painter.fill(at(b), 8.0 * s, WHITE, (0.08 + 0.18 * glow(Action::Share(i))) * visibility)?;
-                    painter.text("\u{E72D}", at(b), &icons, true, WHITE, visibility)?;
+                    painter.fill(at(b), 8.0 * s, 0x000000, 0.65 * under)?;
+                    painter.fill(at(b), 8.0 * s, WHITE, (0.08 + 0.18 * glow(Action::Share(i))) * under)?;
+                    painter.text("\u{E72D}", at(b), &icons, true, WHITE, under)?;
                 }
                 // Delete turns solid white after one click; the second click does it.
                 let visibility = if armed { 1.0 } else { visibility };
@@ -913,9 +1099,12 @@ impl State {
                     painter.fill(at(b), 8.0 * s, WHITE, lit * visibility)?;
                     painter.text("\u{E74D}", at(b), &icons, true, if armed { 0x000000 } else { WHITE }, visibility)?;
                     if armed {
-                        let note = rect(b.left - 154.0, b.top, 148.0, b.bottom - b.top);
-                        painter.fill(at(note), 8.0 * s, 0x000000, 0.85)?;
-                        painter.text("Click again to delete", at(note), &small, true, WHITE, 1.0)?;
+                        // It grows out of the bin.
+                        let note = rect(b.left - 6.0 - 148.0 * asking, b.top, 148.0 * asking, b.bottom - b.top);
+                        painter.fill(at(note), 8.0 * s, 0x101010, asking)?;
+                        if asking > 0.7 {
+                            painter.text("Click again to delete", at(note), &small, true, WHITE, (asking - 0.7) / 0.3)?;
+                        }
                     }
                 }
             }
@@ -947,6 +1136,7 @@ impl State {
                     1 => "No videos yet. Hold PrtScn to record.",
                     _ => "No clips yet. Turn clipping on under Settings.",
                 };
+                let empty = if self.page == 0 && !self.query.is_empty() { "No screenshot matches that." } else { empty };
                 painter.text(empty, r(SIDE, 280.0, INNER, 30.0), &painter.font(14.0 * s, false)?, true, WHITE, 0.55 * shown)?;
             }
             painter.unclip();
@@ -959,6 +1149,35 @@ impl State {
                 (n, _) => format!("{n} clips"),
             };
             painter.text(&count, r(SIDE, 86.0 + rise, 300.0, 20.0), &body, false, WHITE, 0.5 * shown)?;
+            if self.page == 0 {
+                let b = Self::search_box();
+                let time = self.shine.elapsed().as_secs_f32();
+                // The same drifting white light as the box dragged for a screenshot.
+                let lively = if self.reading.is_some() && self.typing {
+                    1.0
+                } else {
+                    (1.0 - self.typed.elapsed().as_secs_f32() / 0.9).clamp(0.0, 1.0)
+                };
+                if lively > 0.01 {
+                    painter.halo(at(b), s, time, lively * shown)?;
+                }
+                painter.fill(at(b), 17.0 * s, 0x000000, 0.9 * shown)?;
+                painter.fill(at(b), 17.0 * s, WHITE, (if self.typing { 0.14 } else { 0.08 + 0.06 * glow(Action::Search) }) * shown)?;
+                painter.text("\u{E721}", r(b.left + 4.0, b.top, 28.0, 34.0), &painter.icons(12.0 * s)?, true, WHITE, 0.6 * shown)?;
+                let (words, strength) = if self.query.is_empty() && !self.typing {
+                    ((if self.settings.search { "Search words or names" } else { "Search names" }).to_string(), 0.45)
+                } else {
+                    (format!("{}{}", self.query, if self.typing { "|" } else { "" }), 1.0)
+                };
+                painter.text(&words, r(b.left + 36.0, b.top, b.right - b.left - 70.0, 34.0), &body, false, WHITE, strength * shown)?;
+                if !self.query.is_empty() {
+                    painter.text("\u{E8BB}", r(b.right - 32.0, b.top, 30.0, 34.0), &painter.icons(8.0 * s)?, true, WHITE, 0.7 * shown)?;
+                }
+                if self.reading.is_some() && self.typing {
+                    let note = format!("Reading {} of {}", self.left.0, self.left.1);
+                    painter.text(&note, r(b.left + 12.0, b.bottom + 1.0, 200.0, 16.0), &small, false, WHITE, 0.55 * shown)?;
+                }
+            }
             let button = |x: f32, w: f32, label: &str, action: Action, solid: bool| -> Result<()> {
                 let b = r(x, 60.0, w, 34.0);
                 painter.fill(b, 8.0 * s, WHITE, if solid { 1.0 } else { 0.08 + 0.1 * glow(action) })?;
@@ -1006,7 +1225,35 @@ impl State {
                 painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(action)) * shown)?;
                 painter.text(label, b, &body, true, WHITE, shown)
             };
-            if self.tab == 1 {
+            if self.tab == 2 {
+                row(0, "Search inside screenshots", "Finds the words in them. Stays on this PC")?;
+                row(1, "Sound effects", "For screenshots, clips and recording")?;
+                row(2, "Tutorial", "See how everything works again")?;
+                toggle(0, Action::SearchOn, self.anim[11])?;
+                toggle(1, Action::SoundsOn, self.anim[12])?;
+                button(2, "Show", Action::Tutorial)?;
+                row(3, "Picture credits", "Who made the example art in the tutorial")?;
+                button(3, "Open", Action::Credits)?;
+            } else if self.tab == 1 {
+                row(7, "Key that opens Clips", if self.opening { "Press it with Ctrl, Alt or Shift. Esc cancels" } else { "Opens Lumen on your clips from anywhere" })?;
+                let pill = Self::open_pill();
+                let pill = rect(pill.left * s, (pill.top + rise) * s, 130.0 * s, 32.0 * s);
+                let lit = if self.opening { 1.0 } else { 0.08 + 0.1 * glow(Action::BindOpen) };
+                painter.fill(pill, 16.0 * s, WHITE, lit * shown)?;
+                let name = if self.opening {
+                    match clip::held_modifiers() {
+                        0 => "Press keys".into(),
+                        held => clip::modifier_names(held) + "...",
+                    }
+                } else {
+                    self.settings.open_key.map_or_else(|| "Set a key".into(), |k| clip::key_name(k.0, k.1))
+                };
+                let words = D2D_RECT_F { right: pill.right - 20.0 * s, left: pill.left + 6.0 * s, ..pill };
+                painter.text(&name, words, &small, true, if self.opening { 0x000000 } else { WHITE }, shown)?;
+                if self.settings.open_key.is_some() && !self.opening {
+                    let cross = D2D_RECT_F { left: pill.right - 26.0 * s, right: pill.right - 2.0 * s, ..pill };
+                    painter.text("\u{E8BB}", cross, &painter.icons(8.0 * s)?, true, WHITE, (0.45 + 0.55 * glow(Action::ClearOpen)) * shown)?;
+                }
                 row(0, "Always-on clipping", "Keeps the last 3 minutes ready to save")?;
                 row(1, "When I press the key", "Pick the length, or save at once")?;
                 let auto = self.settings.clip_auto;
@@ -1090,15 +1337,29 @@ impl State {
             }
         }
 
+        // The name of the button under the mouse, once it has rested there.
+        let named = self.hover.filter(|_| self.hovered.elapsed().as_secs_f32() > 0.45 && self.armed.is_none());
+        let named = named.and_then(|a| Some((tip(a, self.page)?, self.areas().into_iter().find(|x| x.0 == a)?.1)));
+        let label = |painter: &Painter| -> Result<()> {
+            let Some((text, b)) = named else { return Ok(()) };
+            let width = text.chars().count() as f32 * 6.4 + 18.0;
+            let x = ((b.left + b.right - width) / 2.0).clamp(6.0, self.size.0 - width - 6.0);
+            // Under the button, or over it at the bottom of the window.
+            let y = if b.bottom + 26.0 > self.size.1 { b.top - 23.0 } else { b.bottom + 3.0 };
+            painter.fill(r(x, y, width, 20.0), 6.0 * s, 0x2A2A2A, 1.0)?;
+            painter.text(text, r(x, y, width, 20.0), &painter.font(10.5 * s, false)?, true, WHITE, 1.0)
+        };
+
         if self.full {
+            label(painter)?;
             painter.end()?;
             return unsafe { BitBlt(dc, 0, 0, client.right, client.bottom, Some(dib.dc), 0, 0, SRCCOPY) };
         }
 
         if self.page == 3 {
             let first = Self::tab_area(0);
-            painter.fill(r(first.left - 2.0, 58.0, 204.0, 34.0), 17.0 * s, WHITE, 0.07)?;
-            for (i, label) in ["General", "Clipping"].iter().enumerate() {
+            painter.fill(r(first.left - 2.0, 58.0, 274.0, 34.0), 17.0 * s, WHITE, 0.07)?;
+            for (i, label) in ["General", "Clipping", "More"].iter().enumerate() {
                 let a = Self::tab_area(i);
                 let on = self.tab == i;
                 if on {
@@ -1129,6 +1390,7 @@ impl State {
             painter.fill(r(x, 0.0, 46.0, 40.0), 0.0, rgb, alpha)?;
             painter.text(glyph, r(x, 0.0, 46.0, 40.0), &painter.icons(10.0 * s)?, true, WHITE, 1.0)?;
         }
+        label(painter)?;
         painter.end()?;
 
         unsafe {
@@ -1137,6 +1399,9 @@ impl State {
     }
 
     fn click(&mut self, window: HWND, action: Action) -> bool {
+        if !matches!(action, Action::Search | Action::ClearSearch) {
+            self.typing = false;
+        }
         if !matches!(action, Action::Delete(_)) {
             self.armed = None;
         }
@@ -1150,6 +1415,40 @@ impl State {
                 }
             }
             Action::Profile => hud::play(PROFILE),
+            Action::Search => {
+                self.typing = true;
+                self.editing = None;
+                self.searched();
+            }
+            Action::ClearSearch => {
+                self.query.clear();
+                self.searched();
+            }
+            Action::BindOpen => {
+                self.opening = true;
+                self.binding = None;
+            }
+            Action::ClearOpen => self.settings.open_key = None,
+            Action::SearchOn => {
+                self.settings.search = !self.settings.search;
+                if !self.settings.search {
+                    // Off also means what was read is not kept.
+                    self.reading = None;
+                    self.index.clear();
+                    search::forget();
+                }
+            }
+            Action::SoundsOn => self.settings.sounds = !self.settings.sounds,
+            Action::Tutorial => crate::start(Some("--tutorial")),
+            Action::Credits => {
+                if let Ok(folder) = crate::setup::install_folder() {
+                    let file = folder.join("CREDITS.txt");
+                    let _ = std::fs::create_dir_all(&folder);
+                    if std::fs::write(&file, include_str!("../CREDITS.md")).is_ok() {
+                        let _ = std::process::Command::new("notepad").arg(file).spawn();
+                    }
+                }
+            }
             Action::PlayPause => {
                 if let Some(viewer) = &mut self.viewer {
                     viewer.toggle();
@@ -1195,7 +1494,7 @@ impl State {
             Action::Tab(tab) => {
                 if tab != self.tab {
                     self.tab = tab;
-                    self.binding = None;
+                    (self.binding, self.opening) = (None, false);
                     self.turned = Instant::now();
                 }
             }
@@ -1232,6 +1531,8 @@ impl State {
             Action::Page(page) if page != self.page => {
                 self.viewer = None;
                 self.page = page;
+                self.query.clear();
+                (self.typing, self.opening) = (false, false);
                 self.editing = None;
                 self.binding = None;
                 (self.scroll, self.target) = (0.0, 0.0);
@@ -1292,7 +1593,8 @@ impl State {
             Action::Page(_) | Action::ChangeVideos | Action::ChangePictures => {}
         }
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
-            | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::RemoveKey(_) | Action::AutoKill) {
+            | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::RemoveKey(_) | Action::AutoKill
+            | Action::ClearOpen | Action::SearchOn | Action::SoundsOn) {
             let _ = self.settings.save();
         }
         false
@@ -1496,6 +1798,48 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     }
                     redraw(window);
                 }
+            }
+            WM_CHAR if state.typing && state.editing.is_none() => {
+                match wparam.0 {
+                    8 => {
+                        state.query.pop();
+                        state.searched();
+                    }
+                    13 => state.typing = false,
+                    code => {
+                        if let Some(c) = char::from_u32(code as u32).filter(|c| !c.is_control()) {
+                            if state.query.chars().count() < 40 {
+                                state.query.push(c);
+                                state.searched();
+                            }
+                        }
+                    }
+                }
+                redraw(window);
+            }
+            // Esc clears the search before it closes anything.
+            WM_KEYDOWN if state.typing && wparam.0 == VK_ESCAPE.0 as usize => {
+                state.typing = false;
+                state.query.clear();
+                state.searched();
+                redraw(window);
+            }
+            WM_KEYDOWN if state.typing => {}
+            WM_KEYUP | WM_SYSKEYUP if state.opening => redraw(window),
+            WM_KEYDOWN | WM_SYSKEYDOWN if state.opening => {
+                let vk = wparam.0 as u32;
+                if !matches!(vk, 0x10..=0x12 | 0x5B | 0x5C) {
+                    let mods = clip::held_modifiers();
+                    if vk == u32::from(VK_ESCAPE.0) {
+                        state.opening = false;
+                    } else if mods != 0 || (0x70..=0x87).contains(&vk) {
+                        // It is taken from every program, so a bare letter will not do.
+                        state.settings.open_key = Some((vk, mods));
+                        let _ = state.settings.save();
+                        state.opening = false;
+                    }
+                }
+                redraw(window);
             }
             WM_CHAR if state.editing.is_some() => {
                 if wparam.0 == 13 {
@@ -1701,7 +2045,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             editing: None,
             tab: 0,
             binding: None,
-            anim: [0.0; 11],
+            anim: [0.0; 13],
             hovered: Instant::now(),
             turned: Instant::now(),
             shine: Instant::now(),
@@ -1710,6 +2054,15 @@ pub fn show(page: Option<usize>) -> Result<()> {
             seeking: false,
             size: (WIDTH, HEIGHT),
             watched: Instant::now(),
+            listed: Vec::new(),
+            lengths: HashMap::new(),
+            query: String::new(),
+            typing: false,
+            typed: Instant::now() - std::time::Duration::from_secs(9),
+            index: search::load(),
+            reading: None,
+            left: (0, 0),
+            opening: false,
         };
         state.page = page.unwrap_or(0);
         state.marker = state.page as f32;

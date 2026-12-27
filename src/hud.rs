@@ -270,6 +270,7 @@ pub fn countdown(screen: RECT, stop: HANDLE) -> Result<bool> {
 /// "Screenshot saved", with a small picture of it. Copies it too. A click opens
 /// Lumen. It stays while the mouse is on it.
 pub fn captured(shot: &Shot, path: &str) -> Result<()> {
+    crate::chime::play(crate::chime::Chime::Shot);
     // A newer screenshot replaces the older notification.
     unsafe {
         if let Ok(old) = FindWindowW(w!("STATIC"), w!("Lumen shot")) {
@@ -411,6 +412,7 @@ pub fn reveal(path: &str) {
 /// "Video saved" with where it went. It stays while the mouse is on it; a click
 /// plays the video, the folder button shows the file.
 pub fn saved(screen: RECT, path: &str, mic_missing: bool) -> Result<()> {
+    crate::chime::play(crate::chime::Chime::Stop);
     const WAIT: Duration = Duration::from_secs(5);
     // Clear of the taskbar.
     let screen = work_area(screen);
