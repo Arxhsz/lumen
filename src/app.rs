@@ -1582,7 +1582,7 @@ impl State {
             } else if self.tab == 4 {
                 row(0, "Video size", "For recordings. Full is your screen's own")?;
                 row(1, "Clip size", "Below Full, kill text is harder to read")?;
-                row(2, "Screenshot size", "Only the saved file. Copying text stays sharp")?;
+                row(2, "Screenshot size", "Only the saved file. The clipboard copy stays full")?;
                 for line in 0..3 {
                     let labels = config::SIZES.map(|v| if v == 0 { "Full".into() } else { format!("{v}p") });
                     slider(line, &labels, &config::SIZES.map(|v| Action::Size(line, v)), self.anim[17 + line])?;

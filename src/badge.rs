@@ -81,7 +81,8 @@ fn run() -> Result<()> {
         let window = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             class.lpszClassName, w!("Lumen clipping"), WS_POPUP,
-            work.right - side - 16, work.top + 16, side, side, None, None, Some(instance), None,
+            // Below where a full screen window has its close button.
+            work.right - side - 16, work.top + (48.0 * scale) as i32, side, side, None, None, Some(instance), None,
         )?;
         let painter = Painter::new(true)?;
         let mut dib = Dib::new(side, side)?;

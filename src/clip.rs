@@ -440,6 +440,9 @@ fn session(stop: HANDLE) -> Result<()> {
     let mut card = gpu::Gpu::new(monitor, &current.0.to_string_lossy(), width, height, fps, mbps, hevc, false)?;
     let mut current_start = 0i64;
     let mut watching = Source::Screen(monitor);
+    // What the focus has been followed to, noted with each clip so a wrong
+    // screen can be traced.
+    let mut followed: VecDeque<(Instant, String)> = VecDeque::new();
     let mut candidate = focused();
     if let Some(source) = candidate {
         if card.watch(source).is_ok() {
@@ -504,7 +507,14 @@ fn session(stop: HANDLE) -> Result<()> {
             if let Some(source) = next_source.filter(|s| *s != watching) {
                 // Some windows refuse to be captured: take their screen instead.
                 match card.watch(source).or_else(|_| card.watch(Source::Screen(front_screen().0))) {
-                    Ok(()) => watching = source,
+                    Ok(()) => {
+                        watching = source;
+                        let what = if matches!(source, Source::Screen(_)) { "screen of" } else { "window of" };
+                        followed.push_back((Instant::now(), format!("{what} {} at {:?}", front_program().0, front_screen().1.left)));
+                        if followed.len() > 6 {
+                            followed.pop_front();
+                        }
+                    }
                     Err(error) => break Err(error),
                 }
             }
@@ -595,6 +605,8 @@ fn session(stop: HANDLE) -> Result<()> {
             // A kill, or "save now": the chosen length. Otherwise everything,
             // for the length to be picked in the window.
             save(&pieces, now, &settings, by_kill);
+            let seen: Vec<String> = followed.iter().rev().map(|(at, what)| format!("{what}, {} s ago", at.elapsed().as_secs())).collect();
+            log(&format!("clip saved; followed: {}", seen.join("; ")));
         }
 
         if checked.elapsed() >= Duration::from_secs(2) {
