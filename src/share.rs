@@ -49,11 +49,34 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Runs `gh api` and returns what `pick` selects from the answer.
-fn api(method: &str, path: &str, body: Option<&str>, pick: &str) -> Result<String> {
+/// GitHub's own command line program.
+fn gh() -> Command {
     // A program started before gh was installed does not have it on its path yet.
     let installed = std::env::var("ProgramFiles").map(|p| format!("{p}\\GitHub CLI\\gh.exe"));
-    let mut command = Command::new(installed.ok().filter(|p| std::path::Path::new(p).exists()).unwrap_or_else(|| "gh".into()));
+    Command::new(installed.ok().filter(|p| std::path::Path::new(p).exists()).unwrap_or_else(|| "gh".into()))
+}
+
+/// Makes sure there is a GitHub sign-in, opening GitHub's own if not. Lumen
+/// never sees the password. False if the person closed it.
+pub fn sign_in() -> Result<bool> {
+    let quiet = |args: &[&str]| gh().args(args).creation_flags(0x0800_0000).output();
+    let status = quiet(&["auth", "status", "--hostname", "github.com"])
+        .map_err(|_| failed("Sharing needs the GitHub CLI. Get it from cli.github.com, then try again."))?;
+    if status.status.success() {
+        return Ok(true);
+    }
+    // Its own window, to show the code to type on GitHub.
+    let done = gh()
+        .args(["auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web"])
+        .creation_flags(0x0000_0010)
+        .status()
+        .map_err(|e| failed(e.to_string()))?;
+    Ok(done.success())
+}
+
+/// Runs `gh api` and returns what `pick` selects from the answer.
+fn api(method: &str, path: &str, body: Option<&str>, pick: &str) -> Result<String> {
+    let mut command = gh();
     command.args(["api", "-X", method, path]).creation_flags(0x0800_0000); // no console window
     if !pick.is_empty() {
         command.args(["--jq", pick]);

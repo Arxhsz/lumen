@@ -143,6 +143,12 @@ fn held(key: u32) -> bool {
 
 /// Uploads one clip, with a card in the corner saying how it is going.
 fn share_file(path: String) -> Result<()> {
+    let asking = hud::notice("Checking your GitHub sign-in", "A window opens if you need to sign in")?;
+    let signed_in = share::sign_in();
+    drop(asking);
+    if !signed_in? {
+        return Ok(());
+    }
     let waiting = hud::notice("Encrypting and uploading...", "This can take a while for videos")?;
     let mut card = Some(waiting);
     let link = share::share(&path, &mut |part, parts| {
