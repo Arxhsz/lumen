@@ -123,6 +123,10 @@ Both ask first, and files go to the Recycle Bin.
 
 Save folders can be on an external drive, a disk image or a network share. Videos and clips are written on the PC first, then moved across. If the folder cannot be reached they stay on the PC and move when it is back.
 
+## Which screen is clipped
+
+By default clipping follows the window you are using. *Settings, Clipping, Screen to clip* can hold it to one screen instead; screens are numbered left to right.
+
 ## Microphone
 
 *Settings, Clipping, Microphone* picks which one videos and clips record: click to step through them. The bar moves when you talk, and turns red if it is muted. A clip saved while it is muted tells you.
@@ -132,7 +136,7 @@ Save folders can be on an external drive, a disk image or a network share. Video
 *Settings, Overlay* puts FPS, frame time, 1% low, processor, graphics card and memory on screen, each with a small graph. Drag it where you like and pin it; pinned, clicks go through it. Pick what it shows, its size and how solid it is. It is off until you switch it on.
 
 - It reads whichever game is in front: one Lumen knows, or anything full screen. With *Only in games* off, any window.
-- It does not put anything inside the game. FPS counts what reaches your screen, so it tops out at the monitor's refresh rate.
+- It does not put anything inside the game. FPS is what the game itself draws, even above your monitor's refresh rate, as reported by Windows. That needs an administrator or a member of *Performance Log Users*; otherwise, and for games Windows cannot report on, the panel counts what reaches the screen and says *on screen*.
 - It is never in your recordings, and cannot draw over old-style exclusive full screen.
 
 ## Updates

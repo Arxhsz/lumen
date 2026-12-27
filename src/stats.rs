@@ -1,9 +1,11 @@
 //! The performance panel: frames per second and graphs, drawn over a game.
-//! Nothing is put inside the game, so anti-cheat has nothing to object to:
-//! frames are counted as Windows shows the game's window, which means the
-//! number tops out at the monitor's refresh rate. It is never in recordings.
+//! Nothing is put inside the game, so anti-cheat has nothing to object to.
+//! Frames are what the game hands to Windows (see `trace`); where that cannot
+//! be heard, what Windows shows of its window, which tops out at the monitor's
+//! refresh rate. The panel is never in recordings.
 use crate::config::{self, Settings};
 use crate::draw::{rect, Dib, Painter};
+use crate::trace::Presents;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -30,6 +32,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const RUNNING: PCWSTR = w!("LumenStats");
+const SESSION: &str = "LumenFrames";
 const STOP: PCWSTR = w!("LumenStatsStop");
 
 /// What can be shown, as bits of `Settings::stats_items`.
@@ -461,6 +464,8 @@ pub fn run() -> Result<()> {
         let mut panel = Panel { window, painter: Painter::new(true)?, dib: Dib::new(10, 10)?, rows: rows() };
         let mut gpu = Gpu::open();
         let mut frames: Option<Frames> = None;
+        let (mut presents, mut refused): (Option<Presents>, bool) = (None, false);
+        let (mut followed, mut since) = (HWND::default(), Instant::now());
         let mut before = processor();
         let (mut settings, mut stamped) = (config::load()?, stamp());
         let mut games = crate::kills::list();
@@ -507,18 +512,46 @@ pub fn run() -> Result<()> {
             // Whatever is in front while the panel shows: a game, or with "Only in
             // games" off, or while it is being placed, any window.
             let target = (visible && front != window && !front.is_invalid()).then_some(front);
-            if frames.as_ref().map(|f| f.window) != target {
-                if target.is_some() && device.is_none() {
+            if let Some(front) = target {
+                if presents.is_none() && !refused {
+                    presents = Presents::open(SESSION);
+                    refused = presents.is_none();
+                }
+                if front != followed {
+                    (followed, since) = (front, Instant::now());
+                }
+                if let Some(presents) = &presents {
+                    let mut program = 0;
+                    GetWindowThreadProcessId(front, Some(&mut program));
+                    presents.follow(program);
+                }
+            }
+            // What the game itself hands over, if any of it has been heard lately.
+            let told = presents.as_ref().filter(|_| target.is_some()).map(Presents::times).unwrap_or_default();
+            let told = told.last().is_some_and(|&last| clock() - last < 25_000_000).then_some(told);
+            // Otherwise the screen is counted, once there has been time to hear.
+            let waited = presents.is_none() || since.elapsed() > Duration::from_secs(3);
+            let wanted = target.filter(|_| told.is_none() && waited);
+            if frames.as_ref().map(|f| f.window) != wanted {
+                if wanted.is_some() && device.is_none() {
                     device = graphics().inspect_err(|e| crate::log(&format!("performance panel graphics: {}", e.message()))).ok();
                 }
-                frames = target.zip(device.as_ref()).and_then(|(window, device)| Frames::watch(device, window).ok());
+                frames = wanted.zip(device.as_ref()).and_then(|(window, device)| Frames::watch(device, window).ok());
             }
 
             if visible {
-                let times: Vec<i64> = frames.as_ref().and_then(|f| f.times.lock().ok().map(|t| t.iter().copied().collect())).unwrap_or_default();
-                let rate = rates(&times, clock());
+                // What is heard arrives up to a second late, so it is measured
+                // up to its own last frame.
+                let rate = match &told {
+                    Some(times) => rates(times, times.last().copied().unwrap_or_default()),
+                    None => {
+                        let times: Vec<i64> = frames.as_ref().and_then(|f| f.times.lock().ok().map(|t| t.iter().copied().collect())).unwrap_or_default();
+                        rates(&times, clock())
+                    }
+                };
+                let screen = told.is_none();
                 let rows = &mut panel.rows;
-                rows[0].say(rate.map(|r| r.0), rate.map_or_else(String::new, |r| format!("{:.0}", r.0)), rate.map_or_else(String::new, |r| format!("1% low {:.0}", r.2)));
+                rows[0].say(rate.map(|r| r.0), rate.map_or_else(String::new, |r| format!("{:.0}", r.0)), rate.map_or_else(String::new, |r| if screen { "on screen".into() } else { format!("1% low {:.0}", r.2) }));
                 rows[1].say(rate.map(|r| r.1), rate.map_or_else(String::new, |r| format!("{:.1} ms", r.1)), "slowest".into());
                 if ticks % 2 == 1 {
                     let now = processor();

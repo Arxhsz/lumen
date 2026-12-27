@@ -205,6 +205,7 @@ enum Action {
     StatsGames,
     StatsPin,
     Microphone,        // the next one along
+    ClipScreen(usize), // 0 follows; otherwise that screen, counted from 1
     EditWords,
     ShareWords,
     Share(usize),
@@ -269,7 +270,7 @@ struct State {
     ticked: Instant,                  // when the countdown on a live link was last drawn
     tab: usize, // which half of Settings
     binding: Option<usize>, // which clip key is being chosen
-    anim: [f32; 25],        // where each switch and slider is on its way
+    anim: [f32; 26],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
@@ -548,6 +549,8 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::Tab(_) => "FPS and graphs over your game",
         Action::StatsPin => "Pinned, it stays put and clicks go through it",
         Action::Microphone => "Click for the next microphone",
+        Action::ClipScreen(0) => "Records whichever screen you are using",
+        Action::ClipScreen(_) => "Screens are numbered left to right",
         Action::Stats => "Shows or hides the panel",
         Action::StatsItem(_) => "Show this or not",
         Action::StatsGraphs => "Small graphs under the numbers",
@@ -877,7 +880,7 @@ impl State {
     }
 
     /// The position every switch and slider is heading for.
-    fn goals(&self) -> [f32; 25] {
+    fn goals(&self) -> [f32; 26] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             FPS.iter().position(|&v| v == self.settings.fps).unwrap_or(1) as f32,
@@ -905,6 +908,7 @@ impl State {
             flag(self.settings.stats_in_games),
             self.settings.stats_size as f32,
             crate::stats::SOLIDS.iter().position(|&v| v == self.settings.stats_opacity).unwrap_or(2) as f32,
+            clip::screens().iter().take(4).position(|s| s.name == self.settings.clip_screen).map_or(0.0, |i| i as f32 + 1.0),
         ]
     }
 
@@ -1254,6 +1258,8 @@ impl State {
             }
             areas.push((Action::BindOpen, Self::open_pill()));
             areas.push((Action::Microphone, Self::mic_button()));
+            let count = clip::screens().len().min(4) + 1;
+            areas.extend((0..count).map(Action::ClipScreen).zip(Self::segments(9, count)));
             areas.push((Action::Clip, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
             areas.extend(MODES.iter().zip(Self::modes()).map(|(m, a)| (Action::ClipAuto(m.1), a)));
             areas.extend(clip::LENGTHS.iter().zip(Self::segments(2, 6)).map(|(&v, a)| (Action::ClipSeconds(v), a)));
@@ -1312,7 +1318,9 @@ impl State {
         }
         let Some((ear, listening)) = self.ear.as_mut() else { return false };
         listening.discard();
-        let now = (ear.muted(), (ear.level().sqrt() * 50.0).round() / 50.0);
+        // Up at once, down over a few steps, so it can be followed.
+        let level = ear.level().sqrt().max(self.heard.1 * 0.82);
+        let now = (ear.muted(), (level * 48.0).floor() / 48.0);
         std::mem::replace(&mut self.heard, now) != now
     }
 
@@ -1796,7 +1804,7 @@ impl State {
                 slider(4, &crate::stats::SOLIDS.map(|v| format!("{v}%")), &crate::stats::SOLIDS.map(Action::StatsSolid), self.anim[24])?;
                 toggle(5, Action::StatsGames, self.anim[22])?;
                 button(6, if pinned { "Move it" } else { "Pin it" }, Action::StatsPin)?;
-                painter.text("FPS counts what reaches your screen, so it tops out at the monitor's refresh rate.",
+                painter.text("FPS is the game's own. Where Windows cannot report it, the panel says \"on screen\".",
                     r(SIDE + 18.0, row_at(7) + rise, INNER - 36.0, 20.0), &small, false, WHITE, 0.45 * shown)?;
             } else if self.tab == 4 {
                 row(0, "Video size", "For recordings. Full is your screen's own")?;
@@ -1877,6 +1885,17 @@ impl State {
                 row(2, "Clip length", if auto { "How far back each clip goes" } else { "Where the trim starts" })?;
                 row(3, "Clip keys", if self.binding.is_some() { "Press them. Esc cancels" } else { "Any of these saves a clip" })?;
                 row(6, "Sound in clips", "PC is friends and game, Mic is you. Videos use this too")?;
+                let screens = clip::screens();
+                let chosen = screens.iter().take(4).position(|s| s.name == self.settings.clip_screen);
+                let about = match chosen.map(|i| (i + 1, &screens[i])) {
+                    None => "Follows the window you are using".to_string(),
+                    Some((n, s)) => format!("Stays on screen {n}: {}x{}{}", s.area.right - s.area.left, s.area.bottom - s.area.top, if s.main { ", your main one" } else { "" }),
+                };
+                row(9, "Screen to clip", &about)?;
+                let count = screens.len().min(4) + 1;
+                let labels: Vec<String> = (0..count).map(|n| if n == 0 { "Auto".into() } else { n.to_string() }).collect();
+                let actions: Vec<Action> = (0..count).map(Action::ClipScreen).collect();
+                slider(9, &labels, &actions, self.anim[25])?;
                 let (muted, level) = self.heard;
                 row(8, "Microphone", if self.ear.is_none() {
                     "No microphone found"
@@ -1891,12 +1910,14 @@ impl State {
                 let b = r(b.left, b.top + rise, b.right - b.left, 32.0);
                 painter.fill(b, 8.0 * s, WHITE, (0.08 + 0.1 * glow(Action::Microphone)) * shown)?;
                 painter.text(&name, b, &small, true, WHITE, shown)?;
-                let y = row_at(8) + 23.0 + rise;
-                painter.fill(r(WIDTH - 350.0, y, 104.0, 6.0), 2.0 * s, WHITE, 0.14 * shown)?;
-                if muted {
-                    painter.fill(r(WIDTH - 350.0, y, 104.0, 6.0), 2.0 * s, RED, 0.8 * shown)?;
-                } else if level > 0.0 {
-                    painter.fill(r(WIDTH - 350.0, y, 104.0 * level.min(1.0), 6.0), 2.0 * s, WHITE, shown)?;
+                const BARS: usize = 24;
+                for n in 0..BARS {
+                    // Taller to the right, lit as far as the sound reaches.
+                    let tall = 6.0 + 16.0 * n as f32 / BARS as f32;
+                    let bar = r(WIDTH - 392.0 + n as f32 * 6.0, row_at(8) + 37.0 - tall + rise, 4.0, tall);
+                    let lit = !muted && (n as f32) < level * BARS as f32;
+                    let (colour, alpha) = if muted { (RED, 0.55) } else { (WHITE, if lit { 1.0 } else { 0.14 }) };
+                    painter.fill(bar, 1.0 * s, colour, alpha * shown)?;
                 }
                 row(4, "Auto clip kills (beta)", "Saves 30 seconds when a game says you got one")?;
                 row(5, "Kill words and games", "Change what it looks for")?;
@@ -2345,6 +2366,10 @@ impl State {
                 self.settings.mic = self.mics.get(next).map_or_else(String::new, |m| m.0.clone());
                 (self.ear, self.tried) = (None, Instant::now() - Duration::from_secs(9));
             }
+            Action::ClipScreen(n) => {
+                let screens = clip::screens();
+                self.settings.clip_screen = n.checked_sub(1).and_then(|i| screens.get(i)).map_or_else(String::new, |s| s.name.clone());
+            }
             // Moving it needs it on the screen, so that switches it on too.
             Action::StatsPin => {
                 if crate::stats::pinned() || !self.settings.stats {
@@ -2443,7 +2468,7 @@ impl State {
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
             | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::UiSoundsOn | Action::QuietOn | Action::RemoveKey(_) | Action::AutoKill
             | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Size(..)
-            | Action::StatsItem(_) | Action::StatsGraphs | Action::StatsSize(_) | Action::StatsSolid(_) | Action::StatsGames | Action::Microphone) {
+            | Action::StatsItem(_) | Action::StatsGraphs | Action::StatsSize(_) | Action::StatsSolid(_) | Action::StatsGames | Action::Microphone | Action::ClipScreen(_)) {
             let _ = self.settings.save();
         }
         if matches!(action, Action::Countdown | Action::OpenWindow | Action::UiSoundsOn | Action::QuietOn | Action::AutoKill
@@ -2996,7 +3021,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             ticked: Instant::now(),
             tab: 0,
             binding: None,
-            anim: [0.0; 25],
+            anim: [0.0; 26],
             hovered: Instant::now(),
             turned: Instant::now(),
             shine: Instant::now(),

@@ -18,7 +18,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{BOOL, w, Result, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, MonitorFromWindow, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -286,9 +286,45 @@ fn front_screen() -> (HMONITOR, RECT) {
     }
 }
 
+pub struct Screen {
+    handle: HMONITOR,
+    pub name: String, // Windows' name for it, such as \\.\DISPLAY1
+    pub area: RECT,
+    pub main: bool,
+}
+
+/// The screens, left to right.
+pub fn screens() -> Vec<Screen> {
+    unsafe extern "system" fn each(handle: HMONITOR, _: HDC, _: *mut RECT, to: LPARAM) -> BOOL {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(handle, &mut info.monitorInfo).as_bool() {
+            let name = String::from_utf16_lossy(&info.szDevice);
+            (*(to.0 as *mut Vec<Screen>)).push(Screen {
+                handle,
+                name: name.trim_end_matches('\0').to_string(),
+                area: info.monitorInfo.rcMonitor,
+                main: info.monitorInfo.dwFlags & 1 != 0,
+            });
+        }
+        true.into()
+    }
+    let mut all: Vec<Screen> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut all as *mut _ as isize));
+    }
+    all.sort_by_key(|s| (s.area.left, s.area.top));
+    all
+}
+
+/// The screen clipping is held to, if one is chosen and it is plugged in.
+fn held(name: &str) -> Option<Screen> {
+    screens().into_iter().find(|s| s.name == name)
+}
+
 /// The largest screen's size, or less if the settings ask: every picture is
 /// fitted into this, so moving to another window never changes the video.
-fn canvas(limit: u32) -> (u32, u32) {
+fn canvas(limit: u32, only: &str) -> (u32, u32) {
     unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, to: LPARAM) -> BOOL {
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
@@ -302,8 +338,11 @@ fn canvas(limit: u32) -> (u32, u32) {
         true.into()
     }
     let mut best = (0i32, 0i32);
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut best as *mut _ as isize));
+    match held(only) {
+        Some(screen) => best = (screen.area.right - screen.area.left, screen.area.bottom - screen.area.top),
+        None => unsafe {
+            let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut best as *mut _ as isize));
+        },
     }
     let (w, h) = if best.0 == 0 { (1920, 1080) } else { best };
     config::fit(((w.min(4096) & !1) as u32, (h.min(2304) & !1) as u32), limit)
@@ -422,8 +461,9 @@ fn reader(kills: std::sync::mpsc::Sender<()>) -> SyncSender<(Shot, String)> {
 fn session(stop: HANDLE) -> Result<()> {
     let mut settings = config::load()?;
     listen_for(&settings.clip_keys);
-    let monitor = front_screen().0;
-    let (width, height) = canvas(settings.clip_size);
+    let pinned = held(&settings.clip_screen);
+    let monitor = pinned.as_ref().map_or_else(|| front_screen().0, |s| s.handle);
+    let (width, height) = canvas(settings.clip_size, &settings.clip_screen);
     let fps = settings.fps;
 
     let (mut current, mut current_sound) = files()?;
@@ -436,7 +476,7 @@ fn session(stop: HANDLE) -> Result<()> {
     // screen can be traced.
     let mut followed: VecDeque<(Instant, String)> = VecDeque::new();
     let mut candidate = focused();
-    if let Some(source) = candidate {
+    if let Some(source) = candidate.filter(|_| pinned.is_none()) {
         if card.watch(source).is_ok() {
             watching = source;
         }
@@ -487,7 +527,7 @@ fn session(stop: HANDLE) -> Result<()> {
         }
         previous = now;
         // Follow the focused window, once it has stayed focused for a moment.
-        if aimed.elapsed() >= Duration::from_millis(400) {
+        if pinned.is_none() && aimed.elapsed() >= Duration::from_millis(400) {
             aimed = Instant::now();
             let now_focused = focused();
             let gone = matches!(watching, Source::Window(w) if unsafe { !IsWindow(Some(w)).as_bool() || IsIconic(w).as_bool() });
@@ -608,13 +648,14 @@ fn session(stop: HANDLE) -> Result<()> {
         if checked.elapsed() >= Duration::from_secs(2) {
             checked = Instant::now();
             // A bigger screen was plugged in or one was taken away.
-            if canvas(settings.clip_size) != (width, height) {
+            // The chosen screen was unplugged, or has come back.
+            if canvas(settings.clip_size, &settings.clip_screen) != (width, height) || held(&settings.clip_screen).map(|s| s.handle) != pinned.as_ref().map(|s| s.handle) {
                 break Ok(());
             }
             if settings_stamp() != stamp {
                 stamp = settings_stamp();
                 let new = config::load()?;
-                if (new.fps, new.mbps, new.hevc, new.sound, new.auto_kill, new.clip_size) != (settings.fps, mbps, hevc, settings.sound, settings.auto_kill, settings.clip_size) || new.mic != settings.mic {
+                if (new.fps, new.mbps, new.hevc, new.sound, new.auto_kill, new.clip_size) != (settings.fps, mbps, hevc, settings.sound, settings.auto_kill, settings.clip_size) || new.mic != settings.mic || new.clip_screen != settings.clip_screen {
                     break Ok(());
                 }
                 // The key and lengths change without losing what is held.

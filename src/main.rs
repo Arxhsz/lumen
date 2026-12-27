@@ -32,6 +32,7 @@ mod stats;
 mod sound;
 mod store;
 mod toast;
+mod trace;
 mod tray;
 mod trim;
 mod update;
