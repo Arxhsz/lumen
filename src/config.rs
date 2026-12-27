@@ -42,6 +42,14 @@ pub struct Settings {
     pub video_size: u32,
     pub clip_size: u32,
     pub shot_size: u32,
+    /// The performance panel: on, what it shows (bits, see `stats::ITEMS`), with
+    /// graphs, its size 0..3, how solid in percent, and only over games.
+    pub stats: bool,
+    pub stats_items: u32,
+    pub stats_graphs: bool,
+    pub stats_size: u32,
+    pub stats_opacity: u32,
+    pub stats_in_games: bool,
 }
 
 pub const SIZES: [u32; 4] = [0, 1440, 1080, 720];
@@ -104,6 +112,12 @@ pub fn load() -> Result<Settings> {
         video_size: 0,
         clip_size: 0,
         shot_size: 0,
+        stats: false,
+        stats_items: 31,
+        stats_graphs: true,
+        stats_size: 1,
+        stats_opacity: 80,
+        stats_in_games: true,
     };
     for line in std::fs::read_to_string(file()?).unwrap_or_default().lines() {
         match line.split_once('=') {
@@ -145,6 +159,12 @@ pub fn load() -> Result<Settings> {
             Some(("video_size", value)) => settings.video_size = value.parse().unwrap_or(0),
             Some(("clip_size", value)) => settings.clip_size = value.parse().unwrap_or(0),
             Some(("shot_size", value)) => settings.shot_size = value.parse().unwrap_or(0),
+            Some(("stats", value)) => settings.stats = value == "on",
+            Some(("stats_items", value)) => settings.stats_items = value.parse().unwrap_or(31) & 31,
+            Some(("stats_graphs", value)) => settings.stats_graphs = value != "off",
+            Some(("stats_size", value)) => settings.stats_size = value.parse().unwrap_or(1).min(2),
+            Some(("stats_opacity", value)) => settings.stats_opacity = value.parse().unwrap_or(80).clamp(20, 100),
+            Some(("stats_in_games", value)) => settings.stats_in_games = value != "off",
             _ => {}
         }
     }
@@ -171,6 +191,10 @@ impl Settings {
         let open = self.open_key.map_or_else(String::new, |(vk, mods)| format!("{vk}:{mods}"));
         let text = format!("{text}open_key={open}\nsearch={}\nsounds={}\nobjects={}\nui_sounds={}\nquiet={}\nauto_update={}\n", on(self.search), on(self.sounds), on(self.objects), on(self.ui_sounds), on(self.quiet), on(self.auto_update));
         let text = format!("{text}video_size={}\nclip_size={}\nshot_size={}\n", self.video_size, self.clip_size, self.shot_size);
+        let text = format!(
+            "{text}stats={}\nstats_items={}\nstats_graphs={}\nstats_size={}\nstats_opacity={}\nstats_in_games={}\n",
+            on(self.stats), self.stats_items, on(self.stats_graphs), self.stats_size, self.stats_opacity, on(self.stats_in_games)
+        );
         let path = file()?;
         let written = std::path::Path::new(&path)
             .parent()

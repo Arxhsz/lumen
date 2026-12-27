@@ -197,6 +197,13 @@ enum Action {
     RenameFile,
     CancelEdit,
     AutoKill,
+    Stats,             // the performance panel
+    StatsItem(u32),    // one of the things it shows
+    StatsGraphs,
+    StatsSize(u32),
+    StatsSolid(u32),
+    StatsGames,
+    StatsPin,
     EditWords,
     ShareWords,
     Share(usize),
@@ -255,7 +262,7 @@ struct State {
     ticked: Instant,                  // when the countdown on a live link was last drawn
     tab: usize, // which half of Settings
     binding: Option<usize>, // which clip key is being chosen
-    anim: [f32; 20],        // where each switch and slider is on its way
+    anim: [f32; 25],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
@@ -530,7 +537,15 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::Tab(1) => "Clip settings",
         Action::Tab(2) => "Search, sounds and sharing",
         Action::Tab(3) => "Links you have made",
-        Action::Tab(_) => "Sizes, reset and wiping",
+        Action::Tab(4) => "Sizes, reset and wiping",
+        Action::Tab(_) => "FPS and graphs over your game",
+        Action::StatsPin => "Pinned, it stays put and clicks go through it",
+        Action::Stats => "Shows or hides the panel",
+        Action::StatsItem(_) => "Show this or not",
+        Action::StatsGraphs => "Small graphs under the numbers",
+        Action::StatsSize(_) => "Panel size",
+        Action::StatsSolid(_) => "How solid the background is",
+        Action::StatsGames => "Only while a game is in front",
         Action::Size(..) => "Lower makes smaller files",
         Action::CancelEdit | Action::CancelBind => "Cancel",
         Action::SaveNickname => "A name shown only in Lumen",
@@ -713,7 +728,7 @@ impl State {
     }
 
     fn tab_area(i: usize) -> D2D_RECT_F {
-        rect(WIDTH - 20.0 - 5.0 * 84.0 + i as f32 * 84.0, 60.0, 84.0, 30.0)
+        rect(WIDTH - 20.0 - 6.0 * 74.0 + i as f32 * 74.0, 60.0, 74.0, 30.0)
     }
 
     /// Left of the tabs, clear of their track.
@@ -854,7 +869,7 @@ impl State {
     }
 
     /// The position every switch and slider is heading for.
-    fn goals(&self) -> [f32; 20] {
+    fn goals(&self) -> [f32; 25] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             FPS.iter().position(|&v| v == self.settings.fps).unwrap_or(1) as f32,
@@ -877,6 +892,11 @@ impl State {
             config::SIZES.iter().position(|&v| v == self.settings.video_size).unwrap_or(0) as f32,
             config::SIZES.iter().position(|&v| v == self.settings.clip_size).unwrap_or(0) as f32,
             config::SIZES.iter().position(|&v| v == self.settings.shot_size).unwrap_or(0) as f32,
+            flag(self.settings.stats),
+            flag(self.settings.stats_graphs),
+            flag(self.settings.stats_in_games),
+            self.settings.stats_size as f32,
+            crate::stats::SOLIDS.iter().position(|&v| v == self.settings.stats_opacity).unwrap_or(2) as f32,
         ]
     }
 
@@ -1125,7 +1145,7 @@ impl State {
             areas.push((Action::Page(i), rect(10.0, 72.0 + i as f32 * 46.0, 170.0, 40.0)));
         }
         if self.page == 3 {
-            areas.extend((0..5).map(|i| (Action::Tab(i), Self::tab_area(i))));
+            areas.extend((0..6).map(|i| (Action::Tab(i), Self::tab_area(i))));
         }
         if self.splash.is_some() {
             return vec![(Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0))];
@@ -1192,6 +1212,14 @@ impl State {
             if !self.links.is_empty() {
                 areas.push((Action::ClearLinks, Self::clear_links()));
             }
+        } else if self.tab == 5 {
+            for (line, action) in [(0, Action::Stats), (2, Action::StatsGraphs), (5, Action::StatsGames)] {
+                areas.push((action, rect(WIDTH - 80.0, row_at(line) + 15.0, 42.0, 22.0)));
+            }
+            areas.extend(crate::stats::ITEMS.iter().zip(Self::segments(1, 5)).map(|(&(bit, _), a)| (Action::StatsItem(bit), a)));
+            areas.extend((0..3).zip(Self::segments(3, 3)).map(|(i, a)| (Action::StatsSize(i), a)));
+            areas.extend(crate::stats::SOLIDS.iter().zip(Self::segments(4, 4)).map(|(&v, a)| (Action::StatsSolid(v), a)));
+            areas.push((Action::StatsPin, rect(WIDTH - 132.0, row_at(6) + 10.0, 94.0, 32.0)));
         } else if self.tab == 4 {
             for line in 0..3 {
                 areas.extend(config::SIZES.iter().zip(Self::segments(line, 4)).map(|(&v, a)| (Action::Size(line, v), a)));
@@ -1701,6 +1729,32 @@ impl State {
                     painter.fill(b, 15.0 * s, WHITE, (0.08 + 0.1 * glow(Action::ClearLinks)) * shown)?;
                     painter.text("Clear list", b, &body, true, WHITE, shown)?;
                 }
+            } else if self.tab == 5 {
+                row(0, "Performance overlay", "FPS and graphs on screen. Never in your recordings")?;
+                row(1, "Show", "Click to add or take away")?;
+                row(2, "Graphs", "The last 24 seconds of each")?;
+                row(3, "Size", "How big the panel is")?;
+                row(4, "How solid", "Lower shows more of the game through it")?;
+                row(5, "Only in games", "Hidden everywhere else once pinned")?;
+                let pinned = crate::stats::pinned();
+                row(6, "Position", if pinned { "Pinned. Move it to drag it somewhere else" } else { "Drag it where you like, then pin it" })?;
+                toggle(0, Action::Stats, self.anim[20])?;
+                let chips: Vec<_> = Self::segments(1, 5).collect();
+                let (first, y) = (chips[0].left, chips[0].top + rise);
+                painter.fill(r(first - 2.0, y - 2.0, 5.0 * SEGMENT + 4.0, 32.0), 16.0 * s, WHITE, 0.07 * shown)?;
+                for (&(bit, label), area) in crate::stats::ITEMS.iter().zip(&chips) {
+                    let on = self.settings.stats_items & bit != 0;
+                    let chip = r(area.left + 1.0, y, SEGMENT - 2.0, 28.0);
+                    painter.fill(chip, 14.0 * s, WHITE, if on { shown } else { 0.14 * glow(Action::StatsItem(bit)) * shown })?;
+                    painter.text(label, chip, &small, true, if on { 0x000000 } else { WHITE }, if on { shown } else { 0.65 * shown })?;
+                }
+                toggle(2, Action::StatsGraphs, self.anim[21])?;
+                slider(3, &["S", "M", "L"].map(String::from), &[0, 1, 2].map(Action::StatsSize), self.anim[23])?;
+                slider(4, &crate::stats::SOLIDS.map(|v| format!("{v}%")), &crate::stats::SOLIDS.map(Action::StatsSolid), self.anim[24])?;
+                toggle(5, Action::StatsGames, self.anim[22])?;
+                button(6, if pinned { "Move it" } else { "Pin it" }, Action::StatsPin)?;
+                painter.text("FPS counts what reaches your screen, so it tops out at the monitor's refresh rate.",
+                    r(SIDE + 18.0, row_at(7) + rise, INNER - 36.0, 20.0), &small, false, WHITE, 0.45 * shown)?;
             } else if self.tab == 4 {
                 row(0, "Video size", "For recordings. Full is your screen's own")?;
                 row(1, "Clip size", "Below Full, kill text is harder to read")?;
@@ -1962,8 +2016,8 @@ impl State {
 
         if self.page == 3 {
             let first = Self::tab_area(0);
-            painter.fill(r(first.left - 2.0, 58.0, 424.0, 34.0), 17.0 * s, WHITE, 0.07)?;
-            for (i, label) in ["General", "Clipping", "More", "Links", "Storage"].iter().enumerate() {
+            painter.fill(r(first.left - 2.0, 58.0, 448.0, 34.0), 17.0 * s, WHITE, 0.07)?;
+            for (i, label) in ["General", "Clipping", "More", "Links", "Storage", "Overlay"].iter().enumerate() {
                 let a = Self::tab_area(i);
                 let on = self.tab == i;
                 if on {
@@ -2208,6 +2262,29 @@ impl State {
             Action::RenameFile => self.finish_edit(true),
             Action::CancelEdit => self.editing = None,
             Action::AutoKill => self.settings.auto_kill = !self.settings.auto_kill,
+            Action::Stats => {
+                self.settings.stats = !self.settings.stats;
+                let _ = self.settings.save();
+                if self.settings.stats {
+                    crate::start(Some("--stats"));
+                }
+            }
+            Action::StatsItem(bit) => self.settings.stats_items ^= bit,
+            Action::StatsGraphs => self.settings.stats_graphs = !self.settings.stats_graphs,
+            Action::StatsSize(size) => self.settings.stats_size = size,
+            Action::StatsSolid(solid) => self.settings.stats_opacity = solid,
+            Action::StatsGames => self.settings.stats_in_games = !self.settings.stats_in_games,
+            // Moving it needs it on the screen, so that switches it on too.
+            Action::StatsPin => {
+                if crate::stats::pinned() || !self.settings.stats {
+                    crate::stats::unpin();
+                    self.settings.stats = true;
+                    let _ = self.settings.save();
+                    crate::start(Some("--stats"));
+                } else {
+                    crate::stats::pin();
+                }
+            }
             Action::ShareWords => {
                 if let Some(page) = &self.suggestion {
                     hud::play(page);
@@ -2293,11 +2370,12 @@ impl State {
         }
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
             | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::UiSoundsOn | Action::QuietOn | Action::RemoveKey(_) | Action::AutoKill
-            | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Size(..)) {
+            | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Size(..)
+            | Action::StatsItem(_) | Action::StatsGraphs | Action::StatsSize(_) | Action::StatsSolid(_) | Action::StatsGames) {
             let _ = self.settings.save();
         }
         if matches!(action, Action::Countdown | Action::OpenWindow | Action::UiSoundsOn | Action::QuietOn | Action::AutoKill
-            | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn) {
+            | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Stats | Action::StatsGraphs | Action::StatsGames) {
             crate::chime::play(crate::chime::Chime::Toggle);
         }
         false
@@ -2840,7 +2918,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             ticked: Instant::now(),
             tab: 0,
             binding: None,
-            anim: [0.0; 20],
+            anim: [0.0; 25],
             hovered: Instant::now(),
             turned: Instant::now(),
             shine: Instant::now(),

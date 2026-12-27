@@ -52,6 +52,7 @@ fn menu(window: HWND) {
             close_windows();
             crate::record::stop_running();
             crate::clip::stop();
+            crate::stats::stop();
             crate::chime::stop();
             let _ = DestroyWindow(window);
             std::process::exit(0);

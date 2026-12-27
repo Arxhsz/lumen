@@ -56,7 +56,7 @@ pub fn run(window: HWND, plan: &Plan) -> bool {
         }
         let lists: &[&str] = match plan.wipe {
             Wipe::Media => &["search-index.txt", "object-index.txt", "names.txt", "links.txt"],
-            Wipe::Reset => &["search-index.txt", "object-index.txt", "links.txt", "words.txt", "welcomed", "update.txt", "logo-place.txt", "learned.txt", "database.txt", "database.checked"],
+            Wipe::Reset => &["search-index.txt", "object-index.txt", "links.txt", "words.txt", "welcomed", "update.txt", "logo-place.txt", "stats-place.txt", "learned.txt", "database.txt", "database.checked"],
         };
         if let Ok(folder) = config::data_folder() {
             for name in lists {

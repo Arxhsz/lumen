@@ -123,6 +123,13 @@ Both ask first, and files go to the Recycle Bin.
 
 Save folders can be on an external drive, a disk image or a network share. Videos and clips are written on the PC first, then moved across. If the folder cannot be reached they stay on the PC and move when it is back.
 
+## Performance overlay
+
+*Settings, Overlay* puts FPS, frame time, 1% low, processor, graphics card and memory on screen, each with a small graph. Drag it where you like and pin it; pinned, clicks go through it. Pick what it shows, its size and how solid it is. It is off until you switch it on.
+
+- It does not put anything inside the game. FPS counts what reaches your screen, so it tops out at the monitor's refresh rate.
+- It is never in your recordings, and cannot draw over old-style exclusive full screen.
+
 ## Updates
 
 The version is shown beside the name in the app. Lumen checks the GitHub releases when it starts and every 30 seconds, and asks before updating. **Automatic updates** (Settings, More) installs a new version by itself while you are away from the PC. The download is checked against the SHA-256 published with the release.

@@ -124,6 +124,7 @@ fn stop_running_copies() {
         }
     }
     crate::clip::stop();
+    crate::stats::stop();
     let others = format!("PID ne {}", std::process::id());
     for program in ["lumen.exe", "sniptext.exe"] {
         let _ = Command::new("taskkill")
@@ -365,7 +366,7 @@ fn uninstall() -> Result<()> {
         let _ = std::fs::remove_file(folder.join("shares.txt"));
     }
     let _ = std::fs::remove_file(folder.join("listener.log"));
-    for name in ["CREDITS.txt", "version.txt", "record.log", "search-index.txt", "object-index.txt", "links.txt", "update.txt", "welcomed", "logo-place.txt", "learned.txt", "database.txt", "database.checked", "logo.ico", "settings.txt.new", "names.txt.new", "words.txt.new", "shares.txt.new"] {
+    for name in ["CREDITS.txt", "version.txt", "record.log", "search-index.txt", "object-index.txt", "links.txt", "update.txt", "welcomed", "logo-place.txt", "stats-place.txt", "learned.txt", "database.txt", "database.checked", "logo.ico", "settings.txt.new", "names.txt.new", "words.txt.new", "shares.txt.new"] {
         let _ = std::fs::remove_file(folder.join(name));
     }
     let _ = std::fs::remove_dir_all(folder.join("source"));

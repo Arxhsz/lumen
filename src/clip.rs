@@ -340,7 +340,7 @@ fn focused() -> Option<Source> {
 }
 
 /// The program that owns the window in front, lower case, without its folder.
-fn front_program() -> (String, bool) {
+pub(crate) fn front_program() -> (String, bool) {
     unsafe {
         let window = GetForegroundWindow();
         let mut id = 0;

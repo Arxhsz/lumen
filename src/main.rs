@@ -28,6 +28,7 @@ mod record;
 mod search;
 mod setup;
 mod share;
+mod stats;
 mod sound;
 mod store;
 mod toast;
@@ -140,6 +141,9 @@ fn listen() -> Result<()> {
                 set_opener(&mut opener);
                 if config::load().is_ok_and(|s| s.clip) && !clip::is_running() {
                     start(Some("--clip"));
+                }
+                if config::load().is_ok_and(|s| s.stats) && !stats::is_running() {
+                    start(Some("--stats"));
                 }
             } else if message.message == WM_TIMER && message.hwnd.is_invalid() {
                 start(Some("--check-update"));
@@ -395,6 +399,12 @@ fn main() {
         }
         // Nobody asked for this one, and it is started again if it stops: note
         // the problem rather than put a box up each time.
+        Some("--stats") => {
+            if let Err(error) = stats::run() {
+                log(&format!("performance panel: {}", error.message()));
+            }
+            Ok(())
+        }
         Some("--clip") => {
             if let Err(error) = clip::run() {
                 log(&format!("clipper: {}", error.message()));
