@@ -822,6 +822,13 @@ impl State {
 
     /// New, gone or changed files show up without leaving the page.
     fn watch(&mut self) -> bool {
+        // The background check may have found a new version since the window opened.
+        if self.update.is_none() && self.editing.is_none() && self.wiping.is_none() {
+            if let Some(version) = crate::update::waiting() {
+                (self.update, self.offer) = (Some(version), true);
+                return true;
+            }
+        }
         if self.page >= 3 || self.watched.elapsed().as_millis() < 700 + self.listed.len() as u128 / 2 {
             return false;
         }

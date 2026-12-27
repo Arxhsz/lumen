@@ -156,8 +156,8 @@ pub fn check() {
     let Some(_only) = crate::Single::new(w!("LumenUpdater")) else { return };
     let version = match look() {
         Ok(Some(version)) => version,
-        Ok(None) => return,
-        Err(error) => return crate::log(&format!("update check: {}", error.message())),
+        // Asked every minute, so being offline is not worth writing down each time.
+        _ => return,
     };
     let automatic = || crate::config::load().is_ok_and(|s| s.auto_update);
     if automatic() {

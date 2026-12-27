@@ -396,8 +396,23 @@ fn front_program() -> (String, bool) {
     }
 }
 
+/// True if the line says one of the phrases. "^" means it has to begin with it,
+/// whether or not a name follows: games often set the name apart, and it is
+/// then read as a line of its own.
+fn says(line: &str, words: &[String]) -> bool {
+    words.iter().any(|w| match w.strip_prefix('^') {
+        Some(first) => line.trim_start().strip_prefix(first.trim_end()).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)),
+        None => line.contains(w.trim_end()),
+    })
+}
+
+/// When the word list was last saved.
+fn words_stamp() -> Option<std::time::SystemTime> {
+    std::fs::metadata(words_file().ok()?).ok()?.modified().ok()
+}
+
 /// Reads pictures on its own thread and reports when a new kill phrase appears.
-fn reader(words: Vec<String>, kills: std::sync::mpsc::Sender<()>) -> SyncSender<Shot> {
+fn reader(kills: std::sync::mpsc::Sender<()>) -> SyncSender<Shot> {
     let (send, pictures): (SyncSender<Shot>, Receiver<Shot>) = sync_channel(1);
     std::thread::spawn(move || {
         unsafe {
@@ -405,18 +420,24 @@ fn reader(words: Vec<String>, kills: std::sync::mpsc::Sender<()>) -> SyncSender<
         }
         // What was on screen last time, so a message that stays is counted once.
         let mut before: Vec<String> = Vec::new();
+        let (mut words, mut read) = (triggers().0, words_stamp());
         for picture in pictures {
+            // Words added while clipping count straight away.
+            let stamp = words_stamp();
+            if stamp != read {
+                (words, read) = (triggers().0, stamp);
+            }
             let text = picture.read_text_within(picture.width.max(picture.height) + 40).unwrap_or_default().to_lowercase();
             let now: Vec<String> =
                 text
                 .lines()
-                // "^" means the line has to begin with the phrase.
-                .filter(|l| words.iter().any(|w| w.strip_prefix('^').map_or_else(|| l.contains(w.as_str()), |w| l.trim_start().starts_with(w))))
+                .filter(|l| says(l, &words))
                 // Being eliminated is not a kill.
                 .filter(|l| !["eliminated by", "you were", "eliminated you"].iter().any(|own| l.contains(own)))
                 .map(str::to_string)
                 .collect();
-            if now.iter().any(|line| !before.contains(line)) {
+            if let Some(line) = now.iter().find(|line| !before.contains(line)) {
+                log(&format!("kill read on screen: {line}"));
                 let _ = kills.send(());
             }
             before = now;
@@ -460,9 +481,9 @@ fn session(stop: HANDLE) -> Result<()> {
         sound.begin();
     }
 
-    let (words, games) = triggers();
+    let (mut games, mut games_read) = (triggers().1, words_stamp());
     let (kill_sender, kills) = channel();
-    let pictures = settings.auto_kill.then(|| reader(words, kill_sender));
+    let pictures = settings.auto_kill.then(|| reader(kill_sender));
     let any_game = std::env::var_os("LUMEN_ANY_GAME").is_some(); // for tests
 
     let mut next: Option<Receiver<Move<Result<(Video, Held, Held)>>>> = None;
@@ -635,6 +656,9 @@ fn session(stop: HANDLE) -> Result<()> {
         }
         if let Some(pictures) = pictures.as_ref().filter(|_| looked.elapsed() >= Duration::from_millis(1200)) {
             looked = Instant::now();
+            if words_stamp() != games_read {
+                (games, games_read) = (triggers().1, words_stamp());
+            }
             if any_game || games.contains(&front_program().0) {
                 // The whole screen: every game puts its messages somewhere else.
                 if let Ok(shot) = card.crop(0.0, 0.0, 1.0, 1.0) {
@@ -867,4 +891,19 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         WANTED.store(true, Ordering::Relaxed);
     }
     DefWindowProcW(window, message, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::says;
+
+    #[test]
+    fn kill_phrases() {
+        let words = ["^eliminated ".to_string(), "you knocked".to_string()];
+        assert!(says("eliminated", &words));
+        assert!(says("eliminated kamtew", &words));
+        assert!(says("you knocked out sam", &words));
+        assert!(!says("eliminatedx", &words));
+        assert!(!says("players eliminated", &words));
+    }
 }
