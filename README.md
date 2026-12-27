@@ -18,6 +18,8 @@
 
 ---
 
+The first time the app opens, a short welcome with the logo shows while it loads.
+
 ## Screenshots
 
 Press **PrtScn** and drag a box. The picture is saved and copied, and its text can be copied from the same window.
@@ -47,9 +49,9 @@ Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last
 <img src="tutorial/trim.png" alt="The clip window" width="480">
 
 - A notification appears as soon as you press the key.
+- Clicking the logo in the top right corner does the same as the key.
 - **Let me choose:** a window opens at once to keep from 5 seconds to 3 minutes.
 - **Save right away:** your chosen length is saved at once.
-- The switch at the top of the Clips page sets the key to save all 3 minutes without asking.
 - **Auto clip kills (beta, off by default):** reads kill messages on screen in popular shooters and a few other games. It only looks at the picture and never touches the game, so it misses kills that show no matching text. Add games and phrases under *Kill words and games*.
 - Lumen's own chimes are left out of what you record. A microphone can still pick them up from speakers.
 - A faint logo in the corner glints, together with the one in the app, while clipping is really recording. If it stops glinting, clipping has stopped. The corner logo never appears in your recordings.

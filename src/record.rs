@@ -500,7 +500,9 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
         let mic_missing = sound.as_ref().is_some_and(|s| s.mic_missing);
         // The graphics card does the work; the processor only if that is not possible.
         let monitor = MonitorFromRect(&screen, MONITOR_DEFAULTTOPRIMARY);
-        let mut recorder: Box<dyn Recorder> = match gpu::Gpu::new(monitor, &path, width, height, settings.fps, settings.mbps, settings.hevc, heard) {
+        // The graphics card can shrink as it goes; the processor records as it is.
+        let small = config::fit((width, height), settings.video_size);
+        let mut recorder: Box<dyn Recorder> = match gpu::Gpu::new(monitor, &path, small.0, small.1, settings.fps, settings.mbps, settings.hevc, heard) {
             Ok(card) => Box::new(card),
             Err(_) => Box::new(Cpu::new(&path, screen, width, height, settings.fps, settings.mbps, settings.hevc, heard)?),
         };

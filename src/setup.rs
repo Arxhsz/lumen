@@ -50,7 +50,7 @@ const PAGES: [(&[u8], &str, [&str; 3]); 6] = [
         "Pick your key, the sound, and auto kill clips",
     ]),
     (include_bytes!("../tutorial/trim.png"), "Clip what just happened", [
-        "Press your clip key (F8 to begin with)",
+        "Press your clip key (F8), or click the corner logo",
         "Pick 5 seconds to 3 minutes, then Play or Save",
         "Close the window and the whole clip is kept",
     ]),
@@ -365,7 +365,7 @@ fn uninstall() -> Result<()> {
         let _ = std::fs::remove_file(folder.join("shares.txt"));
     }
     let _ = std::fs::remove_file(folder.join("listener.log"));
-    for name in ["CREDITS.txt", "version.txt", "record.log", "search-index.txt", "object-index.txt", "links.txt", "update.txt", "logo.ico", "settings.txt.new", "names.txt.new", "words.txt.new", "shares.txt.new"] {
+    for name in ["CREDITS.txt", "version.txt", "record.log", "search-index.txt", "object-index.txt", "links.txt", "update.txt", "welcomed", "logo.ico", "settings.txt.new", "names.txt.new", "words.txt.new", "shares.txt.new"] {
         let _ = std::fs::remove_file(folder.join(name));
     }
     let _ = std::fs::remove_dir_all(folder.join("source"));

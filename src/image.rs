@@ -90,6 +90,25 @@ impl Shot {
         }
     }
 
+    /// Saves a new screenshot at the size chosen in the settings.
+    pub fn save_chosen(&self, path: &str) -> Result<()> {
+        let limit = crate::config::load().map_or(0, |s| s.shot_size);
+        let (width, height) = (self.width, self.height);
+        if limit == 0 || width.min(height) <= limit {
+            return self.save_png(path);
+        }
+        let (small_w, small_h) = crate::config::fit((width, height), limit);
+        let mut pixels = vec![0u8; small_w as usize * small_h as usize * 4];
+        unsafe {
+            let factory = wic()?;
+            let source = factory.CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppBGRA, width * 4, &self.pixels)?;
+            let scaler = factory.CreateBitmapScaler()?;
+            scaler.Initialize(&source, small_w, small_h, WICBitmapInterpolationModeHighQualityCubic)?;
+            scaler.CopyPixels(std::ptr::null(), small_w * 4, &mut pixels)?;
+        }
+        Shot { width: small_w, height: small_h, pixels }.save_png(path)
+    }
+
     pub fn save_png(&self, path: &str) -> Result<()> {
         unsafe {
             let factory = wic()?;

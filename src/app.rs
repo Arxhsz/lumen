@@ -43,6 +43,17 @@ const CODECS: [(&str, bool); 2] = [("H.264", false), ("HEVC", true)];
 const SEGMENT: f32 = 48.0;
 const ROW_HEIGHT: f32 = 52.0;
 const SOUNDS: [&str; 4] = ["Off", "PC", "Mic", "Both"];
+const SPLASH: f32 = 2.2; // seconds the first start's welcome lasts
+
+/// The time now, the very first time Lumen's window opens on this PC.
+fn first_start() -> Option<Instant> {
+    let seen = config::data_folder().ok()?.join("welcomed");
+    if seen.exists() {
+        return None;
+    }
+    std::fs::write(seen, "").ok()?;
+    Some(Instant::now())
+}
 
 /// Top of settings row `i`.
 fn row_at(i: usize) -> f32 {
@@ -160,6 +171,7 @@ enum Action {
     ChangePictures,
     Fps(u32),
     Rate(u32),
+    Size(usize, u32), // which of video, clip and screenshot, and its limit
     Countdown,
     OpenWindow,
     Startup,
@@ -173,7 +185,6 @@ enum Action {
     Clip,
     ClipSeconds(u32),
     ClipAuto(bool),
-    Instant(bool), // the clip key saves all 3 minutes without asking
     BindKey(usize),
     RemoveKey(usize),
     Tab(usize),
@@ -234,12 +245,11 @@ struct State {
     ticked: Instant,                  // when the countdown on a live link was last drawn
     tab: usize, // which half of Settings
     binding: Option<usize>, // which clip key is being chosen
-    anim: [f32; 17],        // where each switch and slider is on its way
+    anim: [f32; 20],        // where each switch and slider is on its way
     armed: Option<(usize, Instant)>, // delete clicked once, waiting for the second
     hovered: Instant,
     turned: Instant,
     shine: Instant, // the drifting light round the search box
-    length_before: u32, // the clip length to go back to after "Save 3 min"
     viewer: Option<Viewer>, // the video being watched
     full: bool,             // it covers the whole screen
     seeking: bool,
@@ -249,6 +259,7 @@ struct State {
     lengths: HashMap<String, (u64, Option<u32>)>, // of videos, in seconds, by file size
     query: String,
     typing: bool, // the search box has the keyboard
+    splash: Option<Instant>, // the first start's welcome, over everything
     search: Field, // its text, with the caret and selection
     marking: bool, // the mouse is selecting in it
     typed: Instant,
@@ -445,8 +456,6 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::StopSharing => "Every link stops working",
         Action::Clip => "Keep the last minutes ready",
         Action::ClipSeconds(_) => "How long a clip is",
-        Action::Instant(false) => "The key opens the trim window",
-        Action::Instant(true) => "The key saves 3 minutes at once",
         Action::ClipAuto(false) => "Trim each clip yourself",
         Action::ClipAuto(true) => "Save without asking",
         Action::BindKey(_) => "Press new keys",
@@ -455,7 +464,9 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::Tab(0) => "Folders, video and startup",
         Action::Tab(1) => "Clip settings",
         Action::Tab(2) => "Search, sounds and sharing",
-        Action::Tab(_) => "Links you have made",
+        Action::Tab(3) => "Links you have made",
+        Action::Tab(_) => "Resolution of videos, clips and screenshots",
+        Action::Size(..) => "Lower makes smaller files",
         Action::CancelEdit | Action::CancelBind => "Cancel",
         Action::SaveNickname => "A name shown only in Lumen",
         Action::RenameFile => "Changes the file's name",
@@ -624,7 +635,7 @@ impl State {
     }
 
     fn tab_area(i: usize) -> D2D_RECT_F {
-        rect(WIDTH - 20.0 - 4.0 * 84.0 + i as f32 * 84.0, 60.0, 84.0, 30.0)
+        rect(WIDTH - 20.0 - 5.0 * 84.0 + i as f32 * 84.0, 60.0, 84.0, 30.0)
     }
 
     /// Left of the share button, on videos and clips.
@@ -759,7 +770,7 @@ impl State {
     }
 
     /// The position every switch and slider is heading for.
-    fn goals(&self) -> [f32; 17] {
+    fn goals(&self) -> [f32; 20] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             FPS.iter().position(|&v| v == self.settings.fps).unwrap_or(1) as f32,
@@ -779,6 +790,9 @@ impl State {
             flag(self.settings.ui_sounds),
             flag(self.settings.quiet),
             flag(self.settings.auto_update),
+            config::SIZES.iter().position(|&v| v == self.settings.video_size).unwrap_or(0) as f32,
+            config::SIZES.iter().position(|&v| v == self.settings.clip_size).unwrap_or(0) as f32,
+            config::SIZES.iter().position(|&v| v == self.settings.shot_size).unwrap_or(0) as f32,
         ]
     }
 
@@ -931,10 +945,6 @@ impl State {
     }
 
     /// The two halves of the switch at the top of the Clips page.
-    fn instant() -> [D2D_RECT_F; 2] {
-        [0.0, 1.0].map(|i| rect(SIDE + 190.0 + i * 127.0, 60.0, 127.0, 34.0))
-    }
-
     fn search_box() -> D2D_RECT_F {
         rect(SIDE + 190.0, 60.0, 254.0, 34.0)
     }
@@ -1024,7 +1034,10 @@ impl State {
             areas.push((Action::Page(i), rect(10.0, 72.0 + i as f32 * 46.0, 170.0, 40.0)));
         }
         if self.page == 3 {
-            areas.extend((0..4).map(|i| (Action::Tab(i), Self::tab_area(i))));
+            areas.extend((0..5).map(|i| (Action::Tab(i), Self::tab_area(i))));
+        }
+        if self.splash.is_some() {
+            return vec![(Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0))];
         }
         if self.offer {
             let [_, later, now] = Self::offering();
@@ -1053,9 +1066,6 @@ impl State {
             }
             areas.push((Action::Search, b));
         }
-        if self.page == 2 && !self.selecting {
-            areas.extend([false, true].into_iter().zip(Self::instant()).map(|(v, a)| (Action::Instant(v), a)));
-        }
         if self.page < 3 {
             if self.selecting {
                 areas.push((Action::DeleteSelected, rect(WIDTH - 182.0, 60.0, 162.0, 34.0)));
@@ -1081,6 +1091,10 @@ impl State {
             areas.extend((0..self.links.len().min(9)).map(|i| (Action::Link(i), rect(SIDE, row_at(i), INNER, ROW_HEIGHT))));
             if !self.links.is_empty() {
                 areas.push((Action::ClearLinks, rect(SIDE + 190.0, 60.0, 110.0, 30.0)));
+            }
+        } else if self.tab == 4 {
+            for line in 0..3 {
+                areas.extend(config::SIZES.iter().zip(Self::segments(line, 4)).map(|(&v, a)| (Action::Size(line, v), a)));
             }
         } else if self.tab == 2 {
             areas.push((Action::SearchOn, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
@@ -1193,6 +1207,13 @@ impl State {
             }
         }
         moving |= self.watch();
+        if let Some(since) = self.splash {
+            // Pictures load underneath while it shows.
+            if since.elapsed().as_secs_f32() >= SPLASH {
+                self.splash = None;
+            }
+            moving = true;
+        }
         if let Some(found) = self.looking.as_ref().and_then(|news| news.try_recv().ok()) {
             self.looking = None;
             match found {
@@ -1447,19 +1468,6 @@ impl State {
                 (n, _) => format!("{n} clips"),
             };
             painter.text(&count, r(SIDE, 86.0 + rise, 300.0, 20.0), &body, false, WHITE, 0.5 * shown)?;
-            if self.page == 2 && !self.selecting {
-                let both = Self::instant();
-                let whole = self.settings.clip_auto && self.settings.clip_seconds == 180;
-                painter.fill(r(both[0].left - 2.0, 58.0, 258.0, 38.0), 19.0 * s, WHITE, 0.07 * shown)?;
-                for (i, (label, area)) in ["Trim first", "Save all 3 min"].into_iter().zip(both).enumerate() {
-                    let on = if i == 0 { !self.settings.clip_auto } else { whole };
-                    if on {
-                        painter.fill(at(area), 17.0 * s, WHITE, shown)?;
-                    }
-                    let alpha = if on { 1.0 } else { 0.65 + 0.35 * glow(Action::Instant(i == 1)) };
-                    painter.text(label, at(area), &body, true, if on { 0x000000 } else { WHITE }, alpha * shown)?;
-                }
-            }
             if self.page == 0 {
                 let b = Self::search_box();
                 let time = self.shine.elapsed().as_secs_f32();
@@ -1570,6 +1578,14 @@ impl State {
                     let b = r(SIDE + 190.0, 60.0, 110.0, 30.0);
                     painter.fill(b, 15.0 * s, WHITE, (0.08 + 0.1 * glow(Action::ClearLinks)) * shown)?;
                     painter.text("Clear list", b, &body, true, WHITE, shown)?;
+                }
+            } else if self.tab == 4 {
+                row(0, "Video size", "For recordings. Full is your screen's own")?;
+                row(1, "Clip size", "Below Full, kill text is harder to read")?;
+                row(2, "Screenshot size", "Only the saved file. Copying text stays sharp")?;
+                for line in 0..3 {
+                    let labels = config::SIZES.map(|v| if v == 0 { "Full".into() } else { format!("{v}p") });
+                    slider(line, &labels, &config::SIZES.map(|v| Action::Size(line, v)), self.anim[17 + line])?;
                 }
             } else if self.tab == 2 {
                 row(0, "Search inside screenshots", "Finds the words in them. Stays on this PC")?;
@@ -1782,8 +1798,8 @@ impl State {
 
         if self.page == 3 {
             let first = Self::tab_area(0);
-            painter.fill(r(first.left - 2.0, 58.0, 340.0, 34.0), 17.0 * s, WHITE, 0.07)?;
-            for (i, label) in ["General", "Clipping", "More", "Links"].iter().enumerate() {
+            painter.fill(r(first.left - 2.0, 58.0, 424.0, 34.0), 17.0 * s, WHITE, 0.07)?;
+            for (i, label) in ["General", "Clipping", "More", "Links", "Size"].iter().enumerate() {
                 let a = Self::tab_area(i);
                 let on = self.tab == i;
                 if on {
@@ -1814,6 +1830,21 @@ impl State {
             let (rgb, alpha) = if action == Action::Close { (0xC42B1C, over) } else { (WHITE, 0.1 * over) };
             painter.fill(r(x, 0.0, 46.0, 40.0), 0.0, rgb, alpha)?;
             painter.text(glyph, r(x, 0.0, 46.0, 40.0), &painter.icons(10.0 * s)?, true, WHITE, 1.0)?;
+        }
+        if let Some(since) = self.splash {
+            let time = since.elapsed().as_secs_f32();
+            // Fades away at the end, showing the app already filled in.
+            let shown = ((SPLASH - time) / 0.35).clamp(0.0, 1.0);
+            let rise = 10.0 * (1.0 - (time / 0.6).min(1.0)).powi(3);
+            painter.fill(r(0.0, 0.0, WIDTH, HEIGHT), 0.0, 0x000000, shown)?;
+            if shown > 0.99 {
+                let size = 120.0;
+                painter.loader((WIDTH - size) / 2.0 * s, (HEIGHT / 2.0 - size + 10.0 + rise) * s, size * s, time)?;
+            }
+            let name = painter.font(30.0 * s, true)?;
+            painter.text("Lumen", r(0.0, HEIGHT / 2.0 + 34.0 + rise, WIDTH, 40.0), &name, true, WHITE, shown * (time / 0.5).min(1.0))?;
+            let hint = shown * ((time - 0.3) / 0.5).clamp(0.0, 1.0) * 0.55;
+            painter.text("Getting things ready", r(0.0, HEIGHT / 2.0 + 78.0 + rise, WIDTH, 22.0), &body, true, WHITE, hint)?;
         }
         label(painter)?;
         painter.end()?;
@@ -1951,13 +1982,6 @@ impl State {
             }
             Action::ClipSeconds(value) => self.settings.clip_seconds = value,
             Action::ClipAuto(value) => self.settings.clip_auto = value,
-            Action::Instant(true) => {
-                if !(self.settings.clip_auto && self.settings.clip_seconds == 180) {
-                    self.length_before = self.settings.clip_seconds;
-                }
-                (self.settings.clip_auto, self.settings.clip_seconds) = (true, 180);
-            }
-            Action::Instant(false) => (self.settings.clip_auto, self.settings.clip_seconds) = (false, self.length_before),
             Action::BindKey(slot) => self.binding = Some(slot),
             Action::RemoveKey(slot) => {
                 if self.settings.clip_keys.len() > 1 && slot < self.settings.clip_keys.len() {
@@ -2064,6 +2088,9 @@ impl State {
                 hud::play(&folder);
             }
             Action::Fps(value) => self.settings.fps = value,
+            Action::Size(0, value) => self.settings.video_size = value,
+            Action::Size(1, value) => self.settings.clip_size = value,
+            Action::Size(_, value) => self.settings.shot_size = value,
             Action::Rate(value) => self.settings.mbps = value,
             Action::Countdown => self.settings.countdown = !self.settings.countdown,
             Action::OpenWindow => self.settings.open_window = !self.settings.open_window,
@@ -2081,11 +2108,11 @@ impl State {
             Action::Page(_) | Action::ChangeVideos | Action::ChangePictures => {}
         }
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
-            | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::Instant(_) | Action::UiSoundsOn | Action::QuietOn | Action::RemoveKey(_) | Action::AutoKill
-            | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn) {
+            | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::UiSoundsOn | Action::QuietOn | Action::RemoveKey(_) | Action::AutoKill
+            | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Size(..)) {
             let _ = self.settings.save();
         }
-        if matches!(action, Action::Instant(_) | Action::Countdown | Action::OpenWindow | Action::UiSoundsOn | Action::QuietOn | Action::AutoKill
+        if matches!(action, Action::Countdown | Action::OpenWindow | Action::UiSoundsOn | Action::QuietOn | Action::AutoKill
             | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn) {
             crate::chime::play(crate::chime::Chime::Toggle);
         }
@@ -2114,7 +2141,7 @@ impl State {
             self.bubble.held = Some(Held { from: (x, y), grip, moved: false, at: Instant::now() });
             return true;
         }
-        if self.offer || self.editing.is_some() || self.page >= 3 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
+        if self.splash.is_some() || self.offer || self.editing.is_some() || self.page >= 3 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
             return false;
         }
         let at = (x, y + self.scroll);
@@ -2587,11 +2614,10 @@ pub fn show(page: Option<usize>) -> Result<()> {
             ticked: Instant::now(),
             tab: 0,
             binding: None,
-            anim: [0.0; 17],
+            anim: [0.0; 20],
             hovered: Instant::now(),
             turned: Instant::now(),
             shine: Instant::now(),
-            length_before: 30,
             viewer: None,
             full: false,
             seeking: false,
@@ -2601,6 +2627,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             lengths: HashMap::new(),
             query: String::new(),
             typing: false,
+            splash: first_start(),
             search: Field::new(""),
             marking: false,
             typed: Instant::now() - std::time::Duration::from_secs(9),

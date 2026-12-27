@@ -37,6 +37,38 @@ pub struct Settings {
     pub quiet: bool,
     /// Install new versions without asking.
     pub auto_update: bool,
+    /// The most lines tall (or wide, on a turned screen) that videos, clips and
+    /// screenshots are saved at. 0 keeps the screen's own size.
+    pub video_size: u32,
+    pub clip_size: u32,
+    pub shot_size: u32,
+}
+
+pub const SIZES: [u32; 4] = [0, 1440, 1080, 720];
+
+/// `width` x `height` brought down to `limit` on its shorter side, keeping its
+/// shape. Never enlarged, and even both ways as video needs.
+pub fn fit((width, height): (u32, u32), limit: u32) -> (u32, u32) {
+    let short = width.min(height);
+    if limit == 0 || short <= limit {
+        return (width, height);
+    }
+    let side = |v: u32| ((u64::from(v) * u64::from(limit) + u64::from(short) / 2) / u64::from(short)) as u32 & !1;
+    (side(width), side(height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(fit((1920, 1080), 0), (1920, 1080));
+        assert_eq!(fit((1920, 1080), 1440), (1920, 1080));
+        assert_eq!(fit((2560, 1440), 1080), (1920, 1080));
+        assert_eq!(fit((1920, 1080), 720), (1280, 720));
+        assert_eq!(fit((1080, 1920), 720), (720, 1280));
+    }
 }
 
 fn file() -> Result<String> {
@@ -69,6 +101,9 @@ pub fn load() -> Result<Settings> {
         ui_sounds: true,
         quiet: true,
         auto_update: false,
+        video_size: 0,
+        clip_size: 0,
+        shot_size: 0,
     };
     for line in std::fs::read_to_string(file()?).unwrap_or_default().lines() {
         match line.split_once('=') {
@@ -107,6 +142,9 @@ pub fn load() -> Result<Settings> {
             Some(("ui_sounds", value)) => settings.ui_sounds = value != "off",
             Some(("quiet", value)) => settings.quiet = value != "off",
             Some(("auto_update", value)) => settings.auto_update = value == "on",
+            Some(("video_size", value)) => settings.video_size = value.parse().unwrap_or(0),
+            Some(("clip_size", value)) => settings.clip_size = value.parse().unwrap_or(0),
+            Some(("shot_size", value)) => settings.shot_size = value.parse().unwrap_or(0),
             _ => {}
         }
     }
@@ -125,6 +163,7 @@ impl Settings {
         );
         let open = self.open_key.map_or_else(String::new, |(vk, mods)| format!("{vk}:{mods}"));
         let text = format!("{text}open_key={open}\nsearch={}\nsounds={}\nobjects={}\nui_sounds={}\nquiet={}\nauto_update={}\n", on(self.search), on(self.sounds), on(self.objects), on(self.ui_sounds), on(self.quiet), on(self.auto_update));
+        let text = format!("{text}video_size={}\nclip_size={}\nshot_size={}\n", self.video_size, self.clip_size, self.shot_size);
         let path = file()?;
         let written = std::path::Path::new(&path)
             .parent()

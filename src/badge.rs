@@ -1,6 +1,7 @@
-//! The logo in the corner while clipping is on. Clicks go straight through it,
-//! and it never appears in recordings or screenshots.
+//! The logo in the corner while clipping is on. Clicking it saves a clip, as
+//! the key does, and it never appears in recordings or screenshots.
 use crate::draw::{Dib, Painter};
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::core::{w, Result};
 use windows::Win32::Foundation::SIZE as SIZE_;
@@ -16,8 +17,31 @@ const FAINT: f32 = 0.42; // how solid it is at rest
 const EVERY: u64 = 6000; // milliseconds between glints
 const GLINT: f32 = 1.1; // how long one lasts
 
+const FLASH: u64 = 800; // how long a click shows, in milliseconds
+static CLICKED: AtomicU64 = AtomicU64::new(0);
+
 unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    DefWindowProcW(window, message, wparam, lparam)
+    match message {
+        // The game or program in front keeps the keyboard.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN => {
+            // Once per flash, so a double click is one clip.
+            if flash().is_none() {
+                CLICKED.store(GetTickCount64(), Ordering::Relaxed);
+                crate::clip::save_now();
+                SetTimer(Some(window), 1, 16, None);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(window, message, wparam, lparam),
+    }
+}
+
+/// How white the logo is after a click: all the way, then fading back.
+fn flash() -> Option<f32> {
+    let clicked = CLICKED.load(Ordering::Relaxed);
+    let since = unsafe { GetTickCount64() }.saturating_sub(clicked);
+    (clicked != 0 && since < FLASH).then(|| ((FLASH - since) as f32 / (FLASH / 2) as f32).min(1.0))
 }
 
 /// How far into a glint both logos are, going by the PC's own clock so they
@@ -49,12 +73,13 @@ fn run() -> Result<()> {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
             lpszClassName: w!("LumenBadge"),
+            hCursor: LoadCursorW(None, IDC_HAND)?,
             ..Default::default()
         };
         RegisterClassW(&class);
-        // Layered and transparent is what lets clicks reach whatever is under it.
+        // Only the round logo takes clicks; the clear corners let them through.
         let window = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             class.lpszClassName, w!("Lumen clipping"), WS_POPUP,
             work.right - side - 16, work.top + 16, side, side, None, None, Some(instance), None,
         )?;
@@ -76,8 +101,8 @@ fn run() -> Result<()> {
                     let _ = ShowWindow(window, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
                 }
                 let time = glint();
-                // Drawn only while a glint runs, and once more to come to rest.
-                let now = !hidden && time < GLINT;
+                // Drawn only while a glint or a click shows, and once more to rest.
+                let now = !hidden && (time < GLINT || flash().is_some());
                 if now || glinting {
                     if now != glinting {
                         SetTimer(Some(window), 1, if now { 33 } else { 100 }, None);
@@ -96,6 +121,10 @@ fn run() -> Result<()> {
 unsafe fn draw(window: HWND, painter: &Painter, dib: &mut Dib, scale: f32, time: f32) -> Result<()> {
     painter.begin(dib, &dib.bounds())?;
     painter.target.Clear(None);
+    let lit = flash().unwrap_or(0.0);
+    let half = SIZE / 2.0 * scale;
+    // All but invisible, so the whole circle can be clicked; white on a click.
+    painter.fill(crate::draw::rect(0.0, 0.0, half * 2.0, half * 2.0), half, 0xFFFFFF, 0.008 + 0.3 * lit)?;
     let inset = (SIZE - LOGO) / 2.0 * scale;
     painter.glare(inset, inset, LOGO * scale, time)?;
     painter.end()?;
@@ -116,7 +145,8 @@ unsafe fn draw(window: HWND, painter: &Painter, dib: &mut Dib, scale: f32, time:
     }
     let lift = (time / GLINT).clamp(0.0, 1.0);
     let lift = (lift * std::f32::consts::PI).sin().max(0.0);
-    let solid = ((FAINT + (0.95 - FAINT) * lift) * 255.0) as u8;
+    let rest = FAINT + (0.95 - FAINT) * lift;
+    let solid = ((rest + (1.0 - rest) * lit) * 255.0) as u8;
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: solid, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
     let size = SIZE_ { cx: width as i32, cy: height as i32 };
     UpdateLayeredWindow(window, None, None, Some(&size), Some(dib.dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)

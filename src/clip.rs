@@ -307,6 +307,11 @@ pub fn writing() -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("LumenClipWriting")).map(|m| CloseHandle(m)).is_ok() }
 }
 
+/// Saves a clip as the clip key does.
+pub fn save_now() {
+    WANTED.store(true, Ordering::Relaxed);
+}
+
 /// The screen with the window in front, and its rectangle.
 fn front_screen() -> (HMONITOR, RECT) {
     unsafe {
@@ -317,9 +322,9 @@ fn front_screen() -> (HMONITOR, RECT) {
     }
 }
 
-/// The largest screen's size: every picture is fitted into this, so moving to
-/// another window never changes the video.
-fn canvas() -> (u32, u32) {
+/// The largest screen's size, or less if the settings ask: every picture is
+/// fitted into this, so moving to another window never changes the video.
+fn canvas(limit: u32) -> (u32, u32) {
     unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, to: LPARAM) -> BOOL {
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
@@ -337,7 +342,7 @@ fn canvas() -> (u32, u32) {
         let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut best as *mut _ as isize));
     }
     let (w, h) = if best.0 == 0 { (1920, 1080) } else { best };
-    ((w.min(4096) & !1) as u32, (h.min(2304) & !1) as u32)
+    config::fit(((w.min(4096) & !1) as u32, (h.min(2304) & !1) as u32), limit)
 }
 
 /// The window being used. A full screen one is recorded as its screen, which
@@ -426,7 +431,7 @@ fn session(stop: HANDLE) -> Result<()> {
     let mut settings = config::load()?;
     listen_for(&settings.clip_keys);
     let monitor = front_screen().0;
-    let (width, height) = canvas();
+    let (width, height) = canvas(settings.clip_size);
     let fps = settings.fps;
 
     let (mut current, mut current_sound) = files()?;
@@ -595,13 +600,13 @@ fn session(stop: HANDLE) -> Result<()> {
         if checked.elapsed() >= Duration::from_secs(2) {
             checked = Instant::now();
             // A bigger screen was plugged in or one was taken away.
-            if canvas() != (width, height) {
+            if canvas(settings.clip_size) != (width, height) {
                 break Ok(());
             }
             if settings_stamp() != stamp {
                 stamp = settings_stamp();
                 let new = config::load()?;
-                if (new.fps, new.mbps, new.hevc, new.sound, new.auto_kill) != (settings.fps, mbps, hevc, settings.sound, settings.auto_kill) {
+                if (new.fps, new.mbps, new.hevc, new.sound, new.auto_kill, new.clip_size) != (settings.fps, mbps, hevc, settings.sound, settings.auto_kill, settings.clip_size) {
                     break Ok(());
                 }
                 // The key and lengths change without losing what is held.

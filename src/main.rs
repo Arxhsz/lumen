@@ -282,14 +282,14 @@ fn snip(text_only: bool) -> Result<()> {
     let path = image::new_path()?;
 
     if text_only {
-        shot.save_png(&path)?;
+        shot.save_chosen(&path)?;
         let text = shot.read_text()?;
         index_soon();
         return toast::show(&text);
     }
     // Save in the background so the notification appears at once.
     let (work, target) = (shot.clone(), path.clone());
-    let saving = std::thread::spawn(move || work.save_png(&target));
+    let saving = std::thread::spawn(move || work.save_chosen(&target));
     let open = config::load()?.open_window;
     if !open {
         hud::captured(&shot, &path)?;
@@ -316,7 +316,7 @@ fn full() -> Result<()> {
     let shot = overlay::whole()?;
     let path = image::new_path()?;
     let (work, target) = (shot.clone(), path.clone());
-    let saving = std::thread::spawn(move || work.save_png(&target));
+    let saving = std::thread::spawn(move || work.save_chosen(&target));
     hud::captured(&shot, &path)?;
     if let Ok(Err(error)) = saving.join() {
         return Err(error);
