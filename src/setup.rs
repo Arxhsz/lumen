@@ -353,6 +353,14 @@ pub fn update(reopen: bool) -> Result<()> {
     done
 }
 
+/// Opens Lumen's window: the installed copy, which an installer is not.
+fn open_app() {
+    let installed = install_folder().ok().map(|f| f.join("lumen.exe")).filter(|p| p.exists());
+    if let Some(program) = installed.or_else(|| std::env::current_exe().ok()) {
+        let _ = Command::new(program).arg("--app").spawn();
+    }
+}
+
 fn uninstall() -> Result<()> {
     stop_running_copies();
     remove_old_shortcuts()?;
@@ -518,8 +526,17 @@ impl State {
                     self.page = Some(page + 1);
                     self.turned = std::time::Instant::now();
                 }
-                0 | 2 => return true,
-                1 if page + 1 < PAGES.len() => return true,
+                // "Start using Lumen" and "Skip tutorial" both lead into the
+                // app; the close cross only closes.
+                0 => {
+                    open_app();
+                    return true;
+                }
+                1 if page + 1 < PAGES.len() => {
+                    open_app();
+                    return true;
+                }
+                2 => return true,
                 _ => {}
             }
             return false;
