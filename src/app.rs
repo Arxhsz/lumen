@@ -204,6 +204,7 @@ enum Action {
     StatsSolid(u32),
     StatsGames,
     StatsPin,
+    Microphone,        // the next one along
     EditWords,
     ShareWords,
     Share(usize),
@@ -258,6 +259,10 @@ struct State {
     editing: Option<(String, Field)>, // file being named, and the name box
     picking: bool,                    // the mouse is selecting in the name box
     links: Vec<(u64, String)>,        // files shared before, newest first
+    pinned: bool,       // the performance panel, as last looked
+    mics: Vec<(String, String)>,
+    ear: Option<(crate::sound::Ear, crate::sound::Listening)>, // while its row is on screen
+    heard: (bool, f32), // muted, and how loud
     suggestion: Option<String>,       // the page offering your learned words, if any
     ticked: Instant,                  // when the countdown on a live link was last drawn
     tab: usize, // which half of Settings
@@ -540,6 +545,7 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::Tab(4) => "Sizes, reset and wiping",
         Action::Tab(_) => "FPS and graphs over your game",
         Action::StatsPin => "Pinned, it stays put and clicks go through it",
+        Action::Microphone => "Click for the next microphone",
         Action::Stats => "Shows or hides the panel",
         Action::StatsItem(_) => "Show this or not",
         Action::StatsGraphs => "Small graphs under the numbers",
@@ -1245,6 +1251,7 @@ impl State {
                 areas.push((Action::ClearOpen, rect(WIDTH - 66.0, row_at(7) + 10.0, 26.0, 32.0)));
             }
             areas.push((Action::BindOpen, Self::open_pill()));
+            areas.push((Action::Microphone, Self::mic_button()));
             areas.push((Action::Clip, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
             areas.extend(MODES.iter().zip(Self::modes()).map(|(m, a)| (Action::ClipAuto(m.1), a)));
             areas.extend(clip::LENGTHS.iter().zip(Self::segments(2, 6)).map(|(&v, a)| (Action::ClipSeconds(v), a)));
@@ -1280,6 +1287,28 @@ impl State {
             areas.push((Action::StopSharing, rect(WIDTH - 142.0, row_at(9) + 12.0, 104.0, 28.0)));
         }
         areas
+    }
+
+    fn mic_button() -> D2D_RECT_F {
+        rect(WIDTH - 230.0, row_at(8) + 10.0, 192.0, 32.0)
+    }
+
+    /// Listens to the chosen microphone only while its level is on screen.
+    /// True when the picture of it should change.
+    fn listen(&mut self) -> bool {
+        if !(self.page == 3 && self.tab == 1) {
+            self.ear = None;
+            return false;
+        }
+        if self.ear.is_none() {
+            self.mics = crate::sound::microphones();
+            let wanted = &self.settings.mic;
+            self.ear = crate::sound::Ear::on(wanted).zip(crate::sound::Listening::to(wanted));
+        }
+        let Some((ear, listening)) = self.ear.as_mut() else { return false };
+        listening.discard();
+        let now = (ear.muted(), (ear.level().sqrt() * 50.0).round() / 50.0);
+        std::mem::replace(&mut self.heard, now) != now
     }
 
     fn hit(&self, lparam: LPARAM) -> Option<Action> {
@@ -1357,12 +1386,18 @@ impl State {
             }
             moving = true;
         }
+        // The panel's own pin button changes it from outside this window.
+        if self.page == 3 && self.tab == 5 && crate::stats::pinned() != self.pinned {
+            self.pinned = !self.pinned;
+            return true;
+        }
         if self.page == 3 && self.tab == 3 && self.ticked.elapsed().as_secs() >= 1 {
             self.ticked = Instant::now();
             self.links = crate::share::history();
             moving = true;
         }
         moving |= self.take_words();
+        moving |= self.listen();
         if let Some(Ok(account)) = self.signing.as_ref().map(Receiver::try_recv) {
             (self.account, self.signing, moving) = (Some(account), None, true);
         }
@@ -1736,7 +1771,7 @@ impl State {
                 row(3, "Size", "How big the panel is")?;
                 row(4, "How solid", "Lower shows more of the game through it")?;
                 row(5, "Only in games", "Hidden everywhere else once pinned")?;
-                let pinned = crate::stats::pinned();
+                let pinned = self.pinned;
                 row(6, "Position", if pinned { "Pinned. Move it to drag it somewhere else" } else { "Drag it where you like, then pin it" })?;
                 toggle(0, Action::Stats, self.anim[20])?;
                 let chips: Vec<_> = Self::segments(1, 5).collect();
@@ -1834,6 +1869,27 @@ impl State {
                 row(2, "Clip length", if auto { "How far back each clip goes" } else { "Where the trim starts" })?;
                 row(3, "Clip keys", if self.binding.is_some() { "Press them. Esc cancels" } else { "Any of these saves a clip" })?;
                 row(6, "Sound in clips", "PC is friends and game, Mic is you. Videos use this too")?;
+                let (muted, level) = self.heard;
+                row(8, "Microphone", if self.ear.is_none() {
+                    "No microphone found"
+                } else if muted {
+                    "Muted. Unmute it, or you will not be heard"
+                } else {
+                    "Talk, and the bar should move"
+                })?;
+                let name = self.mics.iter().find(|m| m.0 == self.settings.mic).map_or("Windows default", |m| m.1.as_str());
+                let name: String = if name.chars().count() > 26 { name.chars().take(24).chain("...".chars()).collect() } else { name.to_string() };
+                let b = Self::mic_button();
+                let b = r(b.left, b.top + rise, b.right - b.left, 32.0);
+                painter.fill(b, 8.0 * s, WHITE, (0.08 + 0.1 * glow(Action::Microphone)) * shown)?;
+                painter.text(&name, b, &small, true, WHITE, shown)?;
+                let y = row_at(8) + 23.0 + rise;
+                painter.fill(r(WIDTH - 350.0, y, 104.0, 6.0), 2.0 * s, WHITE, 0.14 * shown)?;
+                if muted {
+                    painter.fill(r(WIDTH - 350.0, y, 104.0, 6.0), 2.0 * s, RED, 0.8 * shown)?;
+                } else if level > 0.0 {
+                    painter.fill(r(WIDTH - 350.0, y, 104.0 * level.min(1.0), 6.0), 2.0 * s, WHITE, shown)?;
+                }
                 row(4, "Auto clip kills (beta)", "Saves 30 seconds when a game says you got one")?;
                 row(5, "Kill words and games", "Change what it looks for")?;
                 toggle(0, Action::Clip, self.anim[7])?;
@@ -2274,6 +2330,13 @@ impl State {
             Action::StatsSize(size) => self.settings.stats_size = size,
             Action::StatsSolid(solid) => self.settings.stats_opacity = solid,
             Action::StatsGames => self.settings.stats_in_games = !self.settings.stats_in_games,
+            // Windows default, then each microphone in turn.
+            Action::Microphone => {
+                self.mics = crate::sound::microphones();
+                let next = self.mics.iter().position(|m| m.0 == self.settings.mic).map_or(0, |i| i + 1);
+                self.settings.mic = self.mics.get(next).map_or_else(String::new, |m| m.0.clone());
+                self.ear = None;
+            }
             // Moving it needs it on the screen, so that switches it on too.
             Action::StatsPin => {
                 if crate::stats::pinned() || !self.settings.stats {
@@ -2284,6 +2347,7 @@ impl State {
                 } else {
                     crate::stats::pin();
                 }
+                self.pinned = crate::stats::pinned();
             }
             Action::ShareWords => {
                 if let Some(page) = &self.suggestion {
@@ -2371,7 +2435,7 @@ impl State {
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
             | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::UiSoundsOn | Action::QuietOn | Action::RemoveKey(_) | Action::AutoKill
             | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Size(..)
-            | Action::StatsItem(_) | Action::StatsGraphs | Action::StatsSize(_) | Action::StatsSolid(_) | Action::StatsGames) {
+            | Action::StatsItem(_) | Action::StatsGraphs | Action::StatsSize(_) | Action::StatsSolid(_) | Action::StatsGames | Action::Microphone) {
             let _ = self.settings.save();
         }
         if matches!(action, Action::Countdown | Action::OpenWindow | Action::UiSoundsOn | Action::QuietOn | Action::AutoKill
@@ -2915,6 +2979,10 @@ pub fn show(page: Option<usize>) -> Result<()> {
             picking: false,
             links: Vec::new(),
             suggestion: crate::kills::suggestion(),
+            pinned: crate::stats::pinned(),
+            mics: crate::sound::microphones(),
+            ear: None,
+            heard: (false, 0.0),
             ticked: Instant::now(),
             tab: 0,
             binding: None,

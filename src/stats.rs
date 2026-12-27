@@ -52,6 +52,12 @@ pub fn stop() {
         let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, STOP) else { return };
         let _ = SetEvent(event);
         let _ = CloseHandle(event);
+        for _ in 0..30 {
+            if !is_running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -492,7 +498,7 @@ pub fn run() -> Result<()> {
             let target = (visible && front != window && !front.is_invalid() && (gaming || free)).then_some(front);
             if frames.as_ref().map(|f| f.window) != target {
                 if target.is_some() && device.is_none() {
-                    device = graphics().ok();
+                    device = graphics().inspect_err(|e| crate::log(&format!("performance panel graphics: {}", e.message()))).ok();
                 }
                 frames = target.zip(device.as_ref()).and_then(|(window, device)| Frames::watch(device, window).ok());
             }

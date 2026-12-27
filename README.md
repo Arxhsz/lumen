@@ -123,6 +123,10 @@ Both ask first, and files go to the Recycle Bin.
 
 Save folders can be on an external drive, a disk image or a network share. Videos and clips are written on the PC first, then moved across. If the folder cannot be reached they stay on the PC and move when it is back.
 
+## Microphone
+
+*Settings, Clipping, Microphone* picks which one videos and clips record: click to step through them. The bar moves when you talk, and turns red if it is muted. A clip saved while it is muted tells you.
+
 ## Performance overlay
 
 *Settings, Overlay* puts FPS, frame time, 1% low, processor, graphics card and memory on screen, each with a small graph. Drag it where you like and pin it; pinned, clicks go through it. Pick what it shows, its size and how solid it is. It is off until you switch it on.

@@ -501,9 +501,10 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
         let scale = GetDpiForSystem() as f32 / 96.0;
         let (badge_w, badge_h) = ((124.0 * scale) as i32, (36.0 * scale) as i32);
         let gap = (14.0 * scale) as i32;
-        let mut sound = Sound::open(settings.sound & 1 != 0, settings.sound & 2 != 0);
+        let mut sound = Sound::open(settings.sound & 1 != 0, settings.sound & 2 != 0, &settings.mic);
         let heard = sound.as_ref().is_some_and(Sound::working);
-        let mic_missing = sound.as_ref().is_some_and(|s| s.mic_missing);
+        let mic_missing = sound.as_ref().is_some_and(|s| s.mic_missing)
+            || settings.sound & 2 != 0 && crate::sound::Ear::on(&settings.mic).is_some_and(|e| e.muted());
         // The graphics card does the work; the processor only if that is not possible.
         let monitor = MonitorFromRect(&screen, MONITOR_DEFAULTTOPRIMARY);
         // The graphics card can shrink as it goes; the processor records as it is.
@@ -561,7 +562,7 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
                 checked = Instant::now();
                 // Headphones were swapped, or the chime helper was restarted.
                 if sound.as_ref().is_some_and(Sound::changed) {
-                    if let (Some(old), Some(mut new)) = (sound.as_ref(), Sound::open(settings.sound & 1 != 0, settings.sound & 2 != 0)) {
+                    if let (Some(old), Some(mut new)) = (sound.as_ref(), Sound::open(settings.sound & 1 != 0, settings.sound & 2 != 0, &settings.mic)) {
                         new.take_over(old);
                         sound = Some(new);
                     }

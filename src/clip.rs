@@ -445,7 +445,8 @@ fn session(stop: HANDLE) -> Result<()> {
     let mut pieces: VecDeque<Piece> = VecDeque::new();
     let mut sounds: VecDeque<Heard> = VecDeque::new();
     let heard = settings.sound; // a change of this begins a new session
-    let open_sound = move || Sound::open(heard & 1 != 0, heard & 2 != 0);
+    let mic = settings.mic.clone();
+    let open_sound = move || Sound::open(heard & 1 != 0, heard & 2 != 0, &mic);
     let mut sound = open_sound();
     let started = Instant::now();
     if let Some(sound) = sound.as_mut() {
@@ -613,7 +614,7 @@ fn session(stop: HANDLE) -> Result<()> {
             if settings_stamp() != stamp {
                 stamp = settings_stamp();
                 let new = config::load()?;
-                if (new.fps, new.mbps, new.hevc, new.sound, new.auto_kill, new.clip_size) != (settings.fps, mbps, hevc, settings.sound, settings.auto_kill, settings.clip_size) {
+                if (new.fps, new.mbps, new.hevc, new.sound, new.auto_kill, new.clip_size) != (settings.fps, mbps, hevc, settings.sound, settings.auto_kill, settings.clip_size) || new.mic != settings.mic {
                     break Ok(());
                 }
                 // The key and lengths change without losing what is held.
@@ -690,6 +691,7 @@ fn save(pieces: &VecDeque<Piece>, now: i64, settings: &config::Settings, by_kill
     let (Some(begin), Some(end)) = (parts.first().map(|p| p.2), parts.last().map(|p| p.3)) else { return };
     let clips = settings.clips();
     let title = if by_kill { "Kill clipped (30 seconds)" } else { "Clipped" };
+    let (heard, mic) = (settings.sound, settings.mic.clone());
     std::thread::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -698,7 +700,9 @@ fn save(pieces: &VecDeque<Piece>, now: i64, settings: &config::Settings, by_kill
         let told = (!crate::record::running()).then(|| {
             crate::chime::play(crate::chime::Chime::Clip);
             std::thread::spawn(move || {
-                let detail = if ask { "Opening your clip" } else { "It is under Clips in Lumen" };
+                // Better said now than found out when the clip is played.
+                let muted = heard & 2 != 0 && crate::sound::Ear::on(&mic).is_some_and(|e| e.muted());
+                let detail = if muted { "Your microphone is muted" } else if ask { "Opening your clip" } else { "It is under Clips in Lumen" };
                 if let Ok(notice) = hud::notice(title, detail) {
                     notice.linger(Duration::from_secs(3));
                 }

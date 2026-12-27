@@ -6,7 +6,10 @@ use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::core::{implement, Interface, Ref, Result, HRESULT};
+use windows::core::{implement, Interface, Ref, Result, HRESULT, HSTRING};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
+use windows::Win32::System::Com::STGM_READ;
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -284,6 +287,89 @@ fn clock() -> i64 {
     (now as i128 * 10_000_000 / per_second as i128) as i64
 }
 
+fn enumerator() -> Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+/// The chosen microphone if it is plugged in, otherwise the one Windows uses.
+fn microphone(devices: &IMMDeviceEnumerator, wanted: &str) -> Result<IMMDevice> {
+    unsafe {
+        if !wanted.is_empty() {
+            if let Ok(device) = devices.GetDevice(&HSTRING::from(wanted)) {
+                if device.GetState() == Ok(DEVICE_STATE_ACTIVE) {
+                    return Ok(device);
+                }
+            }
+        }
+        devices.GetDefaultAudioEndpoint(eCapture, eCommunications)
+    }
+}
+
+/// The microphones plugged in: Windows' id and a name to show.
+pub fn microphones() -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    unsafe {
+        let Ok(list) = enumerator().and_then(|e| e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)) else { return found };
+        for n in 0..list.GetCount().unwrap_or(0) {
+            let Ok(device) = list.Item(n) else { continue };
+            let name = device.OpenPropertyStore(STGM_READ).and_then(|s| s.GetValue(&PKEY_Device_FriendlyName));
+            let name = name.map(|v| v.to_string()).unwrap_or_default();
+            found.push((id(&device), short_name(&name)));
+        }
+    }
+    found
+}
+
+/// "Microphone (3- HyperX SoloCast)" is the SoloCast to anyone reading it.
+fn short_name(name: &str) -> String {
+    let inside = name.split_once('(').and_then(|(_, rest)| rest.strip_suffix(')')).unwrap_or(name);
+    let inside = match inside.split_once("- ") {
+        Some((number, rest)) if number.chars().all(|c| c.is_ascii_digit()) => rest,
+        _ => inside,
+    };
+    inside.to_string()
+}
+
+/// Watches the microphone that would be recorded, without recording it.
+pub struct Ear {
+    volume: IAudioEndpointVolume,
+    meter: IAudioMeterInformation,
+}
+
+impl Ear {
+    pub fn on(wanted: &str) -> Option<Ear> {
+        unsafe {
+            let device = microphone(&enumerator().ok()?, wanted).ok()?;
+            Some(Ear { volume: device.Activate(CLSCTX_ALL, None).ok()?, meter: device.Activate(CLSCTX_ALL, None).ok()? })
+        }
+    }
+
+    /// Muted in Windows, or by the microphone's own mute.
+    pub fn muted(&self) -> bool {
+        unsafe { self.volume.GetMute().is_ok_and(|m| m.as_bool()) || self.volume.GetMasterVolumeLevelScalar().is_ok_and(|v| v < 0.01) }
+    }
+
+    /// How loud it is now, 0 to 1. Only moves while something is listening.
+    pub fn level(&self) -> f32 {
+        unsafe { self.meter.GetPeakValue().unwrap_or(0.0) }
+    }
+}
+
+/// Keeps a microphone open, without keeping anything, so its level can be shown.
+pub struct Listening(Source);
+
+impl Listening {
+    pub fn to(wanted: &str) -> Option<Listening> {
+        let device = microphone(&enumerator().ok()?, wanted).ok()?;
+        Source::open(&device, false).ok().map(Listening)
+    }
+
+    pub fn discard(&mut self) {
+        let mut heard = Packets::new();
+        drain(&self.0.capture, &mut heard);
+    }
+}
+
 fn defaults() -> String {
     unsafe {
         let Ok(devices) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
@@ -308,7 +394,7 @@ fn id(device: &IMMDevice) -> String {
 
 impl Sound {
     /// `None` if neither is wanted or nothing could be opened.
-    pub fn open(pc: bool, mic: bool) -> Option<Sound> {
+    pub fn open(pc: bool, mic: bool, wanted: &str) -> Option<Sound> {
         let mut sources = Vec::new();
         let mut mic_missing = mic;
         let (mut left_out, mut marks) = (None, Vec::new());
@@ -339,8 +425,7 @@ impl Sound {
                 }
             }
             if mic {
-                let device = devices.GetDefaultAudioEndpoint(eCapture, eCommunications);
-                if let Ok(source) = device.and_then(|d| Source::open(&d, false)) {
+                if let Ok(source) = microphone(&devices, wanted).and_then(|d| Source::open(&d, false)) {
                     sources.push(source);
                     mic_missing = false;
                 }

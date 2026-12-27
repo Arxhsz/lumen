@@ -144,7 +144,15 @@ impl Painter {
         unsafe { self.target.CreateSolidColorBrush(&rgba(rgb, alpha), None) }
     }
 
+    /// A box with rounded corners. Corners are held to about a quarter of the
+    /// shorter side, so buttons and switches stay square rather than pill-shaped.
     pub fn fill(&self, area: D2D_RECT_F, radius: f32, rgb: u32, alpha: f32) -> Result<()> {
+        let radius = radius.min((area.right - area.left).min(area.bottom - area.top) * 0.26);
+        self.round(area, radius, rgb, alpha)
+    }
+
+    /// As `fill`, with any corner asked for: for dots and circles.
+    pub fn round(&self, area: D2D_RECT_F, radius: f32, rgb: u32, alpha: f32) -> Result<()> {
         let brush = self.brush(rgb, alpha)?;
         unsafe { self.target.FillRoundedRectangle(&rounded(area, radius), &brush) };
         Ok(())
@@ -203,7 +211,7 @@ impl Painter {
         Ok(())
     }
 
-    /// The snipping box's radiant light, round a pill-shaped box.
+    /// The snipping box's radiant light, round a box with rounded corners.
     pub fn halo(&self, area: D2D_RECT_F, scale: f32, time: f32, strength: f32) -> Result<()> {
         let reach = 26.0 * scale;
         let place = rect(
@@ -214,8 +222,9 @@ impl Painter {
         );
         let (width, height) = ((place.right - place.left) as u32, (place.bottom - place.top) as u32);
         let (cx, cy) = ((area.left + area.right) / 2.0, (area.top + area.bottom) / 2.0);
-        let radius = (area.bottom - area.top) / 2.0;
+        let radius = (area.bottom - area.top) * 0.26;
         let flat = ((area.right - area.left) / 2.0 - radius).max(0.0);
+        let tall = ((area.bottom - area.top) / 2.0 - radius).max(0.0);
         // The same drifting waves of brightness as the dragged box.
         const STEPS: usize = 256;
         let breathe = 1.0 + 0.07 * (time * 1.7).sin();
@@ -230,7 +239,7 @@ impl Painter {
         for (n, pixel) in pixels.chunks_exact_mut(4).enumerate() {
             let x = place.left + (n as u32 % width) as f32 + 0.5 - cx;
             let y = place.top + (n as u32 / width) as f32 + 0.5 - cy;
-            let distance = (x - x.clamp(-flat, flat)).hypot(y) - radius;
+            let distance = (x - x.clamp(-flat, flat)).hypot(y - y.clamp(-tall, tall)) - radius;
             if distance < -1.0 || distance >= reach {
                 continue;
             }
@@ -289,7 +298,7 @@ impl Painter {
         self.spark(x + size * 0.42, y + size * 0.58, size * 0.44 * (1.0 - 0.16 * swell))?;
         let (cx, cy) = (x + size * 0.82, y + size * 0.18);
         let halo = size * 0.34 * swell;
-        self.fill(rect(cx - halo, cy - halo, 2.0 * halo, 2.0 * halo), halo, 0xFFFFFF, 0.16 * swell)?;
+        self.round(rect(cx - halo, cy - halo, 2.0 * halo, 2.0 * halo), halo, 0xFFFFFF, 0.16 * swell)?;
         self.star(cx, cy, size * (0.2 + 0.2 * swell), turn)
     }
 
@@ -307,7 +316,7 @@ impl Painter {
             let tail = 1.0 - n as f32 / DOTS as f32;
             let (sin, cos) = (time * 5.0 - n as f32 * 0.24).sin_cos();
             let dot = size * (0.02 + 0.035 * tail);
-            self.fill(rect(cx + cos * reach - dot, cy + sin * reach - dot, 2.0 * dot, 2.0 * dot), dot, 0xFFFFFF, tail * tail)?;
+            self.round(rect(cx + cos * reach - dot, cy + sin * reach - dot, 2.0 * dot, 2.0 * dot), dot, 0xFFFFFF, tail * tail)?;
         }
         Ok(())
     }
@@ -322,7 +331,7 @@ impl Painter {
         let r = size * 0.42 * (1.0 + 2.7 * grow * grow * grow + 1.7 * grow * grow);
         let burst = size * (0.42 + 0.2 * t);
         self.ring(cx, cy, burst, size * 0.04, 0xFFFFFF, 0.6 * (1.0 - t))?;
-        self.fill(rect(cx - r, cy - r, 2.0 * r, 2.0 * r), r, 0xFFFFFF, 1.0)?;
+        self.round(rect(cx - r, cy - r, 2.0 * r, 2.0 * r), r, 0xFFFFFF, 1.0)?;
         let drawn = ((t - 0.35) / 0.55).clamp(0.0, 1.0);
         let at = |px: f32, py: f32| Vector2 { X: cx + px * size, Y: cy + py * size };
         self.stroke(at(-0.18, 0.01), at(-0.05, 0.14), size * 0.085, 0x000000, (drawn / 0.35).min(1.0))?;

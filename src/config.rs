@@ -50,6 +50,8 @@ pub struct Settings {
     pub stats_size: u32,
     pub stats_opacity: u32,
     pub stats_in_games: bool,
+    /// The microphone to record, by Windows' id for it. Empty: the default one.
+    pub mic: String,
 }
 
 pub const SIZES: [u32; 4] = [0, 1440, 1080, 720];
@@ -118,6 +120,7 @@ pub fn load() -> Result<Settings> {
         stats_size: 1,
         stats_opacity: 80,
         stats_in_games: true,
+        mic: String::new(),
     };
     for line in std::fs::read_to_string(file()?).unwrap_or_default().lines() {
         match line.split_once('=') {
@@ -165,6 +168,7 @@ pub fn load() -> Result<Settings> {
             Some(("stats_size", value)) => settings.stats_size = value.parse().unwrap_or(1).min(2),
             Some(("stats_opacity", value)) => settings.stats_opacity = value.parse().unwrap_or(80).clamp(20, 100),
             Some(("stats_in_games", value)) => settings.stats_in_games = value != "off",
+            Some(("mic", value)) => settings.mic = value.to_string(),
             _ => {}
         }
     }
@@ -192,8 +196,8 @@ impl Settings {
         let text = format!("{text}open_key={open}\nsearch={}\nsounds={}\nobjects={}\nui_sounds={}\nquiet={}\nauto_update={}\n", on(self.search), on(self.sounds), on(self.objects), on(self.ui_sounds), on(self.quiet), on(self.auto_update));
         let text = format!("{text}video_size={}\nclip_size={}\nshot_size={}\n", self.video_size, self.clip_size, self.shot_size);
         let text = format!(
-            "{text}stats={}\nstats_items={}\nstats_graphs={}\nstats_size={}\nstats_opacity={}\nstats_in_games={}\n",
-            on(self.stats), self.stats_items, on(self.stats_graphs), self.stats_size, self.stats_opacity, on(self.stats_in_games)
+            "{text}stats={}\nstats_items={}\nstats_graphs={}\nstats_size={}\nstats_opacity={}\nstats_in_games={}\nmic={}\n",
+            on(self.stats), self.stats_items, on(self.stats_graphs), self.stats_size, self.stats_opacity, on(self.stats_in_games), self.mic
         );
         let path = file()?;
         let written = std::path::Path::new(&path)

@@ -184,7 +184,7 @@ unsafe fn draw(window: HWND, painter: &Painter, dib: &mut Dib, scale: f32, time:
     let lit = flash().unwrap_or(0.0);
     let half = SIZE / 2.0 * scale;
     // All but invisible, so the whole circle can be clicked; white on a click.
-    painter.fill(crate::draw::rect(0.0, 0.0, half * 2.0, half * 2.0), half, 0xFFFFFF, 0.008 + 0.3 * lit)?;
+    painter.round(crate::draw::rect(0.0, 0.0, half * 2.0, half * 2.0), half, 0xFFFFFF, 0.008 + 0.3 * lit)?;
     let inset = (SIZE - LOGO) / 2.0 * scale;
     painter.glare(inset, inset, LOGO * scale, time)?;
     painter.end()?;
