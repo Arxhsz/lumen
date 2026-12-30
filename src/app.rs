@@ -2402,7 +2402,12 @@ impl State {
                     crate::start(Some("--stats"));
                 }
             }
-            Action::StatsItem(bit) => self.settings.stats_items ^= bit,
+            Action::StatsItem(bit) => {
+                self.settings.stats_items ^= bit;
+                if self.settings.stats_items & bit != 0 {
+                    self.settings.stats_look.place_new(bit.trailing_zeros() as usize, self.settings.stats_items);
+                }
+            }
             Action::StatsGames => self.settings.stats_in_games = !self.settings.stats_in_games,
             // Windows default, then each microphone in turn.
             Action::Microphone => {
@@ -2706,8 +2711,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let _ = ReleaseCapture();
                 redraw(window);
             }
-            WM_LBUTTONUP if state.designing_at(lparam) => {}
+            WM_LBUTTONUP if state.designing_at(lparam) && state.bubble.held.is_none() => {}
             WM_KEYDOWN if state.designing.is_some() && state.page == 3 && state.tab == 5 && wparam.0 == VK_ESCAPE.0 as usize => {
+                // Mid-drag: finish it first, so the button coming up presses nothing.
+                if state.gripping() {
+                    let _ = state.settings.save();
+                    let _ = ReleaseCapture();
+                }
                 state.designing = None;
                 redraw(window);
             }

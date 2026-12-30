@@ -316,11 +316,7 @@ impl Editor {
                         self.choose(None, &look);
                     }
                 } else {
-                    // Placed by hand, a new one goes under the others.
-                    if look.mode == FREE {
-                        let under = self.view.pieces.iter().map(|(_, a)| (a[1] + a[3] - self.view.origin.1) / self.view.unit.max(0.01)).fold(0.0, f32::max);
-                        (look.pieces[n].x, look.pieces[n].y) = (0, under as i32);
-                    }
+                    look.place_new(n, settings.stats_items);
                     let look = look.clone();
                     self.choose(Some(n), &look);
                 }
@@ -436,6 +432,9 @@ impl Editor {
                         }
                         start.0 -= dx.min(0);
                         start.1 -= dy.min(0);
+                        // The preview moves back as far, so they stay put on it.
+                        self.view.origin.0 += dx.min(0) as f32 * unit;
+                        self.view.origin.1 += dy.min(0) as f32 * unit;
                     }
                 }
             }
@@ -451,7 +450,7 @@ impl Editor {
         if !changed {
             return Outcome::Nothing;
         }
-        if self.saved.elapsed().as_millis() >= 120 {
+        if self.saved.elapsed().as_millis() >= 450 {
             self.saved = Instant::now();
             return Outcome::Save;
         }

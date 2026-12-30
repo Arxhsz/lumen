@@ -215,7 +215,13 @@ impl Settings {
         let written = std::path::Path::new(&path)
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, text));
+            // Written beside it and swapped in, so a reader never sees half a
+            // file and takes the rest for defaults.
+            .and_then(|()| {
+                let beside = format!("{path}.new");
+                std::fs::write(&beside, &text)?;
+                std::fs::rename(&beside, &path).or_else(|_| std::fs::write(&path, &text))
+            });
         written.map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))
     }
 }

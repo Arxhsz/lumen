@@ -50,6 +50,18 @@ impl Look {
         Look { mode: STACKED, scale, back: 0x0B0B0D, corner: 14, pad: 12, shadow: false, font: 0, speed: false, pieces: [piece; COUNT] }
     }
 
+    /// A part being switched on in a hand-made layout goes under the others,
+    /// not on top of one. `shown` is the parts that are on.
+    pub fn place_new(&mut self, part: usize, shown: u32) {
+        if self.mode != FREE {
+            return;
+        }
+        let others = || self.pieces.iter().enumerate().filter(|&(i, _)| i != part && shown & (1 << i) != 0);
+        let under = others().map(|(_, p)| p.y + (if p.graph { 46 } else { 24 }) * p.size as i32 / 100).max().unwrap_or(0);
+        let left = others().map(|(_, p)| p.x).min().unwrap_or(0);
+        (self.pieces[part].x, self.pieces[part].y) = (left, under);
+    }
+
     /// One line of text for the settings file.
     pub fn write(&self) -> String {
         let mut text = format!(
@@ -278,6 +290,15 @@ mod tests {
         (look.mode, look.back, look.speed) = (FREE, 0x102030, true);
         look.pieces[0] = Piece { x: 40, y: 8, size: 220, colour: 0x4CE06A, label: false, note: false, graph: false };
         assert_eq!(Look::read(&look.write()), Some(look));
+    }
+
+    #[test]
+    fn a_new_part_goes_under_the_others() {
+        let mut look = Look::standard(false, 100);
+        look.mode = FREE;
+        (look.pieces[0].x, look.pieces[0].y, look.pieces[0].size) = (30, 10, 200);
+        look.place_new(3, 1 | 8);
+        assert_eq!((look.pieces[3].x, look.pieces[3].y), (30, 58));
     }
 
     #[test]
