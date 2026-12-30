@@ -47,6 +47,7 @@ fn menu(window: HWND) {
         }
         7 => crate::app::open_at(3),
         4 => unsafe {
+            crate::journal::stopped("Quit Lumen was chosen in the tray menu");
             // Everything of Lumen's goes: windows first, so a clip waiting
             // in its window is kept, then recording and clipping.
             close_windows();
@@ -69,6 +70,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             _ => {}
         }
         return LRESULT(0);
+    }
+    if message == WM_ENDSESSION && wparam.0 != 0 {
+        crate::journal::stopped("Windows was signing out, restarting or shutting down");
     }
     DefWindowProcW(window, message, wparam, lparam)
 }

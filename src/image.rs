@@ -33,7 +33,7 @@ pub fn known_folder(id: &GUID) -> Result<String> {
     }
 }
 
-/// Pictures\Screenshots\Screenshot <date> <time>.png
+/// Pictures\Lumen\Screenshot <date> <time>.png
 pub fn new_path() -> Result<String> {
     let folder = crate::config::load()?.pictures;
     unsafe {

@@ -95,7 +95,7 @@ fn file() -> Result<String> {
 pub fn load() -> Result<Settings> {
     let mut settings = Settings {
         videos: format!("{}\\Lumen", known_folder(&FOLDERID_Videos)?),
-        pictures: format!("{}\\Screenshots", known_folder(&FOLDERID_Pictures)?),
+        pictures: format!("{}\\Lumen", known_folder(&FOLDERID_Pictures)?),
         countdown: true,
         open_window: false,
         fps: 30,

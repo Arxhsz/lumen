@@ -18,6 +18,7 @@ mod field;
 mod gpu;
 mod hud;
 mod icons;
+mod journal;
 mod image;
 mod kills;
 mod menu;
@@ -86,6 +87,7 @@ fn listen() -> Result<()> {
     let Some(_only) = Single::new(w!("LumenListener")) else {
         return Ok(());
     };
+    journal::started();
     unsafe {
         let print = VK_SNAPSHOT.0 as u32;
         // (name, modifiers, key, what it does)
@@ -105,6 +107,7 @@ fn listen() -> Result<()> {
             }
         }
         if registered == 0 {
+            journal::stopped("every screenshot key is taken by another program");
             return Ok(());
         }
         let _tray = tray::Tray::new()?;
@@ -148,6 +151,7 @@ fn listen() -> Result<()> {
                     start(Some("--stats"));
                 }
             } else if message.message == WM_TIMER && message.hwnd.is_invalid() {
+                journal::beat();
                 start(Some("--check-update"));
                 if share::any_expired() {
                     start(Some("--cleanup"));
@@ -157,6 +161,7 @@ fn listen() -> Result<()> {
             }
         }
     }
+    journal::stopped("asked to close");
     Ok(())
 }
 
@@ -277,13 +282,9 @@ fn record() -> Result<()> {
     }
 }
 
-/// Appends to listener.log next to the program.
+/// Adds a timed line to listener.log.
 fn log(line: &str) {
-    use std::io::Write;
-    let Ok(exe) = std::env::current_exe() else { return };
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(exe.with_file_name("listener.log")) {
-        let _ = writeln!(file, "{line}");
-    }
+    journal::note(line);
 }
 
 fn snip(text_only: bool) -> Result<()> {
@@ -360,6 +361,9 @@ fn is_setup() -> bool {
 
 fn main() {
     let argument = std::env::args().nth(1);
+    // A crash ends the program at once: say what it was first.
+    let part = argument.clone().unwrap_or_default();
+    std::panic::set_hook(Box::new(move |crash| journal::note(&format!("crashed ({part}): {crash}"))));
     // The app's folder picker needs a single-threaded apartment.
     let model = if argument.as_deref() == Some("--app") { COINIT_APARTMENTTHREADED } else { COINIT_MULTITHREADED };
     let result = unsafe { CoInitializeEx(None, model).ok() }.and_then(|()| match argument.as_deref() {
@@ -419,6 +423,10 @@ fn main() {
         _ => snip(false),
     });
     if let Err(error) = result {
+        journal::note(&format!("{}: {}", argument.as_deref().unwrap_or("screenshot"), error.message()));
+        if argument.as_deref() == Some("--listen") {
+            journal::stopped("it could not start");
+        }
         unsafe {
             MessageBoxW(None, &HSTRING::from(error.message()), w!("Lumen"), MB_ICONERROR);
         }

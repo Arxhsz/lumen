@@ -125,6 +125,10 @@ fn stop_running_copies() {
     }
     crate::clip::stop();
     crate::stats::stop();
+    // Said here: a program ended this way gets no chance to say it itself.
+    if crate::journal::running() {
+        crate::journal::stopped("the installer, an update or uninstalling closed it");
+    }
     let others = format!("PID ne {}", std::process::id());
     for program in ["lumen.exe", "sniptext.exe"] {
         let _ = Command::new("taskkill")
@@ -171,6 +175,57 @@ fn move_from_old_name(folder: &std::path::Path) -> Result<()> {
     }
     let _ = std::fs::remove_dir(old); // only if nothing else is in it
     Ok(())
+}
+
+/// True if version `a` came before `b`. An unknown one counts as old.
+fn older(a: &str, b: &str) -> bool {
+    let parts = |v: &str| v.trim().split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    parts(a) < parts(b)
+}
+
+/// A name Lumen gives a screenshot: "Screenshot 2026-12-27 15.53.19.png", maybe
+/// with " (2)". Windows' own have no dots in the time, so they are left alone.
+fn our_screenshot(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("Screenshot ").and_then(|n| n.strip_suffix(".png")) else { return false };
+    let shape = |text: &str, like: &str| {
+        text.len() == like.len() && text.bytes().zip(like.bytes()).all(|(c, l)| if l == b'0' { c.is_ascii_digit() } else { c == l })
+    };
+    let Some((when, more)) = rest.split_at_checked(19) else { return false };
+    let numbered = more.is_empty() || more.strip_prefix(" (").and_then(|n| n.strip_suffix(')')).is_some_and(|n| n.parse::<u32>().is_ok());
+    shape(when, "0000-00-00 00.00.00") && numbered
+}
+
+/// Gives screenshots a folder of Lumen's own and takes its earlier ones along.
+/// A folder the user chose stays; anything that cannot move stays where it is.
+fn move_pictures(folder: &std::path::Path, pictures: &str) {
+    let (before, after) = (format!("{pictures}\\Screenshots"), format!("{pictures}\\Lumen"));
+    let settings = folder.join("settings.txt");
+    let text = std::fs::read_to_string(&settings).unwrap_or_default();
+    let chosen = text.lines().find_map(|line| line.trim().strip_prefix("pictures="));
+    if chosen.is_some_and(|chosen| chosen != before) || std::fs::create_dir_all(&after).is_err() {
+        return;
+    }
+    let line = format!("pictures={after}");
+    let new = match chosen {
+        Some(_) => text.replace(&format!("pictures={before}"), &line),
+        None => format!("{}\n{line}\n", text.trim_end()),
+    };
+    if std::fs::write(&settings, new).is_err() {
+        return;
+    }
+    // Nicknames are filed by where the file is.
+    let names = folder.join("names.txt");
+    let mut list = std::fs::read_to_string(&names).unwrap_or_default();
+    for file in std::fs::read_dir(&before).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let to = std::path::Path::new(&after).join(&name);
+        if our_screenshot(&name) && !to.exists() && std::fs::rename(file.path(), &to).is_ok() {
+            list = list.replace(&format!("{before}\\{name}"), &format!("{after}\\{name}"));
+        }
+    }
+    if !list.is_empty() {
+        let _ = std::fs::write(&names, list);
+    }
 }
 
 /// Both folders move or neither does; a file in use just leaves them be.
@@ -305,6 +360,13 @@ fn install(at_sign_in: bool) -> Result<()> {
     std::fs::create_dir_all(&folder).map_err(failed)?;
     move_from_old_name(&folder)?;
     remember_snipping(&folder, upgrade)?;
+    // Once, coming from a version that shared Windows' Screenshots folder.
+    let was = std::fs::read_to_string(folder.join("version.txt")).unwrap_or_default();
+    if upgrade && older(&was, "1.7.2") {
+        if let Ok(pictures) = known_folder(&FOLDERID_Pictures) {
+            move_pictures(&folder, &pictures);
+        }
+    }
     let this = std::env::current_exe().map_err(failed)?;
     if this != program {
         // A program that was just stopped can stay locked for a moment.
@@ -691,5 +753,46 @@ pub fn show(tutorial: bool) -> Result<()> {
         // are torn down after Direct2D has gone and Windows records a crash.
         STATE.with(|cell| *cell.borrow_mut() = None);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earlier_screenshots_follow_to_the_new_folder() {
+        let root = std::env::temp_dir().join(format!("lumen-move-{}", std::process::id()));
+        let (data, pictures) = (root.join("data"), root.join("Pictures"));
+        let (before, after) = (pictures.join("Screenshots"), pictures.join("Lumen"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&before).unwrap();
+        let ours = "Screenshot 2026-12-27 15.53.19.png";
+        let theirs = "Screenshot 2026-12-27 155319.png";
+        std::fs::write(before.join(ours), "a").unwrap();
+        std::fs::write(before.join(theirs), "b").unwrap();
+        std::fs::write(data.join("settings.txt"), format!("fps=60\npictures={}\n", before.display())).unwrap();
+        std::fs::write(data.join("names.txt"), format!("{}\tmine\n", before.join(ours).display())).unwrap();
+        move_pictures(&data, &pictures.display().to_string());
+        assert!(after.join(ours).exists() && !before.join(ours).exists() && before.join(theirs).exists());
+        let read = |name: &str| std::fs::read_to_string(data.join(name)).unwrap();
+        assert!(read("settings.txt").contains(&format!("pictures={}", after.display())) && read("settings.txt").contains("fps=60"));
+        assert!(read("names.txt").starts_with(&after.join(ours).display().to_string()));
+        // A folder the user chose is left alone.
+        std::fs::write(data.join("settings.txt"), "pictures=D:\\Mine\n").unwrap();
+        std::fs::write(before.join(ours), "a").unwrap();
+        move_pictures(&data, &pictures.display().to_string());
+        assert!(before.join(ours).exists() && read("settings.txt") == "pictures=D:\\Mine\n");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_lumens_own_screenshots_move() {
+        assert!(our_screenshot("Screenshot 2026-12-27 15.53.19.png"));
+        assert!(our_screenshot("Screenshot 2026-12-27 15.53.19 (2).png"));
+        for theirs in ["Screenshot 2026-12-27 155319.png", "Screenshot (1).png", "Screenshot 2026-12-27 15.53.19 edited.png", "holiday.png", "Screenshot é.png"] {
+            assert!(!our_screenshot(theirs), "{theirs}");
+        }
+        assert!(older("1.7.1", "1.7.2") && older("", "1.7.2") && !older("1.7.2", "1.7.2") && !older("1.10.0", "1.7.2"));
     }
 }

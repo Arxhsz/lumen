@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "windows",
  "windows-core",

@@ -22,6 +22,8 @@ The first time the app opens, a short welcome with the logo shows while it loads
 
 ## Screenshots
 
+Screenshots are saved in `Pictures\Lumen`, videos in `Videos\Lumen` and clips in `Videos\Lumen Clips`.
+
 Press **PrtScn** and drag a box. The picture is saved and copied, and its text can be copied from the same window.
 
 <img src="tutorial/words.png" alt="A screenshot with its text ready to copy" width="640">
