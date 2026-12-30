@@ -132,7 +132,7 @@ By default clipping follows the window you are using. *Settings, Clipping, Scree
 
 ## Microphone
 
-*Settings, Clipping, Microphone* picks which one videos and clips record: click to step through them. The bar moves when you talk, and turns red if it is muted. A clip saved while it is muted tells you.
+*Settings, Clipping, Microphone* picks which one videos and clips record: click to step through them. The bar moves when you talk, and turns red if it is muted. A clip saved while it is muted tells you. The slider beside it sets how loud your mic is in videos and clips, from 0% to 200%; your Windows setting is left alone, and clipping carries on while you change it.
 
 ## What's new
 

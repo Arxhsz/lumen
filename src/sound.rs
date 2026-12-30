@@ -276,6 +276,8 @@ pub struct Sound {
     defaults: String, // which devices were the default when opened
     pub mic_missing: bool,
     wanted: String, // the microphone chosen
+    /// How loud the microphone goes in, in percent. May change while recording.
+    pub gain: u32,
 }
 
 /// The performance counter in 100 ns units, the clock the devices stamp with.
@@ -433,7 +435,7 @@ impl Sound {
                 }
             }
         }
-        (!sources.is_empty() || mic_missing).then_some(Sound { left_out, _marks: marks, sources, given: 0, base: clock(), defaults: defaults(wanted), wanted: wanted.to_string(), mic_missing })
+        (!sources.is_empty() || mic_missing).then_some(Sound { left_out, _marks: marks, sources, given: 0, base: clock(), defaults: defaults(wanted), wanted: wanted.to_string(), mic_missing, gain: 100 })
     }
 
     /// Call as the first picture is taken, so both start from the same moment.
@@ -488,8 +490,18 @@ impl Sound {
         let time = (self.given * 10_000_000 / RATE as u64) as i64;
         self.given = due;
         let end = (due * 10_000_000 / RATE as u64) as i64;
-        let [pc, mic] = mixed;
+        let [pc, mut mic] = mixed;
+        amplify(&mut mic, self.gain);
         Some((pc, mic, time, end - time))
+    }
+}
+
+/// Makes a sound louder or quieter, stopping at the loudest there is.
+fn amplify(sound: &mut [i16], percent: u32) {
+    if percent != 100 {
+        for sample in sound {
+            *sample = (i32::from(*sample) * percent as i32 / 100).clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+        }
     }
 }
 
@@ -499,4 +511,16 @@ pub fn add(one: &[i16], other: &[i16]) -> Vec<i16> {
         return one.to_vec();
     }
     one.iter().zip(other).map(|(a, b)| a.saturating_add(*b)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn volume_scales_and_stops_at_the_loudest() {
+        let mut sound = [1000, -1000, 30000, -30000];
+        super::amplify(&mut sound, 200);
+        assert_eq!(sound, [2000, -2000, i16::MAX, i16::MIN]);
+        super::amplify(&mut sound, 0);
+        assert_eq!(sound, [0; 4]);
+    }
 }

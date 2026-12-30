@@ -502,6 +502,9 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
         let (badge_w, badge_h) = ((124.0 * scale) as i32, (36.0 * scale) as i32);
         let gap = (14.0 * scale) as i32;
         let mut sound = Sound::open(settings.sound & 1 != 0, settings.sound & 2 != 0, &settings.mic);
+        if let Some(sound) = sound.as_mut() {
+            sound.gain = settings.mic_volume;
+        }
         let heard = sound.as_ref().is_some_and(Sound::working);
         let mic_missing = sound.as_ref().is_some_and(|s| s.mic_missing)
             || settings.sound & 2 != 0 && crate::sound::Ear::on(&settings.mic).is_some_and(|e| e.muted());
@@ -564,6 +567,7 @@ pub fn run() -> Result<Option<(RECT, String, bool)>> {
                 if sound.as_ref().is_some_and(Sound::changed) {
                     if let (Some(old), Some(mut new)) = (sound.as_ref(), Sound::open(settings.sound & 1 != 0, settings.sound & 2 != 0, &settings.mic)) {
                         new.take_over(old);
+                        new.gain = settings.mic_volume;
                         sound = Some(new);
                     }
                 }

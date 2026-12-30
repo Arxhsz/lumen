@@ -51,6 +51,7 @@ const LINKS: usize = 8;
 /// Settings tabs, left to right: which page each shows, and its name.
 const TABS: [(usize, &str); 5] = [(2, "General"), (0, "Recording"), (1, "Clipping"), (5, "Overlay"), (3, "Sharing")];
 const ROW_HEIGHT: f32 = 52.0;
+const VOLUME_TRACK: f32 = 92.0;
 const SOUNDS: [&str; 4] = ["Off", "PC", "Mic", "Both"];
 const SPLASH: f32 = 2.2; // seconds the first start's welcome lasts
 
@@ -210,6 +211,7 @@ enum Action {
     StatsGames,
     StatsPin,
     Microphone,        // the next one along
+    MicVolume,         // dragged along its track
     ClipScreen(usize), // 0 follows; otherwise that screen, counted from 1
     AllowFps,          // ask Windows for the true frame rate
     EditWords,
@@ -289,6 +291,7 @@ struct State {
     designing: Option<std::cell::RefCell<crate::editor::Editor>>, // the overlay editor
     full: bool,             // it covers the whole screen
     seeking: bool,
+    turning: bool, // the microphone's volume is being dragged
     size: (f32, f32),   // of the window, in unscaled units
     watched: Instant,   // when the folder was last looked at
     listed: Vec<(String, u64)>, // what was in it then
@@ -560,6 +563,7 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::Tab(_) => "FPS and graphs over your game",
         Action::StatsPin => "Pinned, it stays put and clicks go through it",
         Action::Microphone => "Click for the next microphone",
+        Action::MicVolume => "Drag to set how loud your mic is in clips and videos",
         Action::AllowFps => "Adds you to Windows' Performance Log Users group",
         Action::ClipScreen(0) => "Records whichever screen you are using",
         Action::ClipScreen(_) => "Screens are numbered left to right",
@@ -1304,6 +1308,7 @@ impl State {
             }
             areas.push((Action::BindOpen, Self::open_pill()));
             areas.push((Action::Microphone, Self::mic_button()));
+            areas.push((Action::MicVolume, Self::mic_volume()));
             let count = clip::screens().len().min(4) + 1;
             areas.extend((0..count).map(Action::ClipScreen).zip(Self::segments(9, count)));
             areas.extend(config::SIZES.iter().zip(Self::segments(6, 4)).map(|(&v, a)| (Action::Size(1, v), a)));
@@ -1348,6 +1353,17 @@ impl State {
         rect(WIDTH - 230.0, row_at(8) + 10.0, 192.0, 32.0)
     }
 
+    /// The microphone's volume: a track, with the number after it.
+    fn mic_volume() -> D2D_RECT_F {
+        rect(WIDTH - 510.0, row_at(8) + 10.0, 150.0, 32.0)
+    }
+
+    /// Sets the volume to where the pointer is, in steps of five.
+    fn turn_to(&mut self, x: f32) {
+        let along = ((x - Self::mic_volume().left - 6.0) / VOLUME_TRACK).clamp(0.0, 1.0);
+        self.settings.mic_volume = (along * 40.0).round() as u32 * 5;
+    }
+
     /// Listens to the chosen microphone only while its level is on screen.
     /// True when the picture of it should change.
     fn listen(&mut self) -> bool {
@@ -1366,7 +1382,9 @@ impl State {
         let Some((ear, listening)) = self.ear.as_mut() else { return false };
         listening.discard();
         // Up at once, down over a few steps, so it can be followed.
-        let level = ear.level().sqrt().max(self.heard.1 * 0.82);
+        // As loud as it will be in the recording.
+        let loud = ear.level() * self.settings.mic_volume as f32 / 100.0;
+        let level = loud.min(1.0).sqrt().max(self.heard.1 * 0.82);
         let now = (ear.muted(), (level * 48.0).floor() / 48.0);
         std::mem::replace(&mut self.heard, now) != now
     }
@@ -1958,7 +1976,7 @@ impl State {
                 row(8, "Microphone", if self.ear.is_none() {
                     "No microphone found"
                 } else if muted {
-                    "Muted. Unmute it, or you will not be heard"
+                    "Muted. Unmute it to be heard"
                 } else {
                     "Talk, and the bar should move"
                 })?;
@@ -1968,11 +1986,19 @@ impl State {
                 let b = r(b.left, b.top + rise, b.right - b.left, 32.0);
                 painter.fill(b, 8.0 * s, WHITE, (0.08 + 0.1 * glow(Action::Microphone)) * shown)?;
                 painter.text(&name, b, &small, true, WHITE, shown)?;
-                const BARS: usize = 24;
+                let t = Self::mic_volume();
+                let along = self.settings.mic_volume as f32 / 200.0 * VOLUME_TRACK;
+                let (left, middle) = (t.left + 6.0, t.top + 16.0 + rise);
+                painter.fill(r(left, middle - 2.0, VOLUME_TRACK, 4.0), 2.0 * s, WHITE, 0.14 * shown)?;
+                painter.fill(r(left, middle - 2.0, along, 4.0), 2.0 * s, WHITE, shown)?;
+                let knob = if self.turning { 7.0 } else { 5.0 + glow(Action::MicVolume) };
+                painter.fill(r(left + along - knob, middle - knob, 2.0 * knob, 2.0 * knob), knob * s, WHITE, shown)?;
+                painter.text(&format!("{}%", self.settings.mic_volume), r(left + VOLUME_TRACK + 8.0, t.top + rise, 44.0, 32.0), &small, true, WHITE, shown)?;
+                const BARS: usize = 16;
                 for n in 0..BARS {
                     // Taller to the right, lit as far as the sound reaches.
                     let tall = 6.0 + 16.0 * n as f32 / BARS as f32;
-                    let bar = r(WIDTH - 392.0 + n as f32 * 6.0, row_at(8) + 37.0 - tall + rise, 4.0, tall);
+                    let bar = r(WIDTH - 344.0 + n as f32 * 6.0, row_at(8) + 37.0 - tall + rise, 4.0, tall);
                     let lit = !muted && (n as f32) < level * BARS as f32;
                     let (colour, alpha) = if muted { (RED, 0.55) } else { (WHITE, if lit { 1.0 } else { 0.14 }) };
                     painter.fill(bar, 1.0 * s, colour, alpha * shown)?;
@@ -2591,12 +2617,12 @@ impl State {
             }
             // Clicking the page you are on goes back from the video to the list.
             Action::Page(_) if self.viewer.is_some() => self.viewer = None,
-            Action::Page(_) | Action::ChangeVideos | Action::ChangePictures => {}
+            Action::Page(_) | Action::ChangeVideos | Action::ChangePictures | Action::MicVolume => {}
         }
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
             | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::UiSoundsOn | Action::QuietOn | Action::RemoveKey(_) | Action::AutoKill
             | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Size(..)
-            | Action::StatsGames | Action::EditSave(_) | Action::Microphone | Action::ClipScreen(_)) {
+            | Action::StatsGames | Action::EditSave(_) | Action::Microphone | Action::MicVolume | Action::ClipScreen(_)) {
             let _ = self.settings.save();
         }
         if matches!(action, Action::Countdown | Action::OpenWindow | Action::UiSoundsOn | Action::QuietOn | Action::AutoKill
@@ -2615,6 +2641,11 @@ impl State {
     /// Starts watching for a drag if the press was on the list.
     fn press(&mut self, lparam: LPARAM) -> bool {
         let (x, y) = self.pointer(lparam);
+        self.turning = self.viewer.is_none() && self.hit(lparam) == Some(Action::MicVolume);
+        if self.turning {
+            self.turn_to(x);
+            return true;
+        }
         if self.viewer.is_some() {
             self.seeking = self.hit(lparam) == Some(Action::Seek);
             if self.seeking {
@@ -2855,6 +2886,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 state.marking = false;
                 state.bubble.held = None;
                 state.seeking = false;
+                if std::mem::take(&mut state.turning) {
+                    let _ = state.settings.save();
+                }
             }
             WM_MOUSEMOVE => {
                 if state.marking {
@@ -2872,6 +2906,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 if state.bubble.held.is_some() {
                     let (x, y) = state.pointer(lparam);
                     state.bubble.carry(x, y);
+                    redraw(window);
+                }
+                if state.turning {
+                    let (x, _) = state.pointer(lparam);
+                    state.turn_to(x);
                     redraw(window);
                 }
                 if state.seeking {
@@ -2905,6 +2944,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 // Letting go after selecting in the name box presses nothing.
                 if std::mem::take(&mut state.picking) {
                     let _ = ReleaseCapture();
+                    return Some(LRESULT(0));
+                }
+                // The volume is saved once, where it was let go.
+                if std::mem::take(&mut state.turning) {
+                    let _ = state.settings.save();
+                    let _ = ReleaseCapture();
+                    redraw(window);
                     return Some(LRESULT(0));
                 }
                 // Letting go after a drag only finishes the drag.
@@ -3277,6 +3323,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             designing: None,
             full: false,
             seeking: false,
+            turning: false,
             size: (WIDTH, HEIGHT),
             watched: Instant::now(),
             listed: Vec::new(),

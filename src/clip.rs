@@ -488,8 +488,11 @@ fn session(stop: HANDLE) -> Result<()> {
     let mut sounds: VecDeque<Heard> = VecDeque::new();
     let heard = settings.sound; // a change of this begins a new session
     let mic = settings.mic.clone();
-    let open_sound = move || Sound::open(heard & 1 != 0, heard & 2 != 0, &mic);
-    let mut sound = open_sound();
+    let open_sound = move |gain| Sound::open(heard & 1 != 0, heard & 2 != 0, &mic).map(|mut sound| {
+        sound.gain = gain;
+        sound
+    });
+    let mut sound = open_sound(settings.mic_volume);
     let started = Instant::now();
     if let Some(sound) = sound.as_mut() {
         sound.begin();
@@ -663,10 +666,13 @@ fn session(stop: HANDLE) -> Result<()> {
                 // The key and lengths change without losing what is held.
                 listen_for(&new.clip_keys);
                 settings = new;
+                if let Some(sound) = sound.as_mut() {
+                    sound.gain = settings.mic_volume;
+                }
             }
             if sound.as_ref().is_some_and(Sound::changed) {
                 // Headphones were swapped or plugged in: listen to the new ones.
-                if let (Some(old), Some(mut new)) = (sound.as_ref(), open_sound()) {
+                if let (Some(old), Some(mut new)) = (sound.as_ref(), open_sound(settings.mic_volume)) {
                     new.take_over(old);
                     sound = Some(new);
                 }

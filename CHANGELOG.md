@@ -1,5 +1,9 @@
 # What's new
 
+## 1.9.1
+- A volume slider for your microphone, under Settings, Clipping
+- It goes from silent to twice as loud, for clips and videos
+
 ## 1.9.0
 - This list: Lumen shows what changed after an update
 - A far bigger kill word list, with a section for each game
