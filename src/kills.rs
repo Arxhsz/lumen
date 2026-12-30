@@ -309,10 +309,12 @@ mod tests {
     #[test]
     fn kills() {
         let list = built_in();
-        for yes in ["ELIMINATED\nsomeone", "ELIMINATED someone", "You knocked out Sam", "+100 Elimination", "DOUBLE KILL"] {
+        for yes in ["ELIMINATED\nsomeone", "ELIMINATED someone", "You knocked out Sam", "+100 Elimination", "DOUBLE KILL", "ENEMY DOWN", "Killing Spree!"] {
             assert!(!list.kills(yes, "").is_empty(), "{yes}");
         }
-        for no in ["ELIMINATED BY someone", "ELIMINATED\nby someone", "You were eliminated", "Eliminations 17", "Kill The Player Who Killed You", "players eliminated", "ELIMINATED\nBY"] {
+        for no in ["ELIMINATED BY someone", "ELIMINATED\nby someone", "You were eliminated", "Eliminations 17", "Kill The Player Who Killed You", "players eliminated", "ELIMINATED\nBY",
+            "Sam was eliminated", "KILLED BY Sam", "Sam eliminated you", "You eliminated yourself", "Sam has slain an enemy", "Your teammate killed Sam", "Spectating: double kill", "FINAL KILLCAM",
+            "Sam got a double kill", "Sam is on a killing spree", "Sam: enemy down", "Melee kills 12", "Get 10 headshot kills"] {
             assert!(list.kills(no, "").is_empty(), "{no}");
         }
     }
@@ -331,12 +333,15 @@ mod tests {
     fn the_shared_list_is_all_usable() {
         let lines = BUILT_IN.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).count();
         assert_eq!(clean(BUILT_IN).lines().count(), lines);
+        // Copies already installed read this many lines and bytes of it.
+        assert!(BUILT_IN.lines().count() <= 600 && BUILT_IN.len() < 65_536);
         assert_eq!(clean("a\ngame=..\\x.exe\ngame=chrome.exe\n<script>alert</script>"), "");
     }
 
     #[test]
     fn learning_keeps_no_names() {
-        let list = built_in();
+        let mut list = List::default();
+        list.add("^eliminated");
         let screens = ["hud", "DEFEATED Sam", "You obliterated Alex", "hud", "hud", "hud"];
         let mut found: Vec<_> = list.candidates(&screens).into_iter().collect();
         found.sort();

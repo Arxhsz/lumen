@@ -1,8 +1,10 @@
 //! Changing the performance panel by hand: drag its parts about on a preview,
-//! pull a corner to resize them, pick colours. Under Settings, Overlay.
+//! pull a corner to resize them, pick colours, keep designs. Under Settings,
+//! Overlay. Simple shows what most people want; Advanced shows the rest.
 use crate::config::Settings;
 use crate::draw::{rect, Painter};
-use crate::look::{self, Look, Shown, ACROSS, COUNT, FREE, STACKED};
+use crate::image::Shot;
+use crate::look::{self, Look, Shown, ACROSS, COUNT, FREE};
 use std::collections::VecDeque;
 use std::time::Instant;
 use windows::core::Result;
@@ -10,13 +12,55 @@ use windows::core::Result;
 type Area = [f32; 4]; // left, top, width, height in the window's own units
 
 const WHITE: u32 = 0xFFFFFF;
-const CANVAS: Area = [196.0, 140.0, 400.0, 380.0];
+/// A game to judge the panel against (see CREDITS.md), cut to the preview's shape.
+const SCENE: &[u8] = include_bytes!("../art/preview.jpg");
+const CANVAS: Area = [196.0, 140.0, 400.0, 348.0];
 const SQUARE: Area = [612.0, 200.0, 288.0, 110.0];
 const HUE: Area = [612.0, 318.0, 288.0, 14.0];
 const SWATCHES: [u32; 8] = [0xFFFFFF, 0x0B0B0D, 0x4CE06A, 0x4AD8FF, 0xFFD84A, 0xFF9F43, 0xFF5C5C, 0xB388FF];
 const NAMES: [&str; COUNT] = ["FPS", "Frame", "CPU", "GPU", "RAM"];
-const PRESETS: [(&str, f32, f32); 4] = [("Full panel", 264.0, 90.0), ("One line", 358.0, 80.0), ("Just a number", 442.0, 112.0), ("Reset", 836.0, 64.0)];
+const BUILT_IN: [&str; 3] = ["Full panel", "One line", "Just a number"];
 const FONTS: [&str; 3] = ["Clean", "Code", "Digital"];
+const VALUES: [&str; COUNT] = ["144", "6.9 ms", "23%", "41%", "58%"];
+const NOTES: [&str; COUNT] = ["1% low 118", "slowest", "", "", "9.3 GB"];
+/// The knob of a slider runs from here, this far.
+const TRACK: (f32, f32) = (698.0, 150.0);
+
+/// Everything a preset or an undo step holds.
+fn pack(settings: &Settings) -> String {
+    format!("{}|{}|{}", settings.stats_items, settings.stats_opacity, settings.stats_look.write())
+}
+
+fn unpack(text: &str) -> Option<(u32, u32, Look)> {
+    let mut parts = text.splitn(3, '|');
+    let items = parts.next()?.parse::<u32>().ok()? & 31;
+    let opacity = parts.next()?.parse::<u32>().ok()?.min(100);
+    Some((items, opacity, Look::read(parts.next()?)?))
+}
+
+fn apply(settings: &mut Settings, (items, opacity, look): (u32, u32, Look)) {
+    (settings.stats_items, settings.stats_opacity, settings.stats_look) = (items, opacity, look);
+}
+
+/// The ready-made designs, at the size the panel is now.
+fn built_in(which: usize, scale: u32) -> (u32, u32, Look) {
+    match which {
+        0 => (31, 80, Look::standard(true, scale)),
+        1 => {
+            let mut look = Look::standard(false, scale);
+            look.mode = ACROSS;
+            look.pieces.iter_mut().for_each(|p| p.note = false);
+            (1 | 4 | 8, 70, look)
+        }
+        _ => {
+            let mut look = Look::standard(false, scale);
+            look.pieces.iter_mut().for_each(|p| (p.label, p.note) = (false, false));
+            look.pieces[0].size = 200;
+            (look.shadow, look.pad) = (true, 4);
+            (1, 0, look)
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Slide {
@@ -40,7 +84,7 @@ impl Slide {
     fn name(self) -> &'static str {
         match self {
             Slide::Size | Slide::Scale => "Size",
-            Slide::Back => "Backdrop",
+            Slide::Back => "Background",
             Slide::Corner => "Corners",
             Slide::Pad => "Spacing",
         }
@@ -49,14 +93,19 @@ impl Slide {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Control {
-    Back,
+    Done,
+    Undo,
+    /// Simple or Advanced.
+    Depth(bool),
     Preset(usize),
+    Mine(usize),
+    Forget(usize),
     Item(usize),
     LightPreview,
     Square,
     Hue,
     Swatch(u32),
-    /// Whether the colour picker changes all the text or the backdrop.
+    /// Whether the colour picker changes all the text or the background.
     Paints(bool),
     Label,
     Note,
@@ -68,6 +117,8 @@ enum Control {
 }
 
 enum Grab {
+    /// Save was pressed; leaves when let go, so nothing under it is clicked.
+    Leave,
     Move { piece: usize, from: (f32, f32), start: (i32, i32), moved: bool },
     Size { piece: usize, left: f32, top: f32, wide: f32, high: f32, size: u32 },
     Slide(Slide),
@@ -88,8 +139,14 @@ pub struct Editor {
     grab: Option<Grab>,
     hsv: (f32, f32, f32),
     paints_text: bool,
+    advanced: bool,
     light: bool,
+    /// What it was before each change, to go back to.
+    undo: Vec<String>,
+    /// What it was when the mouse went down.
+    before: String,
     view: View,
+    scene: Option<Shot>,
     past: [VecDeque<f32>; COUNT],
     saved: Instant,
 }
@@ -146,10 +203,14 @@ impl Editor {
         Editor {
             chosen: None,
             grab: None,
-            hsv: to_hsv(settings.stats_look.back),
-            paints_text: false,
+            hsv: to_hsv(settings.stats_look.pieces[0].colour),
+            paints_text: true,
+            advanced: false,
             light: false,
+            undo: Vec::new(),
+            before: String::new(),
             view: View::default(),
+            scene: Shot::decode(SCENE).ok(),
             past: [wave(140.0, 18.0, 0.5), wave(9.0, 3.0, 0.8), wave(30.0, 12.0, 0.3), wave(50.0, 20.0, 0.2), wave(58.0, 3.0, 0.1)],
             saved: Instant::now(),
         }
@@ -159,11 +220,16 @@ impl Editor {
         self.grab.is_some()
     }
 
+    /// Simple colours the text; only Advanced offers the background.
+    fn on_text(&self) -> bool {
+        !self.advanced || self.paints_text
+    }
+
     /// The colour the picker is showing.
     fn colour(&self, look: &Look) -> u32 {
         match self.chosen {
             Some(i) => look.pieces[i].colour,
-            None if self.paints_text => look.pieces[0].colour,
+            None if self.on_text() => look.pieces[0].colour,
             None => look.back,
         }
     }
@@ -177,7 +243,7 @@ impl Editor {
                     look.speed = false;
                 }
             }
-            None if self.paints_text => {
+            None if self.on_text() => {
                 look.pieces.iter_mut().for_each(|p| p.colour = colour);
                 look.speed = false;
             }
@@ -197,15 +263,46 @@ impl Editor {
     }
 
     /// Everything that can be pressed, apart from the preview itself.
-    fn controls(&self) -> Vec<(Control, Area)> {
-        let mut all = vec![(Control::Back, [196.0, 100.0, 60.0, 28.0])];
-        all.extend(PRESETS.iter().enumerate().map(|(i, p)| (Control::Preset(i), [p.1, 100.0, p.2, 28.0])));
-        all.extend((0..COUNT).map(|i| (Control::Item(i), [196.0 + i as f32 * 58.0, 532.0, 54.0, 28.0])));
-        all.push((Control::LightPreview, [500.0, 532.0, 96.0, 28.0]));
+    fn controls(&self, settings: &Settings) -> Vec<(Control, Area)> {
+        let mut all = vec![
+            (Control::Done, [196.0, 98.0, 96.0, 32.0]),
+            (Control::Undo, [300.0, 98.0, 90.0, 32.0]),
+            (Control::Depth(false), [716.0, 98.0, 90.0, 32.0]),
+            (Control::Depth(true), [810.0, 98.0, 90.0, 32.0]),
+        ];
+        all.extend((0..COUNT).map(|i| (Control::Item(i), [196.0 + i as f32 * 58.0, 498.0, 54.0, 28.0])));
+        all.push((Control::LightPreview, [488.0, 498.0, 108.0, 28.0]));
+        let tile = |i: usize| [196.0 + i as f32 * 118.4, 558.0, 112.0, 62.0];
+        all.extend((0..BUILT_IN.len()).map(|i| (Control::Preset(i), tile(i))));
+        for n in 0..settings.presets.len() {
+            let a = tile(BUILT_IN.len() + n);
+            // Before the tile it sits on, so that it wins.
+            if unpack(&settings.presets[n]).is_some() {
+                all.push((Control::Forget(n), [a[0] + a[2] - 18.0, a[1] + 2.0, 16.0, 16.0]));
+            }
+            all.push((Control::Mine(n), a));
+        }
+        let swatch = |i: usize, y: f32| [612.0 + i as f32 * 37.0, y, 29.0, 26.0];
+        let slider = |all: &mut Vec<(Control, Area)>, slide: Slide, y: f32| all.push((Control::Slider(slide), [612.0, y, 288.0, 28.0]));
+        if !self.advanced {
+            all.extend(SWATCHES.iter().enumerate().map(|(i, &c)| (Control::Swatch(c), swatch(i, 206.0))));
+            match self.chosen {
+                Some(_) => {
+                    slider(&mut all, Slide::Size, 254.0);
+                    all.push((Control::Label, [612.0, 300.0, 92.0, 30.0]));
+                    all.push((Control::Note, [710.0, 300.0, 92.0, 30.0]));
+                    all.push((Control::Graph, [808.0, 300.0, 92.0, 30.0]));
+                }
+                None => {
+                    slider(&mut all, Slide::Scale, 254.0);
+                    slider(&mut all, Slide::Back, 294.0);
+                }
+            }
+            return all;
+        }
         all.push((Control::Square, SQUARE));
         all.push((Control::Hue, HUE));
-        all.extend(SWATCHES.iter().enumerate().map(|(i, &c)| (Control::Swatch(c), [612.0 + i as f32 * 37.0, 342.0, 29.0, 24.0])));
-        let slider = |all: &mut Vec<(Control, Area)>, slide: Slide, y: f32| all.push((Control::Slider(slide), [686.0, y, 170.0, 26.0]));
+        all.extend(SWATCHES.iter().enumerate().map(|(i, &c)| (Control::Swatch(c), swatch(i, 342.0))));
         match self.chosen {
             Some(i) => {
                 all.push((Control::Label, [612.0, 382.0, 68.0, 28.0]));
@@ -217,13 +314,13 @@ impl Editor {
                 slider(&mut all, Slide::Size, 424.0);
             }
             None => {
-                all.push((Control::Paints(false), [612.0, 166.0, 142.0, 26.0]));
-                all.push((Control::Paints(true), [758.0, 166.0, 142.0, 26.0]));
+                all.push((Control::Paints(true), [612.0, 164.0, 142.0, 28.0]));
+                all.push((Control::Paints(false), [758.0, 164.0, 142.0, 28.0]));
                 for (n, slide) in [Slide::Scale, Slide::Back, Slide::Corner, Slide::Pad].into_iter().enumerate() {
-                    slider(&mut all, slide, 382.0 + n as f32 * 34.0);
+                    slider(&mut all, slide, 380.0 + n as f32 * 33.0);
                 }
-                all.push((Control::Shadow, [612.0, 526.0, 72.0, 28.0]));
-                all.extend((0..3).map(|f| (Control::Font(f), [690.0 + f as f32 * 71.0, 526.0, 68.0, 28.0])));
+                all.push((Control::Shadow, [612.0, 516.0, 72.0, 28.0]));
+                all.extend((0..3).map(|f| (Control::Font(f), [690.0 + f as f32 * 71.0, 516.0, 68.0, 28.0])));
             }
         }
         all
@@ -242,7 +339,7 @@ impl Editor {
 
     fn set(&self, settings: &mut Settings, slide: Slide, x: f32) {
         let (low, high) = slide.range();
-        let value = (low + (high - low) * ((x - 694.0) / 154.0).clamp(0.0, 1.0)).round() as u32;
+        let value = (low + (high - low) * ((x - TRACK.0) / TRACK.1).clamp(0.0, 1.0)).round() as u32;
         let look = &mut settings.stats_look;
         match slide {
             Slide::Size => look.pieces[self.chosen.unwrap_or(0)].size = value,
@@ -271,49 +368,48 @@ impl Editor {
         self.paint_colour(settings, to_rgb(self.hsv));
     }
 
-    fn preset(&mut self, settings: &mut Settings, which: usize) {
-        let scale = settings.stats_look.scale;
-        match which {
-            0 => {
-                settings.stats_look = Look::standard(true, scale);
-                (settings.stats_items, settings.stats_opacity) = (31, 80);
-            }
-            1 => {
-                let mut look = Look::standard(false, scale);
-                look.mode = ACROSS;
-                look.pieces.iter_mut().for_each(|p| p.note = false);
-                settings.stats_look = look;
-                (settings.stats_items, settings.stats_opacity) = (1 | 4 | 8, 70);
-            }
-            2 => {
-                let mut look = Look::standard(false, scale);
-                look.pieces.iter_mut().for_each(|p| (p.label, p.note) = (false, false));
-                look.pieces[0].size = 200;
-                (look.shadow, look.pad) = (true, 4);
-                settings.stats_look = look;
-                (settings.stats_items, settings.stats_opacity) = (1, 0);
-            }
-            _ => {
-                settings.stats_look = Look::standard(true, 100);
-                (settings.stats_items, settings.stats_opacity) = (31, 80);
-            }
-        }
-        let look = settings.stats_look.clone();
-        self.choose(None, &look);
+    /// Shows the whole panel's controls again after the design has been swapped.
+    fn start_over(&mut self, settings: &Settings) {
+        self.choose(None, &settings.stats_look);
     }
 
     fn press_control(&mut self, settings: &mut Settings, control: Control, x: f32, y: f32) -> Outcome {
         let i = self.chosen.unwrap_or(0);
         match control {
-            Control::Back => return Outcome::Leave,
-            Control::Preset(which) => self.preset(settings, which),
+            Control::Done => {
+                self.grab = Some(Grab::Leave);
+                return Outcome::Nothing;
+            }
+            Control::Undo => {
+                let Some(step) = self.undo.pop().and_then(|text| unpack(&text)) else { return Outcome::Nothing };
+                apply(settings, step);
+                self.start_over(settings);
+                // Not something to be undone in turn.
+                self.before = pack(settings);
+            }
+            Control::Depth(advanced) => {
+                self.advanced = advanced;
+                self.hsv = to_hsv(self.colour(&settings.stats_look));
+                return Outcome::Changed;
+            }
+            Control::Preset(which) => {
+                apply(settings, built_in(which, settings.stats_look.scale));
+                self.start_over(settings);
+            }
+            Control::Mine(n) => match unpack(&settings.presets[n]) {
+                Some(mine) => {
+                    apply(settings, mine);
+                    self.start_over(settings);
+                }
+                None => settings.presets[n] = pack(settings),
+            },
+            Control::Forget(n) => settings.presets[n].clear(),
             Control::Item(n) => {
                 settings.stats_items ^= 1 << n;
                 let look = &mut settings.stats_look;
                 if settings.stats_items & (1 << n) == 0 {
                     if self.chosen == Some(n) {
-                        let look = look.clone();
-                        self.choose(None, &look);
+                        self.start_over(settings);
                     }
                 } else {
                     look.place_new(n, settings.stats_items);
@@ -323,7 +419,7 @@ impl Editor {
             }
             Control::LightPreview => {
                 self.light = !self.light;
-                return Outcome::Nothing;
+                return Outcome::Changed;
             }
             Control::Square | Control::Hue => {
                 let square = control == Control::Square;
@@ -338,7 +434,7 @@ impl Editor {
             Control::Paints(text) => {
                 self.paints_text = text;
                 self.hsv = to_hsv(self.colour(&settings.stats_look));
-                return Outcome::Nothing;
+                return Outcome::Changed;
             }
             Control::Label => settings.stats_look.pieces[i].label ^= true,
             Control::Note => settings.stats_look.pieces[i].note ^= true,
@@ -355,6 +451,17 @@ impl Editor {
         Outcome::Save
     }
 
+    /// Notes what a finished change replaced.
+    fn remember(&mut self, settings: &Settings) {
+        let before = std::mem::take(&mut self.before);
+        if !before.is_empty() && before != pack(settings) {
+            self.undo.push(before);
+            if self.undo.len() > 40 {
+                self.undo.remove(0);
+            }
+        }
+    }
+
     /// The square at the corner of the chosen part that resizes it.
     fn handle(&self) -> Option<Area> {
         let (_, a) = self.view.pieces.iter().find(|p| Some(p.0) == self.chosen)?;
@@ -362,7 +469,17 @@ impl Editor {
     }
 
     pub fn down(&mut self, settings: &mut Settings, x: f32, y: f32) -> Outcome {
-        if let Some(&(control, _)) = self.controls().iter().find(|c| inside(c.1, x, y)) {
+        self.before = pack(settings);
+        let outcome = self.pressed(settings, x, y);
+        // A drag is one change, noted when it is let go.
+        if self.grab.is_none() {
+            self.remember(settings);
+        }
+        outcome
+    }
+
+    fn pressed(&mut self, settings: &mut Settings, x: f32, y: f32) -> Outcome {
+        if let Some(&(control, _)) = self.controls(settings).iter().find(|c| inside(c.1, x, y)) {
             return self.press_control(settings, control, x, y);
         }
         if !inside(CANVAS, x, y) {
@@ -444,6 +561,7 @@ impl Editor {
                 let grown = ((x - *left) / wide.max(1.0)).max((y - *top) / high.max(1.0));
                 settings.stats_look.pieces[*piece].size = (*size as f32 * grown).round().clamp(60.0, 400.0) as u32;
             }
+            Grab::Leave => changed = false,
             Grab::Slide(slide) => self.set(settings, *slide, x),
             Grab::Square => self.pick(settings, x, y, true),
             Grab::Hue => self.pick(settings, x, y, false),
@@ -459,8 +577,13 @@ impl Editor {
         Outcome::Changed
     }
 
-    pub fn up(&mut self) -> Outcome {
-        match self.grab.take() {
+    pub fn up(&mut self, settings: &Settings) -> Outcome {
+        let grab = self.grab.take();
+        if grab.is_some() {
+            self.remember(settings);
+        }
+        match grab {
+            Some(Grab::Leave) => Outcome::Leave,
             None | Some(Grab::Move { moved: false, .. }) => Outcome::Changed,
             Some(_) => Outcome::Save,
         }
@@ -475,13 +598,14 @@ impl Editor {
         let title = painter.font(13.5 * s, true)?;
         let look = &settings.stats_look;
 
-        // Something like a game behind it, to judge how it reads.
+        // A game behind it, to judge how it reads; washed out for a bright one.
         let [cx, cy, cw, ch] = CANVAS;
-        let sky = if self.light { [0xDDE6F2, 0xB9C9DE, 0x9DB48A, 0xE9E2CF] } else { [0x1A2233, 0x10141F, 0x1C2A1F, 0x2A1F1A] };
-        painter.round(at(CANVAS), 10.0 * s, sky[0], 1.0)?;
-        painter.fill(at([cx, cy + ch * 0.35, cw, ch * 0.3]), 0.0, sky[1], 1.0)?;
-        painter.round(at([cx, cy + ch * 0.65, cw, ch * 0.35]), 10.0 * s, sky[2], 1.0)?;
-        painter.fill(at([cx + cw * 0.55, cy + ch * 0.2, cw * 0.28, ch * 0.55]), 6.0 * s, sky[3], 1.0)?;
+        painter.round(at(CANVAS), 10.0 * s, 0x10141F, 1.0)?;
+        if let Some(scene) = &self.scene {
+            painter.picture(&scene.pixels, scene.width, scene.height, at(CANVAS), true)?;
+        }
+        let (wash, much) = if self.light { (WHITE, 0.55) } else { (0x000000, 0.18) };
+        painter.fill(at(CANVAS), 0.0, wash, much)?;
 
         let places = look::places(painter, look, settings.stats_items, false)?;
         let size = look.scale as f32 / 100.0;
@@ -496,9 +620,7 @@ impl Editor {
         // Sliding the others over must not move them on screen.
         let shift = if matches!(self.grab, Some(Grab::Move { moved: true, .. })) { places.shift } else { (0.0, 0.0) };
         let origin = (self.view.origin.0 + shift.0 * unit, self.view.origin.1 + shift.1 * unit);
-        let values = ["144", "6.9 ms", "23%", "41%", "58%"];
-        let notes = ["1% low 118", "slowest", "", "", "9.3 GB"];
-        let rows: Vec<Shown> = (0..COUNT).map(|i| Shown { name: NAMES[i], value: values[i], note: notes[i], past: &self.past[i] }).collect();
+        let rows: Vec<Shown> = (0..COUNT).map(|i| Shown { name: NAMES[i], value: VALUES[i], note: NOTES[i], past: &self.past[i] }).collect();
         painter.clip(at(CANVAS));
         look::draw(painter, look, &places, &rows, settings.stats_opacity, false, origin.0 * s, origin.1 * s, unit * s)?;
         painter.unclip();
@@ -525,13 +647,51 @@ impl Editor {
             painter.round(at(a), 8.0 * s, WHITE, if on { 1.0 } else { 0.1 })?;
             painter.text(text, at(a), &small, true, if on { 0x000000 } else { WHITE }, 1.0)
         };
+        // An icon and a word, side by side.
+        let iconed = |a: Area, icon: &str, text: &str, on: bool, alpha: f32| -> Result<()> {
+            painter.round(at(a), 8.0 * s, WHITE, if on { 1.0 } else { 0.1 })?;
+            let ink = if on { 0x000000 } else { WHITE };
+            let wide = painter.width(text, &small) / s;
+            let left = a[0] + (a[2] - wide - 22.0) / 2.0;
+            painter.text(icon, at([left, a[1], 16.0, a[3]]), &painter.icons(12.0 * s)?, true, ink, alpha)?;
+            painter.text(text, at([left + 22.0, a[1], wide + 4.0, a[3]]), &small, false, ink, alpha)
+        };
+        // A design in small, for its tile.
+        let thumb = |a: Area, design: &(u32, u32, Look), name: &str| -> Result<()> {
+            let (items, opacity, look) = design;
+            painter.round(at(a), 8.0 * s, WHITE, 0.08)?;
+            let room = [a[0] + 6.0, a[1] + 5.0, a[2] - 12.0, a[3] - 24.0];
+            // A tall stack would be too small to read: its first three say enough.
+            let mut few = *items;
+            while look.mode == look::STACKED && few.count_ones() > 3 {
+                few &= !(1 << (31 - few.leading_zeros()));
+            }
+            let places = look::places(painter, look, few, false)?;
+            let unit = (room[2] / places.wide.max(1.0)).min(room[3] / places.high.max(1.0));
+            let (x, y) = (room[0] + (room[2] - places.wide * unit) / 2.0, room[1] + (room[3] - places.high * unit) / 2.0);
+            painter.clip(at(room));
+            look::draw(painter, look, &places, &rows, *opacity, false, x * s, y * s, unit * s)?;
+            painter.unclip();
+            painter.text(name, at([a[0], a[1] + a[3] - 19.0, a[2], 16.0]), &small, true, WHITE, 0.8)
+        };
         let piece = look.pieces[self.chosen.unwrap_or(0)];
-        for (control, a) in self.controls() {
+        for (control, a) in self.controls(settings) {
             match control {
-                Control::Back => chip(a, "Back", false)?,
-                Control::Preset(i) => chip(a, PRESETS[i].0, false)?,
+                Control::Done => iconed(a, "\u{E74E}", "Save", true, 1.0)?,
+                Control::Undo => iconed(a, "\u{E7A7}", "Undo", false, if self.undo.is_empty() { 0.35 } else { 1.0 })?,
+                Control::Depth(advanced) => chip(a, if advanced { "Advanced" } else { "Simple" }, self.advanced == advanced)?,
+                Control::Preset(i) => thumb(a, &built_in(i, 100), BUILT_IN[i])?,
+                Control::Mine(n) => match unpack(&settings.presets[n]) {
+                    Some(mine) => thumb(a, &mine, ["My preset 1", "My preset 2", "My preset 3"][n])?,
+                    None => {
+                        painter.round(at(a), 8.0 * s, WHITE, 0.05)?;
+                        painter.text("\u{E710}", at([a[0], a[1] + 10.0, a[2], 22.0]), &painter.icons(12.0 * s)?, true, WHITE, 0.8)?;
+                        painter.text("Save this", at([a[0], a[1] + a[3] - 24.0, a[2], 16.0]), &small, true, WHITE, 0.6)?;
+                    }
+                },
+                Control::Forget(_) => {} // drawn after its tile, below
                 Control::Item(i) => chip(a, NAMES[i], settings.stats_items & (1 << i) != 0)?,
-                Control::LightPreview => chip(a, "Light behind", self.light)?,
+                Control::LightPreview => iconed(a, "\u{E706}", "Bright scene", self.light, 1.0)?,
                 Control::Square => {
                     let (across, down) = (32, 14);
                     let (w, h) = (a[2] / across as f32, a[3] / down as f32);
@@ -558,7 +718,7 @@ impl Editor {
                     painter.round(at(a), 7.0 * s, WHITE, if on { 1.0 } else { 0.25 })?;
                     painter.round(at([a[0] + 2.0, a[1] + 2.0, a[2] - 4.0, a[3] - 4.0]), 5.0 * s, colour, 1.0)?;
                 }
-                Control::Paints(text) => chip(a, if text { "All text" } else { "Backdrop" }, self.paints_text == text)?,
+                Control::Paints(text) => chip(a, if text { "Text colour" } else { "Background colour" }, self.paints_text == text)?,
                 Control::Label => chip(a, "Name", piece.label)?,
                 Control::Note => chip(a, "Details", piece.note)?,
                 Control::Graph => chip(a, "Graph", piece.graph)?,
@@ -569,27 +729,41 @@ impl Editor {
                     let (low, high) = slide.range();
                     let value = self.value(settings, slide);
                     let part = (value - low) / (high - low);
-                    painter.text(slide.name(), at([612.0, a[1], 72.0, a[3]]), &body, false, WHITE, 0.75)?;
+                    painter.text(slide.name(), at([612.0, a[1], 80.0, a[3]]), &body, false, WHITE, 0.75)?;
                     let middle = a[1] + a[3] / 2.0;
-                    painter.fill(at([694.0, middle - 2.0, 154.0, 4.0]), 2.0 * s, WHITE, 0.18)?;
-                    painter.fill(at([694.0, middle - 2.0, 154.0 * part, 4.0]), 2.0 * s, WHITE, 1.0)?;
-                    painter.round(at([687.0 + 154.0 * part, middle - 7.0, 14.0, 14.0]), 7.0 * s, WHITE, 1.0)?;
+                    let (left, long) = TRACK;
+                    painter.fill(at([left, middle - 2.0, long, 4.0]), 2.0 * s, WHITE, 0.18)?;
+                    painter.fill(at([left, middle - 2.0, long * part, 4.0]), 2.0 * s, WHITE, 1.0)?;
+                    painter.round(at([left - 7.0 + long * part, middle - 7.0, 14.0, 14.0]), 7.0 * s, WHITE, 1.0)?;
                     painter.text(&format!("{value:.0}"), at([864.0, a[1], 40.0, a[3]]), &small, false, WHITE, 0.7)?;
                 }
             }
         }
-        let heading = self.chosen.map_or("Whole panel", |i| NAMES[i]);
+        for (control, a) in self.controls(settings) {
+            if let Control::Forget(_) = control {
+                painter.round(at(a), 8.0 * s, 0x000000, 0.7)?;
+                painter.text("\u{E8BB}", at(a), &painter.icons(7.0 * s)?, true, WHITE, 1.0)?;
+            }
+        }
+
+        let heading = self.chosen.map_or("Everything", |i| NAMES[i]);
         painter.text(heading, at([612.0, 138.0, 200.0, 24.0]), &title, false, WHITE, 1.0)?;
         if self.chosen.is_some() {
-            painter.text("Click beside it to change the whole panel", at([612.0, 164.0, 288.0, 24.0]), &small, false, WHITE, 0.45)?;
+            painter.text("Click empty space for everything", at([700.0, 140.0, 200.0, 22.0]), &small, false, WHITE, 0.45)?;
         }
-        let hint = match look.mode {
-            STACKED | ACROSS => "Drag a part to place it anywhere. Drag its corner to resize.",
-            _ => "Placed by hand. A preset lines everything up again.",
+        if !self.advanced {
+            painter.text("Colour", at([612.0, 176.0, 120.0, 24.0]), &body, false, WHITE, 0.75)?;
+        }
+        painter.text("Presets", at([196.0, 534.0, 120.0, 20.0]), &small, false, WHITE, 0.6)?;
+        let one = settings.stats_items.count_ones() == 1;
+        let hint = match self.chosen {
+            _ if one => "Press more names above to add numbers. To move the panel, drag it on your screen.",
+            Some(_) => "Drag it to move it. Pull the white corner to make it bigger.",
+            None => "Drag a number to move it. Click one to change only that one.",
         };
-        painter.text(hint, at([196.0, 570.0, 420.0, 20.0]), &small, false, WHITE, 0.5)?;
-        let real = if settings.stats { "Changes show on the real panel as you make them." } else { "The overlay is off. Switch it on to see this over your games." };
-        painter.text(real, at([196.0, 590.0, 420.0, 20.0]), &small, false, WHITE, 0.5)
+        painter.text(hint, at([196.0, 628.0, 704.0, 18.0]), &small, false, WHITE, 0.6)?;
+        let real = if settings.stats { "Your real panel changes as you go." } else { "The overlay is off. Press Save, then switch it on to see this in games." };
+        painter.text(real, at([196.0, 646.0, 704.0, 18.0]), &small, false, WHITE, 0.45)
     }
 }
 
@@ -604,5 +778,15 @@ mod tests {
         }
         assert_eq!(snap(41.0, [44.0, 90.0].into_iter()), 44.0);
         assert_eq!(snap(31.0, [44.0].into_iter()), 32.0);
+    }
+
+    #[test]
+    fn a_preset_comes_back_as_it_was() {
+        for which in 0..BUILT_IN.len() {
+            let (items, opacity, look) = built_in(which, 125);
+            let text = format!("{items}|{opacity}|{}", look.write());
+            assert!(unpack(&text) == Some((items, opacity, look)));
+        }
+        assert!(unpack("").is_none() && unpack("31|80|nonsense").is_none());
     }
 }

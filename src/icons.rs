@@ -35,6 +35,9 @@ pub fn path(symbol: char) -> Option<(&'static str, bool)> {
         '\u{E720}' => "R9 3 6 11 3 M5.5 11 C5.5 19.5 18.5 19.5 18.5 11 M12 17.5 V21", // microphone
         '\u{E71A}' => "R6 6 12 12 2", // stop
         '\u{E74E}' => "M4 4 H16 L20 8 V20 H4 Z M8 4 V9 H15 V4 M7 20 V13 H17 V20", // save
+        '\u{E7A7}' => "M8 5 L4 9 L8 13 M4 9 H14 C17.5 9 20 11.5 20 14.5 C20 17.5 17.5 19.5 14 19.5 H10", // undo
+        '\u{E710}' => "M12 5 V19 M5 12 H19", // add
+        '\u{E706}' => "O12 12 4 M12 2 V5 M12 19 V22 M2 12 H5 M19 12 H22 M4.9 4.9 L7 7 M17 17 L19.1 19.1 M19.1 4.9 L17 7 M7 17 L4.9 19.1", // sun
         '\u{E70E}' => "M6 15 L12 9 L18 15", // opens upwards
         _ => return None,
     };

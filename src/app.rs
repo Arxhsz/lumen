@@ -43,6 +43,10 @@ const FPS: [u32; 3] = [15, 30, 60];
 const RATES: [u32; 5] = [0, 4, 8, 16, 32];
 const CODECS: [(&str, bool); 2] = [("H.264", false), ("HEVC", true)];
 const SEGMENT: f32 = 48.0;
+/// How many links fit under the two sharing rows.
+const LINKS: usize = 8;
+/// Settings tabs, left to right: which page each shows, and its name.
+const TABS: [(usize, &str); 5] = [(2, "General"), (0, "Recording"), (1, "Clipping"), (5, "Overlay"), (3, "Sharing")];
 const ROW_HEIGHT: f32 = 52.0;
 const SOUNDS: [&str; 4] = ["Off", "PC", "Mic", "Both"];
 const SPLASH: f32 = 2.2; // seconds the first start's welcome lasts
@@ -163,6 +167,7 @@ struct Thumb {
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     Customize,
+    EditSave(u8),
     Close,
     Minimise,
     Page(usize),
@@ -543,11 +548,10 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::BindKey(_) => "Press new keys",
         Action::BindOpen => "Choose the keys",
         Action::RemoveKey(_) | Action::ClearOpen => "Remove this key",
-        Action::Tab(0) => "Folders, video and startup",
+        Action::Tab(0) => "Videos and screenshots: folders and quality",
         Action::Tab(1) => "Clip settings",
-        Action::Tab(2) => "Search, sounds and sharing",
-        Action::Tab(3) => "Links you have made",
-        Action::Tab(4) => "Sizes, reset and wiping",
+        Action::Tab(2) => "Startup, sounds, search and updates",
+        Action::Tab(3) => "Sharing and the links you have made",
         Action::Tab(_) => "FPS and graphs over your game",
         Action::StatsPin => "Pinned, it stays put and clicks go through it",
         Action::Microphone => "Click for the next microphone",
@@ -558,6 +562,9 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::StatsItem(_) => "Show this or not",
         Action::StatsGames => "Only while a game is in front",
         Action::Customize => "Move, resize and colour it by hand",
+        Action::EditSave(1) => "The original stays as it was",
+        Action::EditSave(2) => "The original goes to the Recycle Bin",
+        Action::EditSave(_) => "Choose each time you save",
         Action::Size(..) => "Lower makes smaller files",
         Action::CancelEdit | Action::CancelBind => "Cancel",
         Action::SaveNickname => "A name shown only in Lumen",
@@ -585,6 +592,11 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         // The sidebar, cards, timeline and search box explain themselves.
         Action::Page(_) | Action::Open(_) | Action::Seek | Action::Search | Action::NameField => return None,
     })
+}
+
+/// The credits as Notepad should show them: no Markdown marks.
+fn plain(text: &str) -> String {
+    text.lines().map(|l| l.trim_start_matches("# ").trim_start_matches("## ").replace("**", "").replace('`', "")).collect::<Vec<_>>().join("\r\n")
 }
 
 /// Where a key's name goes: the middle of its button, unless it is so long that
@@ -740,7 +752,7 @@ impl State {
     }
 
     fn tab_area(i: usize) -> D2D_RECT_F {
-        rect(WIDTH - 20.0 - 6.0 * 74.0 + i as f32 * 74.0, 60.0, 74.0, 30.0)
+        rect(WIDTH - 20.0 - TABS.len() as f32 * 74.0 + i as f32 * 74.0, 60.0, 74.0, 30.0)
     }
 
     /// Left of the tabs, clear of their track.
@@ -907,7 +919,7 @@ impl State {
             flag(self.settings.stats),
             0.0, // unused
             flag(self.settings.stats_in_games),
-            0.0, // unused
+            self.settings.edit_save as f32,
             0.0, // unused
             clip::screens().iter().take(4).position(|s| s.name == self.settings.clip_screen).map_or(0.0, |i| i as f32 + 1.0),
         ]
@@ -1158,7 +1170,7 @@ impl State {
             areas.push((Action::Page(i), rect(10.0, 72.0 + i as f32 * 46.0, 170.0, 40.0)));
         }
         if self.page == 3 {
-            areas.extend((0..6).map(|i| (Action::Tab(i), Self::tab_area(i))));
+            areas.extend(TABS.iter().enumerate().map(|(i, t)| (Action::Tab(t.0), Self::tab_area(i))));
         }
         if self.splash.is_some() {
             return vec![(Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0))];
@@ -1221,7 +1233,11 @@ impl State {
                 areas.push((Action::Open(i), area));
             }
         } else if self.tab == 3 {
-            areas.extend((0..self.links.len().min(9)).map(|i| (Action::Link(i), rect(SIDE, row_at(i), INNER, ROW_HEIGHT))));
+            if self.signing.is_none() && !matches!(self.account, Some(crate::share::Account::In(_))) {
+                areas.push((Action::GitHub, rect(WIDTH - 132.0, row_at(0) + 10.0, 94.0, 32.0)));
+            }
+            areas.push((Action::StopSharing, rect(WIDTH - 142.0, row_at(1) + 12.0, 104.0, 28.0)));
+            areas.extend((0..self.links.len().min(LINKS)).map(|i| (Action::Link(i), rect(SIDE, row_at(i + 2), INNER, ROW_HEIGHT))));
             if !self.links.is_empty() {
                 areas.push((Action::ClearLinks, Self::clear_links()));
             }
@@ -1238,25 +1254,15 @@ impl State {
                     areas.push((Action::AllowFps, rect(WIDTH - 132.0, row_at(5) + 10.0, 94.0, 32.0)));
                 }
             }
-        } else if self.tab == 4 {
-            for line in 0..3 {
-                areas.extend(config::SIZES.iter().zip(Self::segments(line, 4)).map(|(&v, a)| (Action::Size(line, v), a)));
-            }
-            for (line, what) in [(3, Wipe::Reset), (4, Wipe::Media)] {
-                areas.push((Action::AskWipe(what), rect(WIDTH - 132.0, row_at(line) + 10.0, 94.0, 32.0)));
-            }
         } else if self.tab == 2 {
-            areas.push((Action::SearchOn, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
-            areas.push((Action::ObjectsOn, rect(WIDTH - 80.0, row_at(1) + 15.0, 42.0, 22.0)));
-            areas.push((Action::SoundsOn, rect(WIDTH - 80.0, row_at(2) + 15.0, 42.0, 22.0)));
-            areas.push((Action::UiSoundsOn, rect(WIDTH - 80.0, row_at(6) + 15.0, 42.0, 22.0)));
-            areas.push((Action::QuietOn, rect(WIDTH - 80.0, row_at(7) + 15.0, 42.0, 22.0)));
-            areas.push((Action::CheckUpdate, rect(WIDTH - 132.0, row_at(8) + 10.0, 94.0, 32.0)));
-            areas.push((Action::AutoUpdate, rect(WIDTH - 80.0, row_at(9) + 15.0, 42.0, 22.0)));
-            areas.push((Action::Tutorial, rect(WIDTH - 132.0, row_at(3) + 10.0, 94.0, 32.0)));
-            areas.push((Action::Credits, rect(WIDTH - 132.0, row_at(4) + 10.0, 94.0, 32.0)));
-            if self.signing.is_none() && !matches!(self.account, Some(crate::share::Account::In(_))) {
-                areas.push((Action::GitHub, rect(WIDTH - 132.0, row_at(5) + 10.0, 94.0, 32.0)));
+            for (line, action) in [(0, Action::Startup), (1, Action::OpenWindow), (2, Action::SearchOn), (3, Action::ObjectsOn), (4, Action::SoundsOn), (5, Action::UiSoundsOn), (6, Action::QuietOn), (7, Action::AutoUpdate)] {
+                areas.push((action, rect(WIDTH - 80.0, row_at(line) + 15.0, 42.0, 22.0)));
+            }
+            areas.push((Action::CheckUpdate, rect(WIDTH - 226.0, row_at(7) + 10.0, 94.0, 32.0)));
+            areas.push((Action::Tutorial, rect(WIDTH - 232.0, row_at(8) + 10.0, 94.0, 32.0)));
+            areas.push((Action::Credits, rect(WIDTH - 132.0, row_at(8) + 10.0, 94.0, 32.0)));
+            for (x, what) in [(232.0, Wipe::Reset), (132.0, Wipe::Media)] {
+                areas.push((Action::AskWipe(what), rect(WIDTH - x, row_at(9) + 10.0, 94.0, 32.0)));
             }
         } else if self.tab == 1 {
             if self.settings.open_key.is_some() && !self.opening {
@@ -1266,6 +1272,7 @@ impl State {
             areas.push((Action::Microphone, Self::mic_button()));
             let count = clip::screens().len().min(4) + 1;
             areas.extend((0..count).map(Action::ClipScreen).zip(Self::segments(9, count)));
+            areas.extend(config::SIZES.iter().zip(Self::segments(6, 4)).map(|(&v, a)| (Action::Size(1, v), a)));
             areas.push((Action::Clip, rect(WIDTH - 80.0, row_at(0) + 15.0, 42.0, 22.0)));
             areas.extend(MODES.iter().zip(Self::modes()).map(|(m, a)| (Action::ClipAuto(m.1), a)));
             areas.extend(clip::LENGTHS.iter().zip(Self::segments(2, 6)).map(|(&v, a)| (Action::ClipSeconds(v), a)));
@@ -1286,7 +1293,6 @@ impl State {
             if self.suggestion.is_some() {
                 areas.push((Action::ShareWords, rect(WIDTH - 234.0, row_at(5) + 10.0, 94.0, 32.0)));
             }
-            areas.extend((0..4).zip(Self::segments(6, 4)).map(|(v, a)| (Action::Sound(v), a)));
         } else {
             for (i, action) in [Action::ChangeVideos, Action::ChangePictures].into_iter().enumerate() {
                 areas.push((action, rect(WIDTH - 132.0, row_at(i) + 10.0, 94.0, 32.0)));
@@ -1294,11 +1300,12 @@ impl State {
             areas.extend(FPS.iter().zip(Self::segments(2, 3)).map(|(&v, a)| (Action::Fps(v), a)));
             areas.extend(RATES.iter().zip(Self::segments(3, 5)).map(|(&v, a)| (Action::Rate(v), a)));
             areas.extend(CODECS.iter().zip(Self::segments(4, 2)).map(|(&(_, v), a)| (Action::Codec(v), a)));
-            for (i, action) in [Action::Countdown, Action::OpenWindow, Action::Startup].into_iter().enumerate() {
-                areas.push((action, rect(WIDTH - 80.0, row_at(6 + i) + 15.0, 42.0, 22.0)));
-            }
             areas.extend((0..4).zip(Self::segments(5, 4)).map(|(v, a)| (Action::Sound(v), a)));
-            areas.push((Action::StopSharing, rect(WIDTH - 142.0, row_at(9) + 12.0, 104.0, 28.0)));
+            areas.push((Action::Countdown, rect(WIDTH - 80.0, row_at(6) + 15.0, 42.0, 22.0)));
+            for (line, which) in [(7, 0), (8, 2)] {
+                areas.extend(config::SIZES.iter().zip(Self::segments(line, 4)).map(|(&v, a)| (Action::Size(which, v), a)));
+            }
+            areas.extend((0..3).zip(Self::segments(9, 3)).map(|(v, a)| (Action::EditSave(v), a)));
         }
         areas
     }
@@ -1666,7 +1673,7 @@ impl State {
                     _ if self.busy() => "Searching...",
                     _ if self.settings.objects && self.no_model => "No match. Object search can't run on this PC.",
                     _ if self.settings.objects => "No screenshot matches that.",
-                    _ => "No match. To search for things, turn on Find objects in Settings, More.",
+                    _ => "No match. To search for things, turn on Find objects in Settings, General.",
                 };
                 painter.text(empty, r(SIDE, 280.0, INNER, 30.0), &painter.font(14.0 * s, false)?, true, WHITE, 0.55 * shown)?;
             }
@@ -1775,17 +1782,32 @@ impl State {
             };
             if self.tab == 3 {
                 let now = crate::share::now();
-                for (i, (time, path)) in self.links.iter().take(9).enumerate() {
+                use crate::share::Account;
+                let (about, label) = match (&self.account, self.signing.is_some()) {
+                    (_, true) => ("Checking. If a window opened, finish there".to_string(), None),
+                    (Some(Account::In(name)), _) => (format!("Signed in as {name}. Sharing is ready"), None),
+                    (Some(Account::Missing), _) => ("Sharing needs the free GitHub CLI".to_string(), Some("Get it")),
+                    _ => ("Sign in once to share videos".to_string(), Some("Sign in")),
+                };
+                row(0, "GitHub", &about)?;
+                if let Some(label) = label {
+                    button(0, label, Action::GitHub)?;
+                }
+                row(1, "Share links", "Every link works for 4 minutes, then stops")?;
+                let stop = r(WIDTH - 142.0, row_at(1) + 12.0 + rise, 104.0, 28.0);
+                painter.fill(stop, 14.0 * s, WHITE, (0.08 + 0.1 * glow(Action::StopSharing)) * shown)?;
+                painter.text("Stop all links", stop, &small, true, WHITE, shown)?;
+                for (i, (time, path)) in self.links.iter().take(LINKS).enumerate() {
                     let name = std::path::Path::new(path).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                     let ago = now.saturating_sub(*time);
                     let when = age(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(*time));
                     let left = crate::share::lasts().saturating_sub(ago);
                     let state = if left > 0 { format!("link live for {}:{:02}", left / 60, left % 60) } else { "link expired".into() };
                     let gone = if std::path::Path::new(path).exists() { "" } else { "  \u{00B7}  file moved or deleted" };
-                    row(i, &name, &format!("{when}  \u{00B7}  {state}{gone}"))?;
+                    row(i + 2, &name, &format!("{when}  \u{00B7}  {state}{gone}"))?;
                 }
                 if self.links.is_empty() {
-                    painter.text("No links yet. Press the share button on a file.", r(SIDE, 280.0, INNER, 30.0), &painter.font(14.0 * s, false)?, true, WHITE, 0.55 * shown)?;
+                    painter.text("No links yet. Press the share button on a file.", r(SIDE, row_at(3), INNER, 30.0), &painter.font(14.0 * s, false)?, true, WHITE, 0.55 * shown)?;
                 } else {
                     let a = Self::clear_links();
                     let b = r(a.left, a.top, a.right - a.left, a.bottom - a.top);
@@ -1826,56 +1848,43 @@ impl State {
                 if self.access == Some(Access::Off) && self.allowing.is_none() {
                     button(5, "Allow", Action::AllowFps)?;
                 }
-            } else if self.tab == 4 {
-                row(0, "Video size", "For recordings. Full is your screen's own")?;
-                row(1, "Clip size", "Below Full, kill text is harder to read")?;
-                row(2, "Screenshot size", "Only the saved file. The clipboard copy stays full")?;
-                for line in 0..3 {
-                    let labels = config::SIZES.map(|v| if v == 0 { "Full".into() } else { format!("{v}p") });
-                    slider(line, &labels, &config::SIZES.map(|v| Action::Size(line, v)), self.anim[17 + line])?;
-                }
-                row(3, "Factory reset", "Settings as new, and clips removed. Screenshots and videos stay")?;
-                row(4, "Wipe all media", "Every screenshot, video and clip. Settings stay")?;
-                for (line, label, what) in [(3, "Reset", Wipe::Reset), (4, "Wipe", Wipe::Media)] {
-                    let b = r(WIDTH - 132.0, row_at(line) + 10.0 + rise, 94.0, 32.0);
-                    painter.fill(b, 16.0 * s, RED, (0.85 + 0.15 * glow(Action::AskWipe(what))) * shown)?;
-                    painter.text(label, b, &body, true, WHITE, shown)?;
-                }
             } else if self.tab == 2 {
-                row(0, "Search inside screenshots", "Finds the words in them. Stays on this PC")?;
-                row(1, "Find objects too", "Search for things, like car or city. Also on this PC")?;
-                row(2, "Sound effects", "For screenshots, clips and recording")?;
-                row(3, "Tutorial", "See how everything works again")?;
-                row(4, "Credits", "The example art and the search model")?;
-                toggle(0, Action::SearchOn, self.anim[11])?;
-                toggle(1, Action::ObjectsOn, self.anim[13])?;
-                toggle(2, Action::SoundsOn, self.anim[12])?;
-                row(6, "Interface sounds", "Soft sounds for copy, delete, links and switches")?;
-                row(7, "Follow Do Not Disturb", "No popups for it, presentations or full screen games")?;
-                toggle(6, Action::UiSoundsOn, self.anim[14])?;
-                toggle(7, Action::QuietOn, self.anim[15])?;
+                row(0, "Start when I sign in", "Keeps the screenshot keys ready")?;
+                row(1, "Open the window right away", "After a screenshot. Off: a notification you can click")?;
+                row(2, "Search inside screenshots", "Finds the words in them. Stays on this PC")?;
+                row(3, "Find objects too", "Search for things, like car or city. Also on this PC")?;
+                row(4, "Sound effects", "For screenshots, clips and recording")?;
+                row(5, "Interface sounds", "Soft sounds for copy, delete, links and switches")?;
+                row(6, "Follow Do Not Disturb", "No popups for it, presentations or full screen games")?;
                 let about = match &self.update {
                     Some(version) => format!("Version {version} is available"),
                     None if self.looking.is_some() => "Checking...".into(),
                     None => self.looked.to_string(),
                 };
-                let about = if about.is_empty() { "See whether there is a newer one".to_string() } else { about };
-                row(8, &format!("Version {}", crate::update::CURRENT), &about)?;
-                button(8, if self.update.is_some() { "Update" } else { "Check" }, Action::CheckUpdate)?;
-                row(9, "Automatic updates", "Installs them while you are away from the PC")?;
-                toggle(9, Action::AutoUpdate, self.anim[16])?;
-                button(3, "Show", Action::Tutorial)?;
-                button(4, "Open", Action::Credits)?;
-                use crate::share::Account;
-                let (about, label) = match (&self.account, self.signing.is_some()) {
-                    (_, true) => ("Checking. If a window opened, finish there".to_string(), None),
-                    (Some(Account::In(name)), _) => (format!("Signed in as {name}. Sharing is ready"), None),
-                    (Some(Account::Missing), _) => ("Sharing needs the free GitHub CLI".to_string(), Some("Get it")),
-                    _ => ("Sign in once to share videos".to_string(), Some("Sign in")),
-                };
-                row(5, "GitHub", &about)?;
-                if let Some(label) = label {
-                    button(5, label, Action::GitHub)?;
+                let about = if about.is_empty() { "The switch installs new ones while you are away".to_string() } else { about };
+                row(7, &format!("Version {}", crate::update::CURRENT), &about)?;
+                let check = r(WIDTH - 226.0, row_at(7) + 10.0 + rise, 94.0, 32.0);
+                painter.fill(check, 16.0 * s, WHITE, (0.08 + 0.1 * glow(Action::CheckUpdate)) * shown)?;
+                painter.text(if self.update.is_some() { "Update" } else { "Check" }, check, &body, true, WHITE, shown)?;
+                toggle(0, Action::Startup, self.anim[5])?;
+                toggle(1, Action::OpenWindow, self.anim[4])?;
+                toggle(2, Action::SearchOn, self.anim[11])?;
+                toggle(3, Action::ObjectsOn, self.anim[13])?;
+                toggle(4, Action::SoundsOn, self.anim[12])?;
+                toggle(5, Action::UiSoundsOn, self.anim[14])?;
+                toggle(6, Action::QuietOn, self.anim[15])?;
+                toggle(7, Action::AutoUpdate, self.anim[16])?;
+                row(8, "Help", "See how everything works, and who made the examples")?;
+                for (x, label, action) in [(232.0, "Tutorial", Action::Tutorial), (132.0, "Credits", Action::Credits)] {
+                    let b = r(WIDTH - x, row_at(8) + 10.0 + rise, 94.0, 32.0);
+                    painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(action)) * shown)?;
+                    painter.text(label, b, &body, true, WHITE, shown)?;
+                }
+                row(9, "Start over", "Reset: settings and clips. Wipe: every file")?;
+                for (x, label, what) in [(232.0, "Reset", Wipe::Reset), (132.0, "Wipe", Wipe::Media)] {
+                    let b = r(WIDTH - x, row_at(9) + 10.0 + rise, 94.0, 32.0);
+                    painter.fill(b, 16.0 * s, RED, (0.85 + 0.15 * glow(Action::AskWipe(what))) * shown)?;
+                    painter.text(label, b, &body, true, WHITE, shown)?;
                 }
             } else if self.tab == 1 {
                 row(7, "Key that opens Clips", if self.opening { "Press it with Ctrl, Alt or Shift. Esc cancels" } else { "Opens Lumen on your clips from anywhere" })?;
@@ -1904,7 +1913,9 @@ impl State {
                 let auto = self.settings.clip_auto;
                 row(2, "Clip length", if auto { "How far back each clip goes" } else { "Where the trim starts" })?;
                 row(3, "Clip keys", if self.binding.is_some() { "Press them. Esc cancels" } else { "Any of these saves a clip" })?;
-                row(6, "Sound in clips", "PC is friends and game, Mic is you. Videos use this too")?;
+                row(6, "Clip size", "Below Full, kill text is harder to read")?;
+                let sizes = config::SIZES.map(|v| if v == 0 { "Full".into() } else { format!("{v}p") });
+                slider(6, &sizes, &config::SIZES.map(|v| Action::Size(1, v)), self.anim[18])?;
                 let screens = clip::screens();
                 let chosen = screens.iter().take(4).position(|s| s.name == self.settings.clip_screen);
                 let about = match chosen.map(|i| (i + 1, &screens[i])) {
@@ -1986,7 +1997,6 @@ impl State {
                     painter.fill(add, 16.0 * s, WHITE, (0.08 + 0.18 * glow(Action::BindKey(pills.len()))) * shown)?;
                     painter.text("+ Add", add, &small, true, WHITE, shown)?;
                 }
-                slider(6, &SOUNDS.map(String::from), &[0, 1, 2, 3].map(Action::Sound), self.anim[6])?;
                 toggle(4, Action::AutoKill, self.anim[10])?;
                 button(5, "Edit", Action::EditWords)?;
                 if self.suggestion.is_some() {
@@ -1999,12 +2009,12 @@ impl State {
             row(1, "Screenshot folder", &self.settings.pictures)?;
             row(2, "Frames per second", "Higher is smoother and makes bigger files")?;
             row(3, "Video bitrate (Mbps)", "Higher is sharper")?;
-            row(4, "Video codec", "H.264 is fastest and plays anywhere. HEVC makes smaller files")?;
-            row(5, "Sound in videos", "What the PC plays, your microphone, or both")?;
-            row(9, "Share links", "Every link works for 4 minutes, then stops")?;
+            row(4, "Video codec", "H.264 plays anywhere. HEVC is smaller")?;
+            row(5, "Sound in videos and clips", "PC is friends and game, Mic is you")?;
             row(6, "Countdown before recording", "A short 3, 2, 1 in the corner")?;
-            row(7, "Open the window right away", "Off: a notification you can click")?;
-            row(8, "Start when I sign in", "Keeps the screenshot keys ready")?;
+            row(7, "Video size", "For recordings. Full is your screen's own")?;
+            row(8, "Screenshot size", "Only the saved file. The clipboard stays full")?;
+            row(9, "Saving an edit", "When you trim a video or clip and press save")?;
             button(0, "Change", Action::ChangeVideos)?;
             button(1, "Change", Action::ChangePictures)?;
             let rates: Vec<String> = RATES.iter().map(|&v| if v == 0 { "Auto".into() } else { v.to_string() }).collect();
@@ -2012,12 +2022,12 @@ impl State {
             slider(3, &rates, &RATES.map(Action::Rate), self.anim[1])?;
             slider(4, &CODECS.map(|c| c.0.to_string()), &CODECS.map(|c| Action::Codec(c.1)), self.anim[2])?;
             slider(5, &SOUNDS.map(String::from), &[0, 1, 2, 3].map(Action::Sound), self.anim[6])?;
-            let stop = r(WIDTH - 142.0, row_at(9) + 12.0 + rise, 104.0, 28.0);
-            painter.fill(stop, 14.0 * s, WHITE, (0.08 + 0.1 * glow(Action::StopSharing)) * shown)?;
-            painter.text("Stop all links", stop, &small, true, WHITE, shown)?;
-            for (i, action) in [Action::Countdown, Action::OpenWindow, Action::Startup].into_iter().enumerate() {
-                toggle(6 + i, action, self.anim[3 + i])?;
+            toggle(6, Action::Countdown, self.anim[3])?;
+            let sizes = config::SIZES.map(|v| if v == 0 { "Full".into() } else { format!("{v}p") });
+            for (line, which) in [(7, 0), (8, 2)] {
+                slider(line, &sizes, &config::SIZES.map(|v| Action::Size(which, v)), self.anim[17 + which])?;
             }
+            slider(9, &["Ask", "New", "Replace"].map(String::from), &[0, 1, 2].map(Action::EditSave), self.anim[23])?;
             }
         }
 
@@ -2121,9 +2131,9 @@ impl State {
 
         if self.page == 3 {
             let first = Self::tab_area(0);
-            painter.fill(r(first.left - 2.0, 58.0, 448.0, 34.0), 17.0 * s, WHITE, 0.07)?;
-            for (i, label) in ["General", "Clipping", "More", "Links", "Storage", "Overlay"].iter().enumerate() {
-                let a = Self::tab_area(i);
+            painter.fill(r(first.left - 2.0, 58.0, TABS.len() as f32 * 74.0 + 4.0, 34.0), 17.0 * s, WHITE, 0.07)?;
+            for (n, &(i, label)) in TABS.iter().enumerate() {
+                let a = Self::tab_area(n);
                 let on = self.tab == i;
                 if on {
                     painter.fill(at(a), 15.0 * s, WHITE, 1.0)?;
@@ -2190,7 +2200,10 @@ impl State {
             crate::editor::Outcome::Save => {
                 let _ = self.settings.save();
             }
-            crate::editor::Outcome::Leave => self.designing = None,
+            crate::editor::Outcome::Leave => {
+                let _ = self.settings.save();
+                self.designing = None;
+            }
             _ => {}
         }
     }
@@ -2303,7 +2316,7 @@ impl State {
                 if let Ok(folder) = crate::setup::install_folder() {
                     let file = folder.join("CREDITS.txt");
                     let _ = std::fs::create_dir_all(&folder);
-                    if std::fs::write(&file, include_str!("../CREDITS.md")).is_ok() {
+                    if std::fs::write(&file, plain(include_str!("../CREDITS.md"))).is_ok() {
                         let _ = std::process::Command::new("notepad").arg(file).spawn();
                     }
                 }
@@ -2358,7 +2371,7 @@ impl State {
                     if tab == 1 {
                         self.suggestion = crate::kills::suggestion();
                     }
-                    if tab == 2 && self.signing.is_none() {
+                    if tab == 3 && self.signing.is_none() {
                         self.check_account(false);
                     }
                 }
@@ -2420,6 +2433,7 @@ impl State {
                 let screens = clip::screens();
                 self.settings.clip_screen = n.checked_sub(1).and_then(|i| screens.get(i)).map_or_else(String::new, |s| s.name.clone());
             }
+            Action::EditSave(value) => self.settings.edit_save = value,
             Action::AllowFps => self.allowing = Some(crate::allow::ask()),
             // Moving it needs it on the screen, so that switches it on too.
             Action::StatsPin => {
@@ -2519,7 +2533,7 @@ impl State {
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
             | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::UiSoundsOn | Action::QuietOn | Action::RemoveKey(_) | Action::AutoKill
             | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Size(..)
-            | Action::StatsItem(_) | Action::StatsGames | Action::Microphone | Action::ClipScreen(_)) {
+            | Action::StatsItem(_) | Action::StatsGames | Action::EditSave(_) | Action::Microphone | Action::ClipScreen(_)) {
             let _ = self.settings.save();
         }
         if matches!(action, Action::Countdown | Action::OpenWindow | Action::UiSoundsOn | Action::QuietOn | Action::AutoKill
@@ -2704,7 +2718,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
             }
             WM_LBUTTONUP if state.gripping() => {
-                let outcome = state.designing.as_ref().map(|e| e.borrow_mut().up());
+                let outcome = state.designing.as_ref().map(|e| e.borrow_mut().up(&state.settings));
                 if let Some(outcome) = outcome {
                     state.designed(outcome);
                 }
@@ -2728,7 +2742,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_CAPTURECHANGED => {
                 // Taken away mid-drag: keep what was done.
-                let outcome = state.designing.as_ref().map(|e| e.borrow_mut().up());
+                let outcome = state.designing.as_ref().map(|e| e.borrow_mut().up(&state.settings));
                 if state.designing.is_some() && outcome == Some(crate::editor::Outcome::Save) {
                     let _ = state.settings.save();
                 }
@@ -3117,7 +3131,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             tried: Instant::now() - Duration::from_secs(9),
             peeked: Instant::now(),
             ticked: Instant::now(),
-            tab: 0,
+            tab: 2,
             binding: None,
             anim: [0.0; 26],
             hovered: Instant::now(),

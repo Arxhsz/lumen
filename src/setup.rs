@@ -28,7 +28,7 @@ const HEIGHT: f32 = 640.0;
 const LIFT: f32 = 32.0;
 
 /// (picture, title, lines). The pictures show shots from free games (see CREDITS.md) in made-up lists.
-const PAGES: [(&[u8], &str, [&str; 3]); 6] = [
+const PAGES: [(&[u8], &str, [&str; 3]); 8] = [
     (include_bytes!("../tutorial/screenshots.png"), "Screenshot", [
         "Tap PrtScn and drag a box around what you want",
         "Shift + PrtScn grabs the whole screen at once",
@@ -56,8 +56,18 @@ const PAGES: [(&[u8], &str, [&str; 3]); 6] = [
     ]),
     (include_bytes!("../tutorial/clips.png"), "Your clips", [
         "Kill clips are 30 seconds and marked Kill",
-        "Give them nicknames, rename or trim them",
+        "Trim one and save it as new, or over the old",
         "Share makes a link that lasts 4 minutes (needs GitHub)",
+    ]),
+    (include_bytes!("../tutorial/overlay.png"), "FPS over your game", [
+        "Settings, then Overlay, and switch it on",
+        "Drag the panel where you want it, then pin it",
+        "Show FPS, frame time, CPU, GPU or memory",
+    ]),
+    (include_bytes!("../tutorial/customize.png"), "Make it yours", [
+        "Press Customize, then drag and resize the numbers",
+        "Simple for colour and size, Advanced for the rest",
+        "Keep your designs as presets, Undo mistakes, Save",
     ]),
 ];
 

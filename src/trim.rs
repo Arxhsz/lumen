@@ -1,4 +1,5 @@
 //! The small window that opens on a saved clip: pick the part to keep.
+use crate::config;
 use crate::draw::{rect, Dib, Painter};
 use std::cell::RefCell;
 use std::time::Instant;
@@ -93,6 +94,13 @@ struct Trim {
     since: std::time::Instant, // when playing last began
     head: i64,            // where playback is, or will start
     scrub: Option<bool>,  // dragging the playhead; true to play on letting go
+    mode: u8,             // `config::ASK`, `NEW` or `REPLACE`
+    asking: bool,         // the save question is up
+}
+
+/// The question's buttons: as new, over the old, and never mind.
+fn answers() -> [D2D_RECT_F; 3] {
+    [rect(120.0, 256.0, 150.0, 38.0), rect(290.0, 256.0, 150.0, 38.0), rect(230.0, 304.0, 100.0, 28.0)]
 }
 
 thread_local!(static STATE: RefCell<Option<Trim>> = const { RefCell::new(None) });
@@ -349,7 +357,9 @@ impl Trim {
             0..5 => "The whole clip".into(),
             5 if self.playing || self.starting => "Stop".into(),
             5 => "Play".into(),
-            6 => format!("Save as a new {what}"),
+            6 if self.fresh || self.mode == config::NEW => format!("Save as a new {what}"),
+            6 if self.mode == config::REPLACE => format!("Save over this {what}"),
+            6 => "Save".into(),
             CLOSE if self.fresh => "Close and keep the whole clip".into(),
             CLOSE => "Close".into(),
             DELETE => format!("Delete this {what}"),
@@ -492,6 +502,18 @@ impl Trim {
             painter.fill(at, 6.0 * s, 0x2A2A2A, 1.0)?;
             painter.text(&text, at, &painter.font(10.5 * s, false)?, true, 0xFFFFFF, 1.0)?;
         }
+        if self.asking {
+            painter.fill(r(0.0, 40.0, WIDTH, HEIGHT - 40.0), 0.0, 0x000000, 0.7)?;
+            painter.fill(r(90.0, 176.0, 380.0, 172.0), 16.0 * s, 0x161616, 1.0)?;
+            painter.text("Save your edit", r(90.0, 190.0, 380.0, 26.0), &painter.font(16.0 * s, true)?, true, 0xFFFFFF, 1.0)?;
+            painter.text("Replacing sends the original to the Recycle Bin", r(90.0, 218.0, 380.0, 20.0), &painter.font(11.5 * s, false)?, true, 0xFFFFFF, 0.55)?;
+            let [new, over, cancel] = answers().map(|a| r(a.left, a.top, a.right - a.left, a.bottom - a.top));
+            painter.fill(new, 19.0 * s, 0xFFFFFF, 1.0)?;
+            painter.text("Save as new", new, &body, true, 0x000000, 1.0)?;
+            painter.fill(over, 19.0 * s, 0xFFFFFF, 0.13)?;
+            painter.text("Replace original", over, &body, true, 0xFFFFFF, 1.0)?;
+            painter.text("Cancel", cancel, &body, true, 0xFFFFFF, 0.6)?;
+        }
         painter.end()?;
         unsafe {
             let _ = BitBlt(dc, 0, 0, width, height, Some(dib.dc), 0, 0, SRCCOPY);
@@ -610,13 +632,78 @@ pub fn cut(source: &str, target: &str, from: i64, to: i64, sound: Option<u32>) -
 }
 
 /// Saves the chosen part under Clips. The rest is let go.
-fn keep(window: HWND) {
+/// A free name next to `path` for the edit, until it takes the original's.
+fn beside(path: &str) -> String {
+    let stem = path.strip_suffix(".mp4").unwrap_or(path);
+    (1..)
+        .map(|n| if n == 1 { format!("{stem} (edited).mp4") } else { format!("{stem} (edited {n}).mp4") })
+        .find(|p| !std::path::Path::new(p).exists())
+        .unwrap_or_default()
+}
+
+/// The edit takes the original's place. The new file is written whole before
+/// the original goes anywhere, and the original goes to the Recycle Bin.
+fn replace(window: HWND, path: &str, from: i64, to: i64, sound: Option<u32>) {
+    let edited = beside(path);
+    if let Err(error) = cut(path, &edited, from, to, sound) {
+        crate::log(&format!("trimming: {}", error.message()));
+        let _ = std::fs::remove_file(&edited);
+        STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.note = "That part could not be saved";
+            }
+        });
+        redraw(window);
+        return;
+    }
+    // Lets go of the file.
+    if let Some(state) = STATE.with(|cell| cell.borrow_mut().take()) {
+        let Trim { player, reader, .. } = state;
+        if let Some(player) = player {
+            let _ = unsafe { player.Shutdown() };
+        }
+        drop(reader);
+    }
+    // The player takes a moment to let go.
+    let asked = Instant::now();
+    let held = || std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 0).open(path).is_err();
+    while held() && asked.elapsed().as_secs() < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let gone = !held() && crate::app::recycle(window, &[path.to_string()]);
+    let _ = unsafe { ShowWindow(window, SW_HIDE) };
+    // The edit is kept whatever happens to the original.
+    let (title, detail) = if !gone {
+        ("Saved as new", "The original could not be replaced")
+    } else if std::fs::rename(&edited, path).is_err() {
+        ("Saved beside it", "The original is in the Recycle Bin")
+    } else {
+        ("Saved over the original", "The old one is in the Recycle Bin")
+    };
+    if let Ok(notice) = crate::hud::notice(title, detail) {
+        notice.linger(std::time::Duration::from_secs(3));
+    }
+    unsafe {
+        let _ = DestroyWindow(window);
+    }
+}
+
+fn keep(window: HWND, over: bool) {
     let Some((path, from, to, length, fresh, sound)) = STATE.with(|cell| {
         cell.borrow().as_ref().map(|s| (s.path.clone(), s.from, s.to, s.length, s.fresh, choices(s.tracks).get(s.sound).and_then(|c| c.1)))
     })
     else {
         return;
     };
+    if over && !fresh {
+        // The whole thing with all its sound: there is nothing to change.
+        if from == 0 && to >= length && sound.is_none() {
+            let _ = unsafe { DestroyWindow(window) };
+            return;
+        }
+        replace(window, &path, from, if to >= length { i64::MAX } else { to }, sound);
+        return;
+    }
     // Part of a kill clip is still a kill clip.
     let kind = if path.rsplit('\\').next().is_some_and(|n| n.starts_with("Kill")) { "Kill" } else { "Clip" };
     // Part of a video stays with the videos; everything else is a clip.
@@ -684,7 +771,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         _ => {}
     }
-    let (mut close, mut save, mut delete) = (false, false, false);
+    let (mut close, mut save, mut delete) = (false, None, false);
     let handled = STATE.with(|cell| {
         let mut borrow = cell.try_borrow_mut().ok()?;
         let state = borrow.as_mut()?;
@@ -703,6 +790,27 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let _ = ScreenToClient(window, &mut at);
                 let title = (at.y as f32) < 40.0 * state.scale && (at.x as f32) < (WIDTH - 46.0) * state.scale;
                 return Some(LRESULT(if title { HTCAPTION } else { HTCLIENT } as isize));
+            }
+            // While asking, only the answers can be pressed.
+            WM_LBUTTONDOWN | WM_MOUSEMOVE if state.asking => {}
+            WM_LBUTTONUP if state.asking => {
+                let (x, y) = state.pointer(lparam);
+                let hit = answers().iter().position(|a| x >= a.left && x < a.right && y >= a.top && y < a.bottom);
+                if state.hit(x, y) == Some(CLOSE) {
+                    close = true;
+                }
+                if let Some(answer) = hit {
+                    state.asking = false;
+                    if answer < 2 {
+                        state.note = "Saving...";
+                        save = Some(answer == 1);
+                    }
+                    redraw(window);
+                }
+            }
+            WM_KEYDOWN if state.asking && wparam.0 == VK_ESCAPE.0 as usize => {
+                state.asking = false;
+                redraw(window);
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = state.pointer(lparam);
@@ -816,8 +924,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         Some(5) => state.play(),
                         Some(6) => {
                             state.halt();
-                            state.note = "Saving...";
-                            save = true;
+                            // A new clip is not saved yet: there is nothing to replace.
+                            if !state.fresh && state.mode == config::ASK {
+                                state.asking = true;
+                            } else {
+                                state.note = "Saving...";
+                                save = Some(state.mode == config::REPLACE);
+                            }
                         }
                         Some(CLOSE) => close = true,
                         Some(DELETE) if state.sure.is_some() => delete = true,
@@ -850,9 +963,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         Some(LRESULT(0))
     });
-    if save {
+    if let Some(over) = save {
         let _ = UpdateWindow(window);
-        keep(window);
+        keep(window, over);
     }
     // Deleting takes the whole file, so nothing is kept first.
     if delete {
@@ -993,6 +1106,8 @@ pub fn show(path: &str) -> Result<()> {
             since: std::time::Instant::now(),
             head: 0,
             scrub: None,
+            mode: crate::config::load().map_or(config::ASK, |s| s.edit_save),
+            asking: false,
         };
         let usual = crate::config::load().map_or(30, |s| s.clip_seconds as i64) * SECOND;
         if fresh {

@@ -8,6 +8,11 @@
 ^knocked out
 ^takedown
 ^fragged
+^downed
+^neutralized
+^terminated
+^obliterated
+^eliminiert
 you eliminated
 you killed
 you knocked
@@ -16,37 +21,199 @@ you fragged
 you defeated
 you finished
 you slew
+you slayed
+you sniped
+you assassinated
+you executed
+you neutralized
+you terminated
+you obliterated
+you annihilated
+you headshot
+you wiped out
+you took down
+you took out
+you clapped
+you vaporized
+you melted
+you have killed
+you've killed
 you have slain
-enemy down
-enemy downed
-enemy eliminated
-enemy killed
-enemy slain
-enemy felled
-enemy neutralized
-kill confirmed
-elimination confirmed
-headshot kill
-double kill
-triple kill
-quad kill
-quadra kill
-penta kill
-multi kill
-killing spree
+you've slain
+you have eliminated
+you've eliminated
+you have defeated
+you've defeated
+you got a kill
+you got the kill
+you scored a kill
+eliminaste a
+mataste a
+has eliminado a
+has matado a
+du hast eliminiert
+^enemy down
+^enemy downed
+^enemy eliminated
+^enemy killed
+^enemy slain
+^enemy felled
+^enemy neutralized
+^enemy knocked
+^enemy terminated
+^enemy fragged
+^enemy taken down
+^hostile down
+^hostile downed
+^hostile eliminated
+^hostile killed
+^hostile slain
+^hostile felled
+^hostile neutralized
+^hostile knocked
+^hostile terminated
+^hostile fragged
+^hostile taken down
+^target eliminated
+^target neutralized
+^target terminated
+^opponent eliminated
+^opponent defeated
+^opponent killed
 +1 kill
++1 elimination
++1 takedown
++1 headshot
++25 kill
++25 elimination
++25 takedown
++25 headshot
++50 kill
++50 elimination
++50 takedown
++50 headshot
++75 kill
++75 elimination
++75 takedown
++75 headshot
 +100 kill
 +100 elimination
++100 takedown
++100 headshot
++125 kill
++125 elimination
++125 takedown
++125 headshot
++150 kill
++150 elimination
++150 takedown
++150 headshot
++200 kill
++200 elimination
++200 takedown
++200 headshot
++250 kill
++250 elimination
++250 takedown
++250 headshot
++500 kill
++500 elimination
++500 takedown
++500 headshot
+^double kill
+^triple kill
+^quad kill
+^quadra kill
+^penta kill
+^hexa kill
+^multi kill
+^mega kill
+^ultra kill
+^monster kill
+^double takedown
+^triple takedown
+^double elimination
+^triple elimination
+^double down kill
+^triple headshot
+^killing spree
+^killing frenzy
+^running riot
+^killtacular
+^killtrocity
+^killionaire
+^killamanjaro
+^killpocalypse
+^headshot kill
+^melee kill
+^knife kill
+^longshot kill
+^collateral kill
+^revenge kill
+^clutch kill
+^wallbang kill
+^airborne kill
+^point blank kill
+^assassination kill
+^finisher kill
+^kill confirmed
+^elimination confirmed
+^takedown confirmed
+^headshot bonus
+^kill bonus
+^elimination bonus
+^kill assist bonus
+^enemy team eliminated
 
-# Being the one who got got is not a kill.
+# Being the one who got got, or watching someone else, is not a kill.
 not=eliminated by
 not=killed by
 not=knocked out by
 not=knocked down by
+not=downed by
 not=fragged by
+not=slain by
+not=defeated by
+not=finished by
+not=eliminado por
+not=matado por
+not=eliminiert von
 not=you were
+not=you was
+not=you died
+not=you have been
+not=you've been
+not=got killed
+not=got eliminated
+not=was killed
+not=was eliminated
+not=was knocked
+not=was downed
+not=was slain
 not=eliminated you
 not=killed you
+not=knocked you
+not=downed you
+not=fragged you
+not=sniped you
+not=finished you
+not=yourself
+not=your teammate
+not=your ally
+not=your squad
+not=your team
+not=teammate
+not=killed your
+not=eliminated your
+not=has killed
+not=has slain
+not=has eliminated
+not=spectating
+not=killcam
+not=kill cam
+not=death recap
+not=finished in
+not=challenge
 
 game=robloxplayerbeta.exe
 game=fortniteclient-win64-shipping.exe
@@ -63,3 +230,28 @@ game=discovery.exe
 game=destiny2.exe
 game=bf6.exe
 game=javaw.exe
+game=league of legends.exe
+game=modernwarfare.exe
+game=blackopscoldwar.exe
+game=titanfall2.exe
+game=haloinfinite.exe
+game=portalwars-win64-shipping.exe
+game=xdefiant.exe
+game=deadlock.exe
+game=project8.exe
+game=dota2.exe
+game=escapefromtarkov.exe
+game=dayz_x64.exe
+game=rustclient.exe
+game=huntgame.exe
+game=squadgame.exe
+game=insurgencyclient-win64-shipping.exe
+game=bf2042.exe
+game=bfv.exe
+game=bf1.exe
+game=hll-win64-shipping.exe
+game=enlisted.exe
+game=warframe.x64.exe
+game=paladins.exe
+game=smite.exe
+game=minecraft.windows.exe

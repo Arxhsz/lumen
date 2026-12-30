@@ -41,6 +41,7 @@ Press **PrtScn** and drag a box. The picture is saved and copied, and its text c
 - Uses the graphics card (Windows.Graphics.Capture and the hardware encoder), with H.264 or HEVC.
 - Records what the PC plays, the microphone, both, or neither.
 - Watch, trim, rename and delete inside Lumen.
+- Saving a trim asks: as a new one, or over the original (which goes to the Recycle Bin). *Settings, Recording* can make it always do one of the two.
 
 ## Clipping
 
@@ -114,7 +115,7 @@ Lumen reads the screen in games Windows knows about (and the ones listed) and sa
 
 ## Starting over
 
-Under *Settings, Storage*:
+Under *Settings, General*, next to *Start over*:
 
 - **Factory reset:** settings go back to new and clips are removed. Screenshots and videos stay.
 - **Wipe all media:** removes every screenshot, video and clip. Settings stay.
@@ -137,7 +138,11 @@ By default clipping follows the window you are using. *Settings, Clipping, Scree
 
 *Settings, Overlay* puts FPS, frame time, 1% low, processor, graphics card and memory on screen, each with a small graph. Drag it where you like and pin it; pinned, clicks go through it. Pick what it shows. It is off until you switch it on.
 
-**Make it yours** with *Customize*, on a live preview: drag each part wherever you want it, pull its corner to resize it, pick any colour for the text or the backdrop, show or hide names, details and graphs, and set size, see-through, corners, spacing, shadow and font. *Full panel*, *One line* and *Just a number* are one click each.
+**Make it yours** with *Customize*, on a live preview. Drag a number wherever you want it, click it to change just that one, and pull its white corner to resize it. *Simple* has colour, size and background; *Advanced* adds any colour, names, details and graphs, corners, spacing, shadow and fonts. Start from *Full panel*, *One line* or *Just a number*, keep up to three designs of your own, and press *Undo* if a change was a mistake.
+
+<img src="tutorial/overlay.png" alt="The overlay settings" width="640">
+
+<img src="tutorial/customize.png" alt="Changing the panel by hand" width="640">
 
 - It reads whichever game is in front: one Lumen knows, or anything full screen. With *Only in games* off, any window.
 - It does not put anything inside the game. FPS is what the game itself draws, even above your monitor's refresh rate, as reported by Windows. That needs your Windows account to be in the *Performance Log Users* group, which most are not to begin with: *Settings, Overlay, Allow* adds you (Windows asks for an administrator once; sign out and back in after). Members can also let the programs they run record Windows' activity traces; uninstalling Lumen takes you out again if Lumen added you. Without it, and for games Windows cannot report on, the panel counts what reaches the screen and says *on screen*.
@@ -145,7 +150,7 @@ By default clipping follows the window you are using. *Settings, Clipping, Scree
 
 ## Updates
 
-The version is shown beside the name in the app. Lumen checks the GitHub releases when it starts and every 30 seconds, and asks before updating. **Automatic updates** (Settings, More) installs a new version by itself while you are away from the PC. The download is checked against the SHA-256 published with the release.
+The version is shown beside the name in the app. Lumen checks the GitHub releases when it starts and every 30 seconds, and asks before updating. **Automatic updates** (Settings, General) installs a new version by itself while you are away from the PC. The download is checked against the SHA-256 published with the release.
 
 To publish a release, run `release.ps1`, tag it `vX.Y.Z`, attach the two files from `dist\`, and mark it latest.
 
