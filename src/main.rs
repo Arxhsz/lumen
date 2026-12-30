@@ -112,7 +112,7 @@ fn obey(said: voice::Said) {
         }
     };
     // Clips, screenshots and recordings have sounds of their own.
-    if matches!(command, Command::Stop | Command::CopyText | Command::Share) {
+    if matches!(command, Command::Stop | Command::CopyText | Command::Share | Command::ShareVideo | Command::ShareShot) {
         chime::play(chime::Chime::Listen);
     }
     match command {
@@ -130,6 +130,12 @@ fn obey(said: voice::Said) {
         Command::CopyText => start(Some("--text")),
         Command::Share => {
             std::thread::spawn(share_newest);
+        }
+        Command::ShareVideo => {
+            std::thread::spawn(|| share_recent(false));
+        }
+        Command::ShareShot => {
+            std::thread::spawn(|| share_recent(true));
         }
     }
 }
@@ -161,27 +167,50 @@ fn share_newest() {
     }
     let changed = |f: &std::path::PathBuf| f.metadata().and_then(|m| m.modified()).ok();
     match newest_clip().into_iter().chain(clip::last_saved()).max_by_key(changed) {
-        Some(path) => {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe).arg("--share").arg(path).spawn();
-            }
-        }
+        Some(path) => send(path),
         None => say_briefly("No clip to share", "Clip something first"),
+    }
+}
+
+/// Shares the video recorded last, or the screenshot taken last.
+fn share_recent(screenshot: bool) {
+    if !screenshot && record::running() {
+        return say_briefly("Still recording", "Say \"Lumen, stop recording\" first");
+    }
+    // One taken or stopped a moment ago may still be being written.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let Ok(settings) = config::load() else { return };
+    let (folder, kind) = if screenshot { (settings.pictures, ".png") } else { (settings.videos, ".mp4") };
+    match newest_in(folder.as_ref(), kind) {
+        Some(path) => send(path),
+        None if screenshot => say_briefly("No screenshot to share", "Take one first"),
+        None => say_briefly("No video to share", "Record one first"),
+    }
+}
+
+/// Uploads it; the notice copies the link as soon as there is one.
+fn send(path: std::path::PathBuf) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--share").arg(path).spawn();
     }
 }
 
 /// The clip saved last: the newest video in the clips folder or its months.
 fn newest_clip() -> Option<std::path::PathBuf> {
-    let folder = std::path::PathBuf::from(config::load().ok()?.clips());
+    newest_in(config::load().ok()?.clips().as_ref(), ".mp4")
+}
+
+/// The newest finished file of a kind in a folder or its months.
+fn newest_in(folder: &std::path::Path, kind: &str) -> Option<std::path::PathBuf> {
     let inside = |folder: &std::path::Path| std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path()).collect::<Vec<_>>();
-    let mut files = inside(&folder);
+    let mut files = inside(folder);
     let months: Vec<_> = files.iter().filter(|f| f.is_dir()).flat_map(|f| inside(f)).collect();
     files.extend(months);
     files
         .into_iter()
         .filter(|f| {
             let name = f.to_string_lossy().to_lowercase();
-            name.ends_with(".mp4") && !name.ends_with(".part.mp4")
+            name.ends_with(kind) && !name.ends_with(".part.mp4") && !name.ends_with(".whole.mp4")
         })
         .max_by_key(|f| f.metadata().and_then(|m| m.modified()).ok())
 }

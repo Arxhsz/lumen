@@ -134,14 +134,18 @@ By default clipping follows the window you are using. *Settings, Clipping, Scree
 
 Switch on *Settings, Clipping, Voice commands*, then talk to it:
 
-| Say | What happens |
+| Say "Lumen", then | What happens |
 | --- | --- |
-| Lumen, clip that (or clip this) | Saves a clip of your chosen length, with clipping on |
-| Lumen, share clip | Shares the newest clip and copies its link |
-| Lumen, record (or start recording) | Starts recording the screen |
-| Lumen, stop recording | Stops it |
-| Lumen, screenshot | Saves the whole screen |
-| Lumen, copy text | Drag a box and its text is copied |
+| clip that, clip this, clip it, save that, make a clip | Saves a clip of your chosen length, with clipping on |
+| record, start recording, record my screen | Starts recording the screen |
+| stop recording, stop, end recording, finish recording | Stops it |
+| screenshot, take a screenshot, take a picture, capture the screen | Saves the whole screen |
+| copy text, copy the text, grab the text | Drag a box and its text is copied |
+| share clip, share that, send the clip | Shares the newest clip and copies its link |
+| share video, share my video, share recording | Shares the last recording and copies its link |
+| share screenshot, share my screenshot, share the picture | Shares the last screenshot and copies its link |
+
+"Hey Lumen" and "Okay Lumen" work too.
 
 You can also say "Lumen" alone, wait for the chime and the corner logo to light up, then say the command within 6 seconds. Nothing happens without "Lumen" first.
 

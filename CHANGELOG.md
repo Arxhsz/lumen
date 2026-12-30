@@ -1,5 +1,10 @@
 # What's new
 
+## 1.11.0
+- Many more ways to say each voice command, with or without "Hey"
+- Share your last video or screenshot by voice
+- "Lumen, stop recording" is easier to get heard while recording
+
 ## 1.10.0
 - Voice commands: say "Lumen", then clip that, share clip or record
 - Also screenshot, copy text and stop recording

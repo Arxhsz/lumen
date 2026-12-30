@@ -15,6 +15,8 @@ pub enum Command {
     Screenshot,
     CopyText,
     Share,
+    ShareVideo,
+    ShareShot,
 }
 
 /// What a sentence asks for.
@@ -26,26 +28,47 @@ pub enum Said {
 }
 
 /// What is said for each command, after "lumen".
-const CALLS: [(Command, &[&str]); 6] = [
-    (Command::Clip, &["clip that", "clip this"]),
-    (Command::Record, &["record", "start recording"]),
-    (Command::Stop, &["stop recording", "stop"]),
-    (Command::Screenshot, &["screenshot", "screen shot", "take a screenshot"]),
-    (Command::CopyText, &["copy text", "copy the text"]),
-    (Command::Share, &["share clip", "share the clip", "share that clip"]),
+const CALLS: [(Command, &[&str]); 8] = [
+    (Command::Clip, &["clip that", "clip this", "clip it", "clip", "save clip", "save that", "save that clip", "make a clip", "take a clip"]),
+    (Command::Record, &[
+        "record", "start recording", "start a recording", "begin recording", "record this", "record the screen", "record my screen",
+    ]),
+    (Command::Stop, &[
+        "stop recording", "stop", "stop the recording", "stop my recording", "end recording", "end the recording", "finish recording",
+        "stop record", "stop it",
+    ]),
+    (Command::Screenshot, &[
+        "screenshot", "screen shot", "take a screenshot", "take screenshot", "screenshot this", "screen capture", "capture the screen",
+        "take a picture", "snapshot",
+    ]),
+    (Command::CopyText, &["copy text", "copy the text", "copy this text", "copy that text", "grab the text", "grab text"]),
+    (Command::Share, &[
+        "share clip", "share the clip", "share that clip", "share my clip", "share last clip", "share the last clip", "share that",
+        "send clip", "send the clip",
+    ]),
+    (Command::ShareVideo, &[
+        "share video", "share the video", "share my video", "share last video", "share the last video", "share recent video",
+        "share that video", "share recording", "share the recording", "send the video",
+    ]),
+    (Command::ShareShot, &[
+        "share screenshot", "share the screenshot", "share my screenshot", "share that screenshot", "share last screenshot",
+        "share the last screenshot", "share recent screenshot", "share screen shot", "share the picture", "send the screenshot",
+    ]),
 ];
+/// Said before "lumen" by some, and meaning nothing.
+const GREETINGS: [&str; 2] = ["hey", "okay"];
 
 /// The recogniser picks the nearest sentence it knows, so it is given the near
 /// misses too.
-const OTHERS: [&str; 7] = [
-    "human", "lemon", "human clip that", "human clip this", "movie clip that", "can you clip that", "did you clip this",
+const OTHERS: [&str; 9] = [
+    "human", "hey human", "hey human clip that", "lemon", "human clip that", "human clip this", "movie clip that", "can you clip that", "did you clip this",
 ];
 
 /// How sure it has to be, of the whole sentence and of the name in it (0 to 1).
-const SURE: f32 = 0.80;
-const SURE_OF_NAME: f32 = 0.60;
+const SURE: f32 = 0.68;
+const SURE_OF_NAME: f32 = 0.40;
 /// One short word is easier to mistake, so more is asked of it.
-const SURE_OF_WAKE: f32 = 0.78;
+const SURE_OF_WAKE: f32 = 0.70;
 
 /// How long after "Lumen" a command may follow, and how long one that was
 /// said in the same breath shows as heard.
@@ -66,24 +89,30 @@ pub fn listening() -> bool {
 }
 
 /// What a heard sentence asks for, if it was surely one. `awake` is true just
-/// after the name was said on its own.
-fn meant(heard: &Heard, awake: bool) -> Option<Said> {
-    if heard.words == "lumen" {
+/// after the name was said on its own. With a recording running, less is
+/// asked of "stop": a mistake there costs little, being ignored a lot.
+fn meant(heard: &Heard, awake: bool, recording: bool) -> Option<Said> {
+    let words = GREETINGS.iter().find_map(|g| heard.words.strip_prefix(g)?.strip_prefix(' ')).unwrap_or(&heard.words);
+    if words == "lumen" {
         return (heard.sure >= SURE_OF_WAKE).then_some(Said::Wake);
     }
-    let (named, rest) = match heard.words.strip_prefix("lumen ") {
-        Some(rest) => (heard.name >= SURE_OF_NAME, rest),
-        None => (awake, heard.words.as_str()),
+    let (named, rest) = match words.strip_prefix("lumen ") {
+        Some(rest) => (Some(heard.name), rest),
+        None => (None, words),
     };
     let (command, _) = CALLS.iter().find(|c| c.1.contains(&rest))?;
-    (named && heard.sure >= SURE).then_some(Said::Do(*command))
+    let (sure, of_name) = if recording && *command == Command::Stop { (0.50, 0.10) } else { (SURE, SURE_OF_NAME) };
+    let named = named.map_or(awake, |name| name >= of_name);
+    (named && heard.sure >= sure).then_some(Said::Do(*command))
 }
 
 /// Every sentence the recogniser is given.
 fn sentences() -> Vec<String> {
     let bare = CALLS.iter().flat_map(|c| c.1).map(|s| s.to_string());
-    let named = bare.clone().map(|s| format!("lumen {s}"));
-    named.chain(bare).chain(["lumen".to_string()]).chain(OTHERS.iter().map(|s| s.to_string())).collect()
+    let named: Vec<String> = bare.clone().map(|s| format!("lumen {s}")).chain(["lumen".to_string()]).collect();
+    let greeted = GREETINGS.iter().flat_map(|g| named.iter().map(move |s| format!("{g} {s}")));
+    let others = OTHERS.iter().map(|s| s.to_string());
+    greeted.chain(named.iter().cloned()).chain(bare).chain(others).collect()
 }
 
 /// The "listening" marker, taken down with the listening.
@@ -247,7 +276,7 @@ unsafe fn next(context: &ISpRecoContext) -> Option<(Option<Heard>, bool)> {
         false => std::slice::from_raw_parts(found.pElements, found.Rule.ulCountOfElements as usize),
     };
     let words: Vec<String> = elements.iter().map(|e| e.pszLexicalForm.to_string().unwrap_or_default().to_lowercase()).collect();
-    let name = elements.first().map_or(0.0, |first| first.SREngineConfidence);
+    let name = words.iter().position(|w| w == "lumen").map_or(0.0, |at| elements[at].SREngineConfidence);
     let heard = Heard { words: words.join(" "), sure: found.Rule.SREngineConfidence, name };
     CoTaskMemFree(Some(phrase as _));
     Some((Some(heard), false))
@@ -277,7 +306,12 @@ unsafe fn listen(wanted: &str, stop: HANDLE, said: fn(Said)) -> Result<()> {
             break;
         }
         while let Some((heard, ended)) = next(&context) {
-            match heard.as_ref().and_then(|h| meant(h, awake.is_some_and(|at| at.elapsed() < WAITS))) {
+            let meaning = heard.as_ref().and_then(|h| meant(h, awake.is_some_and(|at| at.elapsed() < WAITS), crate::record::running()));
+            // Only calls by name are noted, to show why one was passed over.
+            if let Some(h) = heard.as_ref().filter(|h| meaning.is_none() && h.words.split(' ').any(|w| w == "lumen")) {
+                crate::log(&format!("voice: passed over \"{}\", sure {:.2}, name {:.2}", h.words, h.sure, h.name));
+            }
+            match meaning {
                 Some(Said::Wake) => {
                     awake = Some(Instant::now());
                     until = Some(Instant::now() + WAITS);
@@ -354,7 +388,7 @@ mod tests {
                 let mut awake = false;
                 let mut did = Vec::new();
                 for said in heard.iter().filter_map(|h| {
-                    let said = meant(h, awake);
+                    let said = meant(h, awake, false);
                     awake |= said == Some(Said::Wake);
                     said
                 }) {
@@ -397,6 +431,23 @@ mod tests {
             drop((_context, _grammar, recogniser));
             listen("", stop, |_| {}).unwrap();
             end.join().unwrap();
+        }
+    }
+
+    /// Stops a recording that is really running, from a spoken file.
+    /// `LUMEN_VOICE_STOP=stop.wav cargo test stops_a_recording -- --ignored`
+    #[test]
+    #[ignore]
+    fn stops_a_recording() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            assert!(crate::record::running(), "start a recording first");
+            let heard = hear(std::path::Path::new(&std::env::var("LUMEN_VOICE_STOP").unwrap())).unwrap();
+            let said = heard.iter().find_map(|h| meant(h, false, true));
+            assert_eq!(said, Some(Said::Do(Command::Stop)));
+            crate::obey(Said::Do(Command::Stop));
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            assert!(!crate::record::running(), "still recording");
         }
     }
 }

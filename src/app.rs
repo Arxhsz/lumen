@@ -2015,7 +2015,7 @@ impl State {
                 }
                 row(4, "Auto clip kills (beta)", "Saves 30 seconds when a game says you got one")?;
                 row(5, "Voice commands", if crate::voice::available() {
-                    "Say \"Lumen\": clip that, share clip, record, screenshot, copy text"
+                    "Say \"Lumen\": clip that, record, stop, screenshot, share video"
                 } else {
                     "Needs English (US) speech recognition from Windows"
                 })?;
