@@ -403,6 +403,8 @@ impl Editor {
         let mut changed = true;
         match &mut grab {
             Grab::Move { piece, from, start, moved } => {
+                // The part stays where it can be seen.
+                let (x, y) = (x.clamp(CANVAS[0], CANVAS[0] + CANVAS[2]), y.clamp(CANVAS[1], CANVAS[1] + CANVAS[3]));
                 if !*moved {
                     if (x - from.0).abs() + (y - from.1).abs() < 4.0 {
                         changed = false;
@@ -509,6 +511,7 @@ impl Editor {
             }
             Ok(())
         };
+        painter.clip(at(CANVAS));
         if let Some(&(_, a)) = self.view.pieces.iter().find(|p| Some(p.0) == self.chosen) {
             outline([a[0] - 3.0, a[1] - 2.0, a[2] + 6.0, a[3] + 4.0], 0.8)?;
         }
@@ -516,6 +519,7 @@ impl Editor {
             painter.fill(at(h), 3.0 * s, WHITE, 1.0)?;
             painter.fill(at([h[0] + 3.0, h[1] + 3.0, h[2] - 6.0, h[3] - 6.0]), 0.0, 0x000000, 1.0)?;
         }
+        painter.unclip();
 
         let chip = |a: Area, text: &str, on: bool| -> Result<()> {
             painter.round(at(a), 8.0 * s, WHITE, if on { 1.0 } else { 0.1 })?;
