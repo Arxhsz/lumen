@@ -42,6 +42,8 @@ const STOP: PCWSTR = w!("LumenClipStop");
 const RUNNING: PCWSTR = w!("LumenClipper");
 
 static WANTED: AtomicBool = AtomicBool::new(false);
+/// Set by the listener when "Lumen, clip that" is heard.
+const SAID: PCWSTR = w!("LumenClipSaid");
 static KEYS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new()); // key code, modifiers
 
 const KILL: i64 = 30 * 10_000_000; // a kill clip is always this long
@@ -235,7 +237,7 @@ pub fn run() -> Result<()> {
         RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32)?;
 
         // The logo alone says clipping is on; no words.
-        crate::badge::show();
+        crate::badge::show(true);
         let mut failures = 0;
         while WaitForSingleObject(stop, 0) != WAIT_OBJECT_0 {
             match session(stop) {
@@ -271,6 +273,40 @@ impl Drop for Writing {
 /// True while clipping is running and keeping the screen.
 pub fn writing() -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("LumenClipWriting")).map(|m| CloseHandle(m)).is_ok() }
+}
+
+struct Said(HANDLE);
+
+impl Drop for Said {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Held while a clip is being written.
+const SAVING: PCWSTR = w!("LumenClipSaving");
+
+pub fn saving() -> bool {
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, SAVING).map(|m| CloseHandle(m)).is_ok() }
+}
+
+/// Where the clip saved last ended up, which may not be the clips folder while
+/// its drive is away.
+pub fn last_saved() -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string(config::data_folder().ok()?.join("last-clip.txt")).ok()?;
+    Some(text.trim().into()).filter(|p: &std::path::PathBuf| p.is_file())
+}
+
+/// Asks the running clipper to save, as said out loud. False if none is running.
+pub fn say() -> bool {
+    unsafe {
+        let Ok(said) = OpenEventW(EVENT_MODIFY_STATE, false, SAID) else { return false };
+        let done = SetEvent(said).is_ok();
+        let _ = CloseHandle(said);
+        done
+    }
 }
 
 /// Saves a clip as the clip key does.
@@ -493,6 +529,7 @@ fn session(stop: HANDLE) -> Result<()> {
         sound
     });
     let mut sound = open_sound(settings.mic_volume);
+    let said = Said(unsafe { CreateEventW(None, false, false, SAID)? });
     let started = Instant::now();
     if let Some(sound) = sound.as_mut() {
         sound.begin();
@@ -512,6 +549,9 @@ fn session(stop: HANDLE) -> Result<()> {
     let mut previous = 0i64;
     let mut quiet_until = Instant::now(); // no new kill clips before this
     WANTED.store(false, Ordering::Relaxed);
+    unsafe {
+        let _ = ResetEvent(said.0);
+    }
 
     let timer = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)? };
     let mut writing = None; // set once pictures are going in
@@ -582,9 +622,10 @@ fn session(stop: HANDLE) -> Result<()> {
         }
         let by_kill = kill_save.is_some_and(|k| Instant::now() >= k.0);
         let by_key = WANTED.swap(false, Ordering::Relaxed);
+        let by_voice = unsafe { WaitForSingleObject(said.0, 0) == WAIT_OBJECT_0 };
 
         // Start preparing the next piece before it is needed.
-        if next.is_none() && (now - current_start >= PIECE * 3 / 4 || by_key || by_kill) {
+        if next.is_none() && (now - current_start >= PIECE * 3 / 4 || by_key || by_voice || by_kill) {
             let (send, receive) = channel();
             let manager = Move(card.manager());
             std::thread::spawn(move || {
@@ -598,8 +639,8 @@ fn session(stop: HANDLE) -> Result<()> {
             next = Some(receive);
         }
         let mut rotate = now - current_start >= PIECE;
-        let saving = by_key || by_kill;
-        if by_key && !by_kill && games.is_game(&front_program().0) {
+        let saving = by_key || by_voice || by_kill;
+        if (by_key || by_voice) && !by_kill && games.is_game(&front_program().0) {
             SAVED.store(true, Ordering::Relaxed);
         }
         if rotate || saving {
@@ -645,7 +686,8 @@ fn session(stop: HANDLE) -> Result<()> {
             kill_save = None;
             // A kill, or "save now": the chosen length. Otherwise everything,
             // for the length to be picked in the window.
-            save(&pieces, now, &settings, by_kill);
+            // Said out loud, nobody wants a window opening over the game.
+            save(&pieces, now, &settings, by_kill, by_voice && !by_key);
             let seen: Vec<String> = followed.iter().rev().map(|(at, what)| format!("{what}, {} s ago", at.elapsed().as_secs())).collect();
             log(&format!("clip saved; followed: {}", seen.join("; ")));
         }
@@ -723,8 +765,8 @@ type Part = (Arc<Held>, Arc<Held>, i64, i64); // video, sound, start and end
 type Heard = (i64, Vec<i16>, Vec<i16>);
 
 /// Writes what is held as one video, on its own thread so clipping carries on.
-fn save(pieces: &VecDeque<Piece>, now: i64, settings: &config::Settings, by_kill: bool) {
-    let ask = !by_kill && !settings.clip_auto;
+fn save(pieces: &VecDeque<Piece>, now: i64, settings: &config::Settings, by_kill: bool, spoken: bool) {
+    let ask = !by_kill && !spoken && !settings.clip_auto;
     let wanted = if by_kill {
         KILL
     } else if ask {
@@ -745,6 +787,7 @@ fn save(pieces: &VecDeque<Piece>, now: i64, settings: &config::Settings, by_kill
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
+        let _saving = crate::chime::Mark::new(SAVING);
         // Said the moment the key is pressed; the file follows.
         let told = (!crate::record::running()).then(|| {
             crate::chime::play(crate::chime::Chime::Clip);
@@ -788,9 +831,15 @@ fn save(pieces: &VecDeque<Piece>, now: i64, settings: &config::Settings, by_kill
             let made = made.and_then(|()| std::fs::rename(&part, &path).map_err(|_| windows::core::Error::from(E_FAIL)));
             if made.is_err() {
                 let _ = std::fs::remove_file(&part);
-            } else if crate::store::finish(&path, &target) != target {
-                if let Ok(notice) = hud::notice("Clip kept on this PC", "It moves to your folder when the drive is back") {
-                    notice.linger(Duration::from_secs(5));
+            } else {
+                let at = crate::store::finish(&path, &target);
+                if let Some(folder) = config::data_folder().ok().filter(|_| !ask) {
+                    let _ = std::fs::write(folder.join("last-clip.txt"), &at);
+                }
+                if at != target {
+                    if let Ok(notice) = hud::notice("Clip kept on this PC", "It moves to your folder when the drive is back") {
+                        notice.linger(Duration::from_secs(5));
+                    }
                 }
             }
             made

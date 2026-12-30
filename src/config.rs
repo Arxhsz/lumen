@@ -65,6 +65,8 @@ pub struct Settings {
     pub mic: String,
     /// How loud the microphone goes into recordings and clips, in percent.
     pub mic_volume: u32,
+    /// Saying "Lumen, clip that" saves a clip.
+    pub voice: bool,
     /// The screen clipping stays on, by Windows' name for it. Empty: it follows
     /// the window being used.
     pub clip_screen: String,
@@ -141,6 +143,7 @@ pub fn load() -> Result<Settings> {
         presets: ["*", "*", "*", "", "", ""].map(String::from),
         mic: String::new(),
         mic_volume: 100,
+        voice: false,
         clip_screen: String::new(),
     };
     let mut look = None;
@@ -200,6 +203,7 @@ pub fn load() -> Result<Settings> {
             Some(("stats_look", value)) => look = crate::look::Look::read(value),
             Some(("mic", value)) => settings.mic = value.to_string(),
             Some(("mic_volume", value)) => settings.mic_volume = value.parse().unwrap_or(100).min(200),
+            Some(("voice", value)) => settings.voice = value == "on",
             Some(("clip_screen", value)) => settings.clip_screen = value.to_string(),
             _ => {}
         }
@@ -230,8 +234,8 @@ impl Settings {
         let text = format!("{text}open_key={open}\nsearch={}\nsounds={}\nobjects={}\nui_sounds={}\nquiet={}\nauto_update={}\n", on(self.search), on(self.sounds), on(self.objects), on(self.ui_sounds), on(self.quiet), on(self.auto_update));
         let text = format!("{text}video_size={}\nclip_size={}\nshot_size={}\n", self.video_size, self.clip_size, self.shot_size);
         let text = format!(
-            "{text}stats={}\nstats_items={}\nstats_graphs={}\nstats_size={}\nstats_opacity={}\nstats_in_games={}\nmic={}\nclip_screen={}\nstats_look={}\nedit_save={}\ntemplate1={}\ntemplate2={}\ntemplate3={}\npreset1={}\npreset2={}\npreset3={}\nmic_volume={}\n",
-            on(self.stats), self.stats_items, on(self.stats_graphs), self.stats_size, self.stats_opacity, on(self.stats_in_games), self.mic, self.clip_screen, self.stats_look.write(), ["ask", "new", "replace"][self.edit_save.min(2) as usize], self.presets[0], self.presets[1], self.presets[2], self.presets[3], self.presets[4], self.presets[5], self.mic_volume
+            "{text}stats={}\nstats_items={}\nstats_graphs={}\nstats_size={}\nstats_opacity={}\nstats_in_games={}\nmic={}\nclip_screen={}\nstats_look={}\nedit_save={}\ntemplate1={}\ntemplate2={}\ntemplate3={}\npreset1={}\npreset2={}\npreset3={}\nmic_volume={}\nvoice={}\n",
+            on(self.stats), self.stats_items, on(self.stats_graphs), self.stats_size, self.stats_opacity, on(self.stats_in_games), self.mic, self.clip_screen, self.stats_look.write(), ["ask", "new", "replace"][self.edit_save.min(2) as usize], self.presets[0], self.presets[1], self.presets[2], self.presets[3], self.presets[4], self.presets[5], self.mic_volume, on(self.voice)
         );
         let path = file()?;
         let written = std::path::Path::new(&path)

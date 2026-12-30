@@ -308,6 +308,15 @@ fn microphone(devices: &IMMDeviceEnumerator, wanted: &str) -> Result<IMMDevice> 
     }
 }
 
+/// The microphone that would be recorded: Windows' id and full name.
+pub fn endpoint(wanted: &str) -> Option<(String, String)> {
+    unsafe {
+        let device = microphone(&enumerator().ok()?, wanted).ok()?;
+        let name = device.OpenPropertyStore(STGM_READ).and_then(|s| s.GetValue(&PKEY_Device_FriendlyName));
+        Some((id(&device), name.map(|v| v.to_string()).unwrap_or_default()))
+    }
+}
+
 /// The microphones plugged in: Windows' id and a name to show.
 pub fn microphones() -> Vec<(String, String)> {
     let mut found = Vec::new();

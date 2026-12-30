@@ -41,6 +41,7 @@ mod trace;
 mod tray;
 mod trim;
 mod update;
+mod voice;
 mod wipe;
 mod window;
 
@@ -86,6 +87,105 @@ fn start(argument: Option<&str>) {
 /// hourly limit, so a new release is noticed within half a minute.
 const LOOK_EVERY: u32 = 30_000;
 
+/// Listens for "Lumen, ..." while that is switched on, on the chosen microphone.
+fn set_voice(voice: &mut Option<voice::Voice>) {
+    let Ok(settings) = config::load() else { return };
+    if voice.as_ref().map(|v| v.mic.as_str()) != settings.voice.then_some(settings.mic.as_str()) {
+        drop(voice.take()); // one at a time on the microphone
+        *voice = settings.voice.then(|| voice::Voice::start(&settings.mic, obey)).flatten();
+        // A logo to light up when clipping's own is not there.
+        static LOGO: std::sync::Once = std::sync::Once::new();
+        if settings.voice {
+            LOGO.call_once(|| badge::show(false));
+        }
+    }
+}
+
+/// Does what was said.
+fn obey(said: voice::Said) {
+    use voice::{Command, Said};
+    let command = match said {
+        Said::Do(command) => command,
+        Said::Wake => {
+            chime::play(chime::Chime::Listen);
+            return;
+        }
+    };
+    // Clips, screenshots and recordings have sounds of their own.
+    if matches!(command, Command::Stop | Command::CopyText | Command::Share) {
+        chime::play(chime::Chime::Listen);
+    }
+    match command {
+        Command::Clip => {
+            if !clip::say() {
+                say_briefly("Nothing to clip", "Turn on Always-on clipping first");
+            }
+        }
+        Command::Record if !record::running() => start(Some("--record")),
+        Command::Record => {}
+        Command::Stop => {
+            record::stop_running();
+        }
+        Command::Screenshot => start(Some("--full")),
+        Command::CopyText => start(Some("--text")),
+        Command::Share => {
+            std::thread::spawn(share_newest);
+        }
+    }
+}
+
+/// A notice that does not hold up whoever asked for it.
+fn say_briefly(title: &'static str, detail: &'static str) {
+    std::thread::spawn(move || {
+        if let Ok(notice) = hud::notice(title, detail) {
+            notice.linger(std::time::Duration::from_secs(3));
+        }
+    });
+}
+
+/// Shares the clip just made. Its notice copies the link as soon as there is one.
+fn share_newest() {
+    // "Clip that" may have been said a moment ago: let it finish writing.
+    for n in 0..120 {
+        if n > 3 && !clip::saving() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    // Still to be trimmed, so not under Clips yet. An older one would be the wrong one.
+    if trim::is_open() {
+        return say_briefly("Finish your clip first", "Save it in the clip window, then ask again");
+    }
+    if clip::saving() {
+        return say_briefly("Still saving your clip", "Ask again in a moment");
+    }
+    let changed = |f: &std::path::PathBuf| f.metadata().and_then(|m| m.modified()).ok();
+    match newest_clip().into_iter().chain(clip::last_saved()).max_by_key(changed) {
+        Some(path) => {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("--share").arg(path).spawn();
+            }
+        }
+        None => say_briefly("No clip to share", "Clip something first"),
+    }
+}
+
+/// The clip saved last: the newest video in the clips folder or its months.
+fn newest_clip() -> Option<std::path::PathBuf> {
+    let folder = std::path::PathBuf::from(config::load().ok()?.clips());
+    let inside = |folder: &std::path::Path| std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path()).collect::<Vec<_>>();
+    let mut files = inside(&folder);
+    let months: Vec<_> = files.iter().filter(|f| f.is_dir()).flat_map(|f| inside(f)).collect();
+    files.extend(months);
+    files
+        .into_iter()
+        .filter(|f| {
+            let name = f.to_string_lossy().to_lowercase();
+            name.ends_with(".mp4") && !name.ends_with(".part.mp4")
+        })
+        .max_by_key(|f| f.metadata().and_then(|m| m.modified()).ok())
+}
+
 fn listen() -> Result<()> {
     let Some(_only) = Single::new(w!("LumenListener")) else {
         return Ok(());
@@ -130,6 +230,8 @@ fn listen() -> Result<()> {
         }
         let mut opener = None;
         set_opener(&mut opener);
+        let mut voice = None;
+        set_voice(&mut voice);
         // Look for a new version now too.
         start(Some("--check-update"));
         let mut message = MSG::default();
@@ -147,6 +249,7 @@ fn listen() -> Result<()> {
                 }
             } else if message.message == WM_TIMER && message.hwnd.is_invalid() && message.wParam.0 == watch {
                 set_opener(&mut opener);
+                set_voice(&mut voice);
                 if config::load().is_ok_and(|s| s.clip) && !clip::is_running() {
                     start(Some("--clip"));
                 }

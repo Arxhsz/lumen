@@ -1,5 +1,11 @@
 # What's new
 
+## 1.10.0
+- Voice commands: say "Lumen", then clip that, share clip or record
+- Also screenshot, copy text and stop recording
+- The corner logo lights up and chimes when it hears its name
+- Off until you switch it on under Settings, Clipping
+
 ## 1.9.2
 - Pressing Update more than once no longer starts it again
 

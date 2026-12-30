@@ -206,6 +206,7 @@ enum Action {
     SaveNickname,
     RenameFile,
     CancelEdit,
+    VoiceOn,           // "Lumen, clip that"
     AutoKill,
     Stats,             // the performance panel
     StatsGames,
@@ -579,6 +580,7 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::SaveNickname => "A name shown only in Lumen",
         Action::RenameFile => "Changes the file's name",
         Action::AutoKill => "Clip kills by itself",
+        Action::VoiceOn => "Keeps your microphone open, listening for \"Lumen\"",
         Action::EditWords => "Opens the list in Notepad",
         Action::ShareWords => "Opens GitHub with your learned words for you to send",
         Action::PlayPause => "Play or pause (Space)",
@@ -949,7 +951,7 @@ impl State {
             config::SIZES.iter().position(|&v| v == self.settings.clip_size).unwrap_or(0) as f32,
             config::SIZES.iter().position(|&v| v == self.settings.shot_size).unwrap_or(0) as f32,
             flag(self.settings.stats),
-            0.0, // unused
+            flag(self.settings.voice),
             flag(self.settings.stats_in_games),
             self.settings.edit_save as f32,
             0.0, // unused
@@ -1335,9 +1337,10 @@ impl State {
                 areas.push((Action::BindKey(pills.len()), Self::add_key()));
             }
             areas.push((Action::AutoKill, rect(WIDTH - 80.0, row_at(4) + 15.0, 42.0, 22.0)));
-            areas.push((Action::EditWords, rect(WIDTH - 132.0, row_at(5) + 10.0, 94.0, 32.0)));
+            areas.push((Action::VoiceOn, rect(WIDTH - 80.0, row_at(5) + 15.0, 42.0, 22.0)));
+            areas.push((Action::EditWords, rect(WIDTH - 202.0, row_at(4) + 10.0, 104.0, 32.0)));
             if self.suggestion.is_some() {
-                areas.push((Action::ShareWords, rect(WIDTH - 234.0, row_at(5) + 10.0, 94.0, 32.0)));
+                areas.push((Action::ShareWords, rect(WIDTH - 292.0, row_at(4) + 10.0, 80.0, 32.0)));
             }
         } else {
             for (i, action) in [Action::ChangeVideos, Action::ChangePictures].into_iter().enumerate() {
@@ -2011,7 +2014,11 @@ impl State {
                     painter.fill(bar, 1.0 * s, colour, alpha * shown)?;
                 }
                 row(4, "Auto clip kills (beta)", "Saves 30 seconds when a game says you got one")?;
-                row(5, "Kill words and games", "Change what it looks for")?;
+                row(5, "Voice commands", if crate::voice::available() {
+                    "Say \"Lumen\": clip that, share clip, record, screenshot, copy text"
+                } else {
+                    "Needs English (US) speech recognition from Windows"
+                })?;
                 toggle(0, Action::Clip, self.anim[7])?;
                 let modes: Vec<_> = Self::modes().collect();
                 let (first, y) = (modes[0].left, modes[0].top + rise);
@@ -2058,9 +2065,12 @@ impl State {
                     painter.text("+ Add", add, &small, true, WHITE, shown)?;
                 }
                 toggle(4, Action::AutoKill, self.anim[10])?;
-                button(5, "Edit", Action::EditWords)?;
+                toggle(5, Action::VoiceOn, self.anim[21])?;
+                let b = r(WIDTH - 202.0, row_at(4) + 10.0 + rise, 104.0, 32.0);
+                painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(Action::EditWords)) * shown)?;
+                painter.text("Kill words", b, &body, true, WHITE, shown)?;
                 if self.suggestion.is_some() {
-                    let b = r(WIDTH - 234.0, row_at(5) + 10.0 + rise, 94.0, 32.0);
+                    let b = r(WIDTH - 292.0, row_at(4) + 10.0 + rise, 80.0, 32.0);
                     painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(Action::ShareWords)) * shown)?;
                     painter.text("Share", b, &body, true, WHITE, shown)?;
                 }
@@ -2513,6 +2523,7 @@ impl State {
             Action::RenameFile => self.finish_edit(true),
             Action::CancelEdit => self.editing = None,
             Action::AutoKill => self.settings.auto_kill = !self.settings.auto_kill,
+            Action::VoiceOn => self.settings.voice = !self.settings.voice,
             Action::Customize => self.designing = Some(std::cell::RefCell::new(crate::editor::Editor::new(&self.settings))),
             Action::Stats => {
                 self.settings.stats = !self.settings.stats;
@@ -2633,11 +2644,11 @@ impl State {
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
             | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::UiSoundsOn | Action::QuietOn | Action::RemoveKey(_) | Action::AutoKill
             | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Size(..)
-            | Action::StatsGames | Action::EditSave(_) | Action::Microphone | Action::MicVolume | Action::ClipScreen(_)) {
+            | Action::StatsGames | Action::EditSave(_) | Action::Microphone | Action::MicVolume | Action::ClipScreen(_) | Action::VoiceOn) {
             let _ = self.settings.save();
         }
         if matches!(action, Action::Countdown | Action::OpenWindow | Action::UiSoundsOn | Action::QuietOn | Action::AutoKill
-            | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Stats | Action::StatsGames) {
+            | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Stats | Action::StatsGames | Action::VoiceOn) {
             crate::chime::play(crate::chime::Chime::Toggle);
         }
         false

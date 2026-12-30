@@ -1,5 +1,6 @@
 //! The logo in the corner while clipping is on. Clicking it saves a clip, as
-//! the key does, and it never appears in recordings or screenshots.
+//! the key does, and it never appears in recordings or screenshots. It comes
+//! fully alive when Lumen hears its name, clipping or not.
 use crate::draw::{Dib, Painter};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,7 +54,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             match held {
                 Some((_, _, true)) => remember(window),
                 // Once per flash, so a double click is one clip.
-                Some(_) if flash().is_none() => {
+                Some(_) if flash().is_none() && crate::clip::is_running() => {
                     CLICKED.store(GetTickCount64(), Ordering::Relaxed);
                     crate::clip::save_now();
                     SetTimer(Some(window), 1, 16, None);
@@ -110,15 +111,16 @@ pub fn glint() -> f32 {
 }
 
 /// Keeps the logo up until the program ends.
-pub fn show() {
-    std::thread::spawn(|| {
-        if let Err(error) = run() {
+/// `clipping` false: it shows only while Lumen is listening.
+pub fn show(clipping: bool) {
+    std::thread::spawn(move || {
+        if let Err(error) = run(clipping) {
             crate::log(&format!("clipping logo: {}", error.message()));
         }
     });
 }
 
-fn run() -> Result<()> {
+fn run(clipping: bool) -> Result<()> {
     unsafe {
         let scale = GetDpiForSystem() as f32 / 96.0;
         let side = (SIZE * scale) as i32;
@@ -144,31 +146,37 @@ fn run() -> Result<()> {
         )?;
         let painter = Painter::new(true)?;
         let mut dib = Dib::new(side, side)?;
-        draw(window, &painter, &mut dib, scale, GLINT)?;
+        draw(window, &painter, &mut dib, scale, GLINT, false)?;
         let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
-        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        if clipping {
+            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        }
         // It makes way while a video is being recorded, countdown included, so
         // the two indicators are never up together.
         SetTimer(Some(window), 1, 100, None);
-        let mut hidden = false;
+        let mut hidden = !clipping;
         let mut glinting = false;
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             if message.message == WM_TIMER {
                 crate::hud::raise(window);
-                if crate::record::running() != hidden {
-                    hidden = !hidden;
+                let listening = crate::voice::listening();
+                // With clipping on, its own logo is there to show it.
+                let hide = if clipping { crate::record::running() } else { !listening || crate::clip::is_running() };
+                if hide != hidden {
+                    hidden = hide;
                     let _ = ShowWindow(window, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
                 }
-                let time = glint();
+                // While listening the light goes round again and again.
+                let time = if listening { (GetTickCount64() % 1300) as f32 / 1000.0 } else { glint() };
                 // Drawn only while a glint or a click shows, and once more to rest.
-                let now = !hidden && (time < GLINT || flash().is_some());
+                let now = !hidden && (listening || time < GLINT || flash().is_some());
                 if now || glinting {
                     if now != glinting {
                         SetTimer(Some(window), 1, if now { 33 } else { 100 }, None);
                     }
                     glinting = now;
-                    let _ = draw(window, &painter, &mut dib, scale, if now { time } else { GLINT });
+                    let _ = draw(window, &painter, &mut dib, scale, if now { time } else { GLINT }, listening);
                 }
             }
             DispatchMessageW(&message);
@@ -178,13 +186,20 @@ fn run() -> Result<()> {
 }
 
 /// The logo, `time` seconds into a glint: faint at rest, brighter as the light passes.
-unsafe fn draw(window: HWND, painter: &Painter, dib: &mut Dib, scale: f32, time: f32) -> Result<()> {
+unsafe fn draw(window: HWND, painter: &Painter, dib: &mut Dib, scale: f32, time: f32, listening: bool) -> Result<()> {
     painter.begin(dib, &dib.bounds())?;
     painter.target.Clear(None);
     let lit = flash().unwrap_or(0.0);
     let half = SIZE / 2.0 * scale;
     // All but invisible, so the whole circle can be clicked; white on a click.
     painter.round(crate::draw::rect(0.0, 0.0, half * 2.0, half * 2.0), half, 0xFFFFFF, 0.008 + 0.3 * lit)?;
+    // A white ring of light that breathes while it listens.
+    if listening {
+        let beat = (GetTickCount64() % 900) as f32 / 900.0;
+        let breathe = 0.5 - 0.5 * (beat * std::f32::consts::TAU).cos();
+        let reach = half * (0.72 + 0.28 * breathe);
+        painter.round(crate::draw::rect(half - reach, half - reach, reach * 2.0, reach * 2.0), reach, 0xFFFFFF, 0.12 + 0.2 * breathe)?;
+    }
     let inset = (SIZE - LOGO) / 2.0 * scale;
     painter.glare(inset, inset, LOGO * scale, time)?;
     painter.end()?;
@@ -206,7 +221,7 @@ unsafe fn draw(window: HWND, painter: &Painter, dib: &mut Dib, scale: f32, time:
     let lift = (time / GLINT).clamp(0.0, 1.0);
     let lift = (lift * std::f32::consts::PI).sin().max(0.0);
     let rest = FAINT + (0.95 - FAINT) * lift;
-    let solid = ((rest + (1.0 - rest) * lit) * 255.0) as u8;
+    let solid = if listening { 255 } else { ((rest + (1.0 - rest) * lit) * 255.0) as u8 };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: solid, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
     let size = SIZE_ { cx: width as i32, cy: height as i32 };
     UpdateLayeredWindow(window, None, None, Some(&size), Some(dib.dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)

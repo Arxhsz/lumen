@@ -130,6 +130,23 @@ Save folders can be on an external drive, a disk image or a network share. Video
 
 By default clipping follows the window you are using. *Settings, Clipping, Screen to clip* can hold it to one screen instead; screens are numbered left to right.
 
+## Voice commands
+
+Switch on *Settings, Clipping, Voice commands*, then talk to it:
+
+| Say | What happens |
+| --- | --- |
+| Lumen, clip that (or clip this) | Saves a clip of your chosen length, with clipping on |
+| Lumen, share clip | Shares the newest clip and copies its link |
+| Lumen, record (or start recording) | Starts recording the screen |
+| Lumen, stop recording | Stops it |
+| Lumen, screenshot | Saves the whole screen |
+| Lumen, copy text | Drag a box and its text is copied |
+
+You can also say "Lumen" alone, wait for the chime and the corner logo to light up, then say the command within 6 seconds. Nothing happens without "Lumen" first.
+
+It uses the speech recognition built into Windows, so it needs the English (US) speech pack. It runs on your PC, and nothing you say is kept or sent. While it is on, your microphone is in use and Windows shows its microphone mark. Very similar words can set it off now and then.
+
 ## Microphone
 
 *Settings, Clipping, Microphone* picks which one videos and clips record: click to step through them. The bar moves when you talk, and turns red if it is muted. A clip saved while it is muted tells you. The slider beside it sets how loud your mic is in videos and clips, from 0% to 200%; your Windows setting is left alone, and clipping carries on while you change it.

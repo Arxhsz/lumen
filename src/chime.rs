@@ -24,9 +24,10 @@ pub enum Chime {
     Shared, // a link is ready
     Error,
     Toggle, // a switch was flipped
+    Listen, // "Lumen" was heard
 }
 
-const COUNT: usize = 9;
+const COUNT: usize = 10;
 const RATE: u32 = 48_000;
 const CLASS: PCWSTR = w!("LumenChimes");
 const PLAY: u32 = WM_APP + 1;
@@ -72,7 +73,8 @@ fn notes(chime: usize) -> (&'static [(f32, f32)], f32, f32) {
         5 => (&[(587.3, 0.0), (440.0, 0.055)], 0.18, 0.095),                                  // Delete
         6 => (&[(784.0, 0.0), (987.8, 0.06), (1174.7, 0.12), (1568.0, 0.18)], 0.36, 0.075),   // Shared
         7 => (&[(415.3, 0.0), (349.2, 0.10)], 0.28, 0.110),                                   // Error
-        _ => (&[(1568.0, 0.0)], 0.055, 0.065),                                                // Toggle
+        8 => (&[(1568.0, 0.0)], 0.055, 0.065),                                                // Toggle
+        _ => (&[(880.0, 0.0), (1318.5, 0.07), (1760.0, 0.14)], 0.26, 0.095),                  // Listen
     }
 }
 
@@ -161,7 +163,7 @@ fn ask(to: HWND, chime: usize) -> bool {
 /// True if a sound was asked for.
 pub fn play(chime: Chime) -> bool {
     let wanted = crate::config::load().is_ok_and(|s| match chime {
-        Chime::Shot | Chime::Clip | Chime::Start | Chime::Stop => s.sounds,
+        Chime::Shot | Chime::Clip | Chime::Start | Chime::Stop | Chime::Listen => s.sounds,
         _ => s.ui_sounds,
     });
     if !wanted || marked(HEARING_ALL) {
