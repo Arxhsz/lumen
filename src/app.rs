@@ -162,6 +162,7 @@ struct Thumb {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
+    Customize,
     Close,
     Minimise,
     Page(usize),
@@ -199,9 +200,6 @@ enum Action {
     AutoKill,
     Stats,             // the performance panel
     StatsItem(u32),    // one of the things it shows
-    StatsGraphs,
-    StatsSize(u32),
-    StatsSolid(u32),
     StatsGames,
     StatsPin,
     Microphone,        // the next one along
@@ -279,6 +277,7 @@ struct State {
     turned: Instant,
     shine: Instant, // the drifting light round the search box
     viewer: Option<Viewer>, // the video being watched
+    designing: Option<std::cell::RefCell<crate::editor::Editor>>, // the overlay editor
     full: bool,             // it covers the whole screen
     seeking: bool,
     size: (f32, f32),   // of the window, in unscaled units
@@ -557,10 +556,8 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::ClipScreen(_) => "Screens are numbered left to right",
         Action::Stats => "Shows or hides the panel",
         Action::StatsItem(_) => "Show this or not",
-        Action::StatsGraphs => "Small graphs under the numbers",
-        Action::StatsSize(_) => "Panel size",
-        Action::StatsSolid(_) => "How solid the background is",
         Action::StatsGames => "Only while a game is in front",
+        Action::Customize => "Move, resize and colour it by hand",
         Action::Size(..) => "Lower makes smaller files",
         Action::CancelEdit | Action::CancelBind => "Cancel",
         Action::SaveNickname => "A name shown only in Lumen",
@@ -908,10 +905,10 @@ impl State {
             config::SIZES.iter().position(|&v| v == self.settings.clip_size).unwrap_or(0) as f32,
             config::SIZES.iter().position(|&v| v == self.settings.shot_size).unwrap_or(0) as f32,
             flag(self.settings.stats),
-            flag(self.settings.stats_graphs),
+            0.0, // unused
             flag(self.settings.stats_in_games),
-            self.settings.stats_size as f32,
-            crate::stats::SOLIDS.iter().position(|&v| v == self.settings.stats_opacity).unwrap_or(2) as f32,
+            0.0, // unused
+            0.0, // unused
             clip::screens().iter().take(4).position(|s| s.name == self.settings.clip_screen).map_or(0.0, |i| i as f32 + 1.0),
         ]
     }
@@ -1229,15 +1226,17 @@ impl State {
                 areas.push((Action::ClearLinks, Self::clear_links()));
             }
         } else if self.tab == 5 {
-            for (line, action) in [(0, Action::Stats), (2, Action::StatsGraphs), (5, Action::StatsGames)] {
-                areas.push((action, rect(WIDTH - 80.0, row_at(line) + 15.0, 42.0, 22.0)));
-            }
-            areas.extend(crate::stats::ITEMS.iter().zip(Self::segments(1, 5)).map(|(&(bit, _), a)| (Action::StatsItem(bit), a)));
-            areas.extend((0..3).zip(Self::segments(3, 3)).map(|(i, a)| (Action::StatsSize(i), a)));
-            areas.extend(crate::stats::SOLIDS.iter().zip(Self::segments(4, 4)).map(|(&v, a)| (Action::StatsSolid(v), a)));
-            areas.push((Action::StatsPin, rect(WIDTH - 132.0, row_at(6) + 10.0, 94.0, 32.0)));
-            if self.access == Some(crate::allow::Access::Off) && self.allowing.is_none() {
-                areas.push((Action::AllowFps, rect(WIDTH - 132.0, row_at(7) + 10.0, 94.0, 32.0)));
+            // The editor looks after its own buttons.
+            if self.designing.is_none() {
+                for (line, action) in [(0, Action::Stats), (3, Action::StatsGames)] {
+                    areas.push((action, rect(WIDTH - 80.0, row_at(line) + 15.0, 42.0, 22.0)));
+                }
+                areas.extend(crate::stats::ITEMS.iter().zip(Self::segments(1, 5)).map(|(&(bit, _), a)| (Action::StatsItem(bit), a)));
+                areas.push((Action::Customize, rect(WIDTH - 152.0, row_at(2) + 10.0, 114.0, 32.0)));
+                areas.push((Action::StatsPin, rect(WIDTH - 132.0, row_at(4) + 10.0, 94.0, 32.0)));
+                if self.access == Some(crate::allow::Access::Off) && self.allowing.is_none() {
+                    areas.push((Action::AllowFps, rect(WIDTH - 132.0, row_at(5) + 10.0, 94.0, 32.0)));
+                }
             }
         } else if self.tab == 4 {
             for line in 0..3 {
@@ -1793,15 +1792,15 @@ impl State {
                     painter.fill(b, 15.0 * s, WHITE, (0.08 + 0.1 * glow(Action::ClearLinks)) * shown)?;
                     painter.text("Clear list", b, &body, true, WHITE, shown)?;
                 }
+            } else if let (5, Some(editor)) = (self.tab, &self.designing) {
+                editor.borrow_mut().paint(painter, &self.settings, s)?;
             } else if self.tab == 5 {
                 row(0, "Performance overlay", "FPS and graphs on screen. Never in your recordings")?;
                 row(1, "Show", "Click to add or take away")?;
-                row(2, "Graphs", "The last 24 seconds of each")?;
-                row(3, "Size", "How big the panel is")?;
-                row(4, "How solid", "Lower shows more of the game through it")?;
-                row(5, "Only in games", "Off: shows and counts FPS for any window")?;
+                row(2, "Look", "Drag its parts around, resize them, pick colours")?;
+                row(3, "Only in games", "Off: shows and counts FPS for any window")?;
                 let pinned = self.pinned;
-                row(6, "Position", if pinned { "Pinned. Move it to drag it somewhere else" } else { "Drag it where you like, then pin it" })?;
+                row(4, "Position", if pinned { "Pinned. Move it to drag it somewhere else" } else { "Drag it where you like, then pin it" })?;
                 toggle(0, Action::Stats, self.anim[20])?;
                 let chips: Vec<_> = Self::segments(1, 5).collect();
                 let (first, y) = (chips[0].left, chips[0].top + rise);
@@ -1812,20 +1811,20 @@ impl State {
                     painter.fill(chip, 14.0 * s, WHITE, if on { shown } else { 0.14 * glow(Action::StatsItem(bit)) * shown })?;
                     painter.text(label, chip, &small, true, if on { 0x000000 } else { WHITE }, if on { shown } else { 0.65 * shown })?;
                 }
-                toggle(2, Action::StatsGraphs, self.anim[21])?;
-                slider(3, &["S", "M", "L"].map(String::from), &[0, 1, 2].map(Action::StatsSize), self.anim[23])?;
-                slider(4, &crate::stats::SOLIDS.map(|v| format!("{v}%")), &crate::stats::SOLIDS.map(Action::StatsSolid), self.anim[24])?;
-                toggle(5, Action::StatsGames, self.anim[22])?;
-                button(6, if pinned { "Move it" } else { "Pin it" }, Action::StatsPin)?;
+                let customize = r(WIDTH - 152.0, row_at(2) + 10.0 + rise, 114.0, 32.0);
+                painter.fill(customize, 16.0 * s, WHITE, (0.9 + 0.1 * glow(Action::Customize)) * shown)?;
+                painter.text("Customize", customize, &body, true, 0x000000, shown)?;
+                toggle(3, Action::StatsGames, self.anim[22])?;
+                button(4, if pinned { "Move it" } else { "Pin it" }, Action::StatsPin)?;
                 use crate::allow::Access;
-                row(7, "True frame rate", match (self.allowing.is_some(), self.access) {
+                row(5, "True frame rate", match (self.allowing.is_some(), self.access) {
                     (true, _) => "Waiting for Windows to ask you",
                     (_, Some(Access::On)) => "On: each game's own FPS, even above your screen's rate",
                     (_, Some(Access::AfterSignIn)) => "Allowed. Sign out of Windows and back in to finish",
                     _ => "Limited to your screen's rate. Allowing asks for an admin, once",
                 })?;
                 if self.access == Some(Access::Off) && self.allowing.is_none() {
-                    button(7, "Allow", Action::AllowFps)?;
+                    button(5, "Allow", Action::AllowFps)?;
                 }
             } else if self.tab == 4 {
                 row(0, "Video size", "For recordings. Full is your screen's own")?;
@@ -2178,7 +2177,34 @@ impl State {
         }
     }
 
+    /// The overlay editor, if it is up and the mouse is over its part of the window.
+    fn designing_at(&self, lparam: LPARAM) -> bool {
+        let (x, y) = self.pointer(lparam);
+        let up = self.page == 3 && self.tab == 5 && !self.offer && self.wiping.is_none() && self.splash.is_none();
+        up && self.designing.is_some() && x >= SIDE - 4.0 && y >= 96.0
+    }
+
+    /// Does what the editor asks after the mouse.
+    fn designed(&mut self, outcome: crate::editor::Outcome) {
+        match outcome {
+            crate::editor::Outcome::Save => {
+                let _ = self.settings.save();
+            }
+            crate::editor::Outcome::Leave => self.designing = None,
+            _ => {}
+        }
+    }
+
+    /// True while the editor has something in its grip.
+    fn gripping(&self) -> bool {
+        self.designing.as_ref().is_some_and(|e| e.borrow().holding())
+    }
+
     fn click(&mut self, window: HWND, action: Action) -> bool {
+        // Going anywhere else closes the editor.
+        if matches!(action, Action::Page(_) | Action::Tab(_)) {
+            self.designing = None;
+        }
         if !matches!(action, Action::Search | Action::ClearSearch) {
             self.typing = false;
         }
@@ -2368,6 +2394,7 @@ impl State {
             Action::RenameFile => self.finish_edit(true),
             Action::CancelEdit => self.editing = None,
             Action::AutoKill => self.settings.auto_kill = !self.settings.auto_kill,
+            Action::Customize => self.designing = Some(std::cell::RefCell::new(crate::editor::Editor::new(&self.settings))),
             Action::Stats => {
                 self.settings.stats = !self.settings.stats;
                 let _ = self.settings.save();
@@ -2376,9 +2403,6 @@ impl State {
                 }
             }
             Action::StatsItem(bit) => self.settings.stats_items ^= bit,
-            Action::StatsGraphs => self.settings.stats_graphs = !self.settings.stats_graphs,
-            Action::StatsSize(size) => self.settings.stats_size = size,
-            Action::StatsSolid(solid) => self.settings.stats_opacity = solid,
             Action::StatsGames => self.settings.stats_in_games = !self.settings.stats_in_games,
             // Windows default, then each microphone in turn.
             Action::Microphone => {
@@ -2490,11 +2514,11 @@ impl State {
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
             | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::UiSoundsOn | Action::QuietOn | Action::RemoveKey(_) | Action::AutoKill
             | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Size(..)
-            | Action::StatsItem(_) | Action::StatsGraphs | Action::StatsSize(_) | Action::StatsSolid(_) | Action::StatsGames | Action::Microphone | Action::ClipScreen(_)) {
+            | Action::StatsItem(_) | Action::StatsGames | Action::Microphone | Action::ClipScreen(_)) {
             let _ = self.settings.save();
         }
         if matches!(action, Action::Countdown | Action::OpenWindow | Action::UiSoundsOn | Action::QuietOn | Action::AutoKill
-            | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Stats | Action::StatsGraphs | Action::StatsGames) {
+            | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Stats | Action::StatsGames) {
             crate::chime::play(crate::chime::Chime::Toggle);
         }
         false
@@ -2652,12 +2676,52 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 SetCapture(window);
                 redraw(window);
             }
+            WM_LBUTTONDOWN if state.designing_at(lparam) => {
+                let (x, y) = state.pointer(lparam);
+                let outcome = state.designing.as_ref().map(|e| e.borrow_mut().down(&mut state.settings, x, y));
+                if let Some(outcome) = outcome {
+                    state.designed(outcome);
+                }
+                if state.gripping() {
+                    SetCapture(window);
+                }
+                redraw(window);
+            }
+            WM_MOUSEMOVE if state.gripping() => {
+                let (x, y) = state.pointer(lparam);
+                let outcome = state.designing.as_ref().map(|e| e.borrow_mut().moved(&mut state.settings, x, y));
+                if let Some(outcome) = outcome {
+                    let still = outcome == crate::editor::Outcome::Nothing;
+                    state.designed(outcome);
+                    if !still {
+                        redraw(window);
+                    }
+                }
+            }
+            WM_LBUTTONUP if state.gripping() => {
+                let outcome = state.designing.as_ref().map(|e| e.borrow_mut().up());
+                if let Some(outcome) = outcome {
+                    state.designed(outcome);
+                }
+                let _ = ReleaseCapture();
+                redraw(window);
+            }
+            WM_LBUTTONUP if state.designing_at(lparam) => {}
+            WM_KEYDOWN if state.designing.is_some() && state.page == 3 && state.tab == 5 && wparam.0 == VK_ESCAPE.0 as usize => {
+                state.designing = None;
+                redraw(window);
+            }
             WM_LBUTTONDOWN => {
                 if state.press(lparam) {
                     SetCapture(window);
                 }
             }
             WM_CAPTURECHANGED => {
+                // Taken away mid-drag: keep what was done.
+                let outcome = state.designing.as_ref().map(|e| e.borrow_mut().up());
+                if state.designing.is_some() && outcome == Some(crate::editor::Outcome::Save) {
+                    let _ = state.settings.save();
+                }
                 state.drag = None;
                 state.picking = false;
                 state.marking = false;
@@ -3050,6 +3114,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             turned: Instant::now(),
             shine: Instant::now(),
             viewer: None,
+            designing: None,
             full: false,
             seeking: false,
             size: (WIDTH, HEIGHT),

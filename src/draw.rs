@@ -164,6 +164,15 @@ impl Painter {
         self.font_named(family, size, bold)
     }
 
+    /// A choice of type for the performance panel: clean, code or digital.
+    pub fn font_in(&self, family: u8, size: f32, bold: bool) -> Result<IDWriteTextFormat> {
+        match family {
+            1 => self.font_named(w!("Consolas"), size, bold),
+            2 => self.font_named(w!("Bahnschrift"), size, bold),
+            _ => self.font(size, bold),
+        }
+    }
+
     /// The size to draw icons at; `text` draws the symbols themselves.
     pub fn icons(&self, size: f32) -> Result<IDWriteTextFormat> {
         self.font_named(w!("Segoe Fluent Icons"), size, false)

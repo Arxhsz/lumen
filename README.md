@@ -135,7 +135,9 @@ By default clipping follows the window you are using. *Settings, Clipping, Scree
 
 ## Performance overlay
 
-*Settings, Overlay* puts FPS, frame time, 1% low, processor, graphics card and memory on screen, each with a small graph. Drag it where you like and pin it; pinned, clicks go through it. Pick what it shows, its size and how solid it is. It is off until you switch it on.
+*Settings, Overlay* puts FPS, frame time, 1% low, processor, graphics card and memory on screen, each with a small graph. Drag it where you like and pin it; pinned, clicks go through it. Pick what it shows. It is off until you switch it on.
+
+**Make it yours** with *Customize*, on a live preview: drag each part wherever you want it, pull its corner to resize it, pick any colour for the text or the backdrop, show or hide names, details and graphs, and set size, see-through, corners, spacing, shadow and font. *Full panel*, *One line* and *Just a number* are one click each.
 
 - It reads whichever game is in front: one Lumen knows, or anything full screen. With *Only in games* off, any window.
 - It does not put anything inside the game. FPS is what the game itself draws, even above your monitor's refresh rate, as reported by Windows. That needs your Windows account to be in the *Performance Log Users* group, which most are not to begin with: *Settings, Overlay, Allow* adds you (Windows asks for an administrator once; sign out and back in after). Members can also let the programs they run record Windows' activity traces; uninstalling Lumen takes you out again if Lumen added you. Without it, and for games Windows cannot report on, the panel counts what reaches the screen and says *on screen*.

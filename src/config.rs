@@ -50,6 +50,8 @@ pub struct Settings {
     pub stats_size: u32,
     pub stats_opacity: u32,
     pub stats_in_games: bool,
+    /// Where each part of the panel goes and what colour it is.
+    pub stats_look: crate::look::Look,
     /// The microphone to record, by Windows' id for it. Empty: the default one.
     pub mic: String,
     /// The screen clipping stays on, by Windows' name for it. Empty: it follows
@@ -123,9 +125,11 @@ pub fn load() -> Result<Settings> {
         stats_size: 1,
         stats_opacity: 80,
         stats_in_games: true,
+        stats_look: crate::look::Look::standard(true, 100),
         mic: String::new(),
         clip_screen: String::new(),
     };
+    let mut look = None;
     for line in std::fs::read_to_string(file()?).unwrap_or_default().lines() {
         match line.split_once('=') {
             Some(("videos", value)) if !value.is_empty() => settings.videos = value.into(),
@@ -170,13 +174,16 @@ pub fn load() -> Result<Settings> {
             Some(("stats_items", value)) => settings.stats_items = value.parse().unwrap_or(31) & 31,
             Some(("stats_graphs", value)) => settings.stats_graphs = value != "off",
             Some(("stats_size", value)) => settings.stats_size = value.parse().unwrap_or(1).min(2),
-            Some(("stats_opacity", value)) => settings.stats_opacity = value.parse().unwrap_or(80).clamp(20, 100),
+            Some(("stats_opacity", value)) => settings.stats_opacity = value.parse().unwrap_or(80).min(100),
             Some(("stats_in_games", value)) => settings.stats_in_games = value != "off",
+            Some(("stats_look", value)) => look = crate::look::Look::read(value),
             Some(("mic", value)) => settings.mic = value.to_string(),
             Some(("clip_screen", value)) => settings.clip_screen = value.to_string(),
             _ => {}
         }
     }
+    // Settings from before the panel could be changed look as they did.
+    settings.stats_look = look.unwrap_or_else(|| crate::look::Look::standard(settings.stats_graphs, [82, 100, 125][settings.stats_size.min(2) as usize]));
     Ok(settings)
 }
 
@@ -201,8 +208,8 @@ impl Settings {
         let text = format!("{text}open_key={open}\nsearch={}\nsounds={}\nobjects={}\nui_sounds={}\nquiet={}\nauto_update={}\n", on(self.search), on(self.sounds), on(self.objects), on(self.ui_sounds), on(self.quiet), on(self.auto_update));
         let text = format!("{text}video_size={}\nclip_size={}\nshot_size={}\n", self.video_size, self.clip_size, self.shot_size);
         let text = format!(
-            "{text}stats={}\nstats_items={}\nstats_graphs={}\nstats_size={}\nstats_opacity={}\nstats_in_games={}\nmic={}\nclip_screen={}\n",
-            on(self.stats), self.stats_items, on(self.stats_graphs), self.stats_size, self.stats_opacity, on(self.stats_in_games), self.mic, self.clip_screen
+            "{text}stats={}\nstats_items={}\nstats_graphs={}\nstats_size={}\nstats_opacity={}\nstats_in_games={}\nmic={}\nclip_screen={}\nstats_look={}\n",
+            on(self.stats), self.stats_items, on(self.stats_graphs), self.stats_size, self.stats_opacity, on(self.stats_in_games), self.mic, self.clip_screen, self.stats_look.write()
         );
         let path = file()?;
         let written = std::path::Path::new(&path)

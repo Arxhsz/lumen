@@ -4,7 +4,8 @@
 //! be heard, what Windows shows of its window, which tops out at the monitor's
 //! refresh rate. The panel is never in recordings.
 use crate::config::{self, Settings};
-use crate::draw::{rect, Dib, Painter};
+use crate::draw::{Dib, Painter};
+use crate::look::Shown;
 use crate::trace::Presents;
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -37,13 +38,7 @@ const STOP: PCWSTR = w!("LumenStatsStop");
 
 /// What can be shown, as bits of `Settings::stats_items`.
 pub const ITEMS: [(u32, &str); 5] = [(1, "FPS"), (2, "Frame"), (4, "CPU"), (8, "GPU"), (16, "RAM")];
-pub const SCALES: [f32; 3] = [0.82, 1.0, 1.25];
-pub const SOLIDS: [u32; 4] = [40, 60, 80, 100];
-
-const WIDE: f32 = 208.0;
-const HEADER: f32 = 24.0; // only while it can be moved
-const EDGE: f32 = 12.0;
-const HISTORY: usize = 48; // half seconds kept in each graph
+pub const HISTORY: usize = 48; // half seconds kept in each graph
 
 pub fn is_running() -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, RUNNING).map(|m| CloseHandle(m)).is_ok() }
@@ -125,7 +120,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             let mut frame = RECT::default();
             let _ = GetWindowRect(window, &mut frame);
             // The pin, at the right of the header.
-            if y < HEADER * scale && x > (frame.right - frame.left) as f32 - 34.0 * scale {
+            if y < crate::look::HEADER * scale && x > (frame.right - frame.left) as f32 - 34.0 * scale {
                 keep((frame.left, frame.top), true);
                 return LRESULT(0);
             }
@@ -313,7 +308,6 @@ fn memory() -> Option<(f32, f32)> {
 
 /// One line of the panel: what it says now and how it has been.
 struct Row {
-    bit: u32,
     name: &'static str,
     value: String,
     note: String,
@@ -331,12 +325,7 @@ impl Row {
 }
 
 fn rows() -> Vec<Row> {
-    ITEMS.iter().map(|&(bit, name)| Row { bit, name, value: "--".into(), note: String::new(), past: VecDeque::new() }).collect()
-}
-
-fn height(rows: usize, graphs: bool, free: bool) -> f32 {
-    let each = if graphs { 46.0 } else { 24.0 };
-    EDGE * 2.0 - 4.0 + rows as f32 * each + if free { HEADER } else { 0.0 }
+    ITEMS.iter().map(|&(_, name)| Row { name, value: "--".into(), note: String::new(), past: VecDeque::new() }).collect()
 }
 
 struct Panel {
@@ -349,48 +338,17 @@ struct Panel {
 impl Panel {
     unsafe fn draw(&mut self, settings: &Settings, free: bool) -> Result<()> {
         let scale = SCALE.get();
-        let shown: Vec<&Row> = self.rows.iter().filter(|r| settings.stats_items & r.bit != 0).collect();
-        let (wide, high) = (WIDE, height(shown.len(), settings.stats_graphs, free));
-        let (width, rise) = ((wide * scale) as i32, (high * scale) as i32);
+        let look = &settings.stats_look;
+        let places = crate::look::places(&self.painter, look, settings.stats_items, free)?;
+        let (width, rise) = ((places.wide * scale).ceil() as i32, (places.high * scale).ceil() as i32);
         if (width, rise) != (self.dib.width, self.dib.height) {
             self.dib = Dib::new(width, rise)?;
         }
-        let r = |x: f32, y: f32, w: f32, h: f32| rect(x * scale, y * scale, w * scale, h * scale);
+        let rows: Vec<Shown> = self.rows.iter().map(|r| Shown { name: r.name, value: &r.value, note: &r.note, past: &r.past }).collect();
         let painter = &self.painter;
         painter.begin(&self.dib, &self.dib.bounds())?;
         painter.target.Clear(None);
-        let solid = settings.stats_opacity as f32 / 100.0;
-        painter.fill(r(0.0, 0.0, wide, high), 14.0 * scale, 0x0B0B0D, solid)?;
-        painter.fill(r(0.0, 0.0, wide, high), 14.0 * scale, 0xFFFFFF, 0.05)?;
-        let small = painter.font(10.5 * scale, false)?;
-        let name = painter.font(11.5 * scale, false)?;
-        let big = painter.font(17.0 * scale, true)?;
-        let mut y = EDGE - 2.0;
-        if free {
-            painter.text("Drag to move", r(EDGE, 3.0, 140.0, 20.0), &small, false, 0xFFFFFF, 0.6)?;
-            painter.fill(r(wide - 32.0, 4.0, 26.0, 20.0), 10.0 * scale, 0xFFFFFF, 1.0)?;
-            painter.text("\u{E718}", r(wide - 32.0, 4.0, 26.0, 20.0), &painter.icons(10.0 * scale)?, true, 0x000000, 1.0)?;
-            y += HEADER;
-        }
-        for row in shown {
-            painter.text(row.name, r(EDGE, y + 2.0, 50.0, 20.0), &name, false, 0xFFFFFF, 0.6)?;
-            painter.text(&row.note, r(EDGE + 42.0, y + 2.0, 80.0, 20.0), &small, false, 0xFFFFFF, 0.45)?;
-            let across = painter.width(&row.value, &big) / scale;
-            painter.text(&row.value, r(wide - EDGE - across, y, across + 2.0, 22.0), &big, false, 0xFFFFFF, 1.0)?;
-            if settings.stats_graphs {
-                // Percentages fill to 100; the others to their own highest.
-                let top = if row.bit >= 4 { 100.0 } else { row.past.iter().copied().fold(1.0, f32::max) * 1.1 };
-                let each = (wide - EDGE * 2.0) / HISTORY as f32;
-                let start = HISTORY - row.past.len();
-                painter.fill(r(EDGE, y + 41.0, wide - EDGE * 2.0, 1.0), 0.0, 0xFFFFFF, 0.14)?;
-                for (i, &value) in row.past.iter().enumerate() {
-                    let tall = (value / top).clamp(0.0, 1.0) * 18.0;
-                    let newest = i + 1 == row.past.len();
-                    painter.fill(r(EDGE + (start + i) as f32 * each, y + 41.0 - tall, each - 1.0, tall), 0.0, 0xFFFFFF, if newest { 0.95 } else { 0.45 })?;
-                }
-            }
-            y += if settings.stats_graphs { 46.0 } else { 24.0 };
-        }
+        crate::look::draw(painter, look, &places, &rows, settings.stats_opacity, free, 0.0, 0.0, scale)?;
         painter.end()?;
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
         let size = Extent { cx: width, cy: rise };
@@ -503,7 +461,7 @@ pub fn run() -> Result<()> {
             let spot = place();
             let was_free = free;
             free = !spot.pinned;
-            SCALE.set(SCALES[settings.stats_size.min(2) as usize] * GetDpiForSystem() as f32 / 96.0);
+            SCALE.set(settings.stats_look.scale as f32 / 100.0 * GetDpiForSystem() as f32 / 96.0);
             let front = GetForegroundWindow();
             let (program, full) = crate::clip::front_program();
             let gaming = games.is_game(&program) || full && full_screen_game(&program) || std::env::var_os("LUMEN_ANY_GAME").is_some();
