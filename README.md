@@ -40,7 +40,7 @@ Press **PrtScn** and drag a box. The picture is saved and copied, and its text c
 
 - Uses the graphics card (Windows.Graphics.Capture and the hardware encoder), with H.264 or HEVC.
 - Records what the PC plays, the microphone, both, or neither.
-- Watch, trim, rename and delete inside Lumen.
+- Watch, trim, rename and delete inside Lumen. **Delete** removes the file under the mouse or the selection (press twice), **Page Up** and **Page Down** scroll, **Esc** drops a selection.
 - Saving a trim asks: as a new one, or over the original (which goes to the Recycle Bin). *Settings, Recording* can make it always do one of the two.
 
 ## Clipping
@@ -138,7 +138,7 @@ By default clipping follows the window you are using. *Settings, Clipping, Scree
 
 *Settings, Overlay* puts FPS, frame time, 1% low, processor, graphics card and memory on screen, each with a small graph. Drag it where you like and pin it; pinned, clicks go through it. Pick what it shows. It is off until you switch it on.
 
-**Make it yours** with *Customize*, on a live preview. Drag a number wherever you want it, click it to change just that one, and pull its white corner to resize it. *Simple* has colour, size and background; *Advanced* adds any colour, names, details and graphs, corners, spacing, shadow and fonts. Start from *Full panel*, *One line* or *Just a number*, keep up to three designs of your own, and press *Undo* if a change was a mistake.
+**Make it yours** with *Customize*, on a live preview. Drag a number wherever you want it, click it to change just that one, and pull its white corner to resize it. *Simple* has colour, size and background; *Advanced* adds any colour, names, details and graphs, corners, spacing, shadow and fonts. Start from *Full panel*, *One line* or *Just a number*, save designs of your own (every preset, the templates too, can be removed), and press *Undo* if a change was a mistake.
 
 <img src="tutorial/overlay.png" alt="The overlay settings" width="640">
 

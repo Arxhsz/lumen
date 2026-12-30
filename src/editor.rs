@@ -38,6 +38,22 @@ fn unpack(text: &str) -> Option<(u32, u32, Look)> {
     Some((items, opacity, Look::read(parts.next()?)?))
 }
 
+/// The design on tile `n`, if it has one.
+fn design(settings: &Settings, n: usize) -> Option<(u32, u32, Look)> {
+    match settings.presets[n].as_str() {
+        "*" if n < BUILT_IN.len() => Some(built_in(n, settings.stats_look.scale)),
+        text => unpack(text),
+    }
+}
+
+fn tile_name(settings: &Settings, n: usize) -> String {
+    if settings.presets[n] == "*" {
+        return BUILT_IN[n.min(BUILT_IN.len() - 1)].to_string();
+    }
+    let mine = settings.presets[..n].iter().filter(|p| !p.is_empty() && p.as_str() != "*").count();
+    format!("My preset {}", mine + 1)
+}
+
 fn apply(settings: &mut Settings, (items, opacity, look): (u32, u32, Look)) {
     (settings.stats_items, settings.stats_opacity, settings.stats_look) = (items, opacity, look);
 }
@@ -97,9 +113,11 @@ enum Control {
     Undo,
     /// Simple or Advanced.
     Depth(bool),
-    Preset(usize),
-    Mine(usize),
+    /// A preset tile: applies its design, or saves into it if empty.
+    Tile(usize),
     Forget(usize),
+    /// Puts back the templates that were removed.
+    Restore,
     Item(usize),
     LightPreview,
     Square,
@@ -141,10 +159,10 @@ pub struct Editor {
     paints_text: bool,
     advanced: bool,
     light: bool,
-    /// What it was before each change, to go back to.
-    undo: Vec<String>,
-    /// What it was when the mouse went down.
-    before: String,
+    /// What it and the tiles were before each change, to go back to.
+    undo: Vec<(String, [String; 6])>,
+    /// What they were when the mouse went down.
+    before: Option<(String, [String; 6])>,
     view: View,
     scene: Option<Shot>,
     past: [VecDeque<f32>; COUNT],
@@ -208,7 +226,7 @@ impl Editor {
             advanced: false,
             light: false,
             undo: Vec::new(),
-            before: String::new(),
+            before: None,
             view: View::default(),
             scene: Shot::decode(SCENE).ok(),
             past: [wave(140.0, 18.0, 0.5), wave(9.0, 3.0, 0.8), wave(30.0, 12.0, 0.3), wave(50.0, 20.0, 0.2), wave(58.0, 3.0, 0.1)],
@@ -273,14 +291,16 @@ impl Editor {
         all.extend((0..COUNT).map(|i| (Control::Item(i), [196.0 + i as f32 * 58.0, 498.0, 54.0, 28.0])));
         all.push((Control::LightPreview, [488.0, 498.0, 108.0, 28.0]));
         let tile = |i: usize| [196.0 + i as f32 * 118.4, 558.0, 112.0, 62.0];
-        all.extend((0..BUILT_IN.len()).map(|i| (Control::Preset(i), tile(i))));
         for n in 0..settings.presets.len() {
-            let a = tile(BUILT_IN.len() + n);
+            let a = tile(n);
             // Before the tile it sits on, so that it wins.
-            if unpack(&settings.presets[n]).is_some() {
+            if design(settings, n).is_some() {
                 all.push((Control::Forget(n), [a[0] + a[2] - 18.0, a[1] + 2.0, 16.0, 16.0]));
             }
-            all.push((Control::Mine(n), a));
+            all.push((Control::Tile(n), a));
+        }
+        if settings.presets[..BUILT_IN.len()].iter().any(String::is_empty) {
+            all.push((Control::Restore, [256.0, 532.5, 130.0, 22.0]));
         }
         let swatch = |i: usize, y: f32| [612.0 + i as f32 * 37.0, y, 29.0, 26.0];
         let slider = |all: &mut Vec<(Control, Area)>, slide: Slide, y: f32| all.push((Control::Slider(slide), [612.0, y, 288.0, 28.0]));
@@ -381,28 +401,28 @@ impl Editor {
                 return Outcome::Nothing;
             }
             Control::Undo => {
-                let Some(step) = self.undo.pop().and_then(|text| unpack(&text)) else { return Outcome::Nothing };
-                apply(settings, step);
+                let Some((text, presets)) = self.undo.pop() else { return Outcome::Nothing };
+                if let Some(step) = unpack(&text) {
+                    apply(settings, step);
+                }
+                settings.presets = presets;
                 self.start_over(settings);
                 // Not something to be undone in turn.
-                self.before = pack(settings);
+                self.before = None;
             }
             Control::Depth(advanced) => {
                 self.advanced = advanced;
                 self.hsv = to_hsv(self.colour(&settings.stats_look));
                 return Outcome::Changed;
             }
-            Control::Preset(which) => {
-                apply(settings, built_in(which, settings.stats_look.scale));
-                self.start_over(settings);
-            }
-            Control::Mine(n) => match unpack(&settings.presets[n]) {
-                Some(mine) => {
-                    apply(settings, mine);
+            Control::Tile(n) => match design(settings, n) {
+                Some(found) => {
+                    apply(settings, found);
                     self.start_over(settings);
                 }
                 None => settings.presets[n] = pack(settings),
             },
+            Control::Restore => settings.presets.iter_mut().take(BUILT_IN.len()).filter(|p| p.is_empty()).for_each(|p| *p = "*".into()),
             Control::Forget(n) => settings.presets[n].clear(),
             Control::Item(n) => {
                 settings.stats_items ^= 1 << n;
@@ -453,8 +473,8 @@ impl Editor {
 
     /// Notes what a finished change replaced.
     fn remember(&mut self, settings: &Settings) {
-        let before = std::mem::take(&mut self.before);
-        if !before.is_empty() && before != pack(settings) {
+        let Some(before) = self.before.take() else { return };
+        if before.0 != pack(settings) || before.1 != settings.presets {
             self.undo.push(before);
             if self.undo.len() > 40 {
                 self.undo.remove(0);
@@ -469,7 +489,7 @@ impl Editor {
     }
 
     pub fn down(&mut self, settings: &mut Settings, x: f32, y: f32) -> Outcome {
-        self.before = pack(settings);
+        self.before = Some((pack(settings), settings.presets.clone()));
         let outcome = self.pressed(settings, x, y);
         // A drag is one change, noted when it is let go.
         if self.grab.is_none() {
@@ -680,15 +700,19 @@ impl Editor {
                 Control::Done => iconed(a, "\u{E74E}", "Save", true, 1.0)?,
                 Control::Undo => iconed(a, "\u{E7A7}", "Undo", false, if self.undo.is_empty() { 0.35 } else { 1.0 })?,
                 Control::Depth(advanced) => chip(a, if advanced { "Advanced" } else { "Simple" }, self.advanced == advanced)?,
-                Control::Preset(i) => thumb(a, &built_in(i, 100), BUILT_IN[i])?,
-                Control::Mine(n) => match unpack(&settings.presets[n]) {
-                    Some(mine) => thumb(a, &mine, ["My preset 1", "My preset 2", "My preset 3"][n])?,
+                Control::Tile(n) => match design(settings, n) {
+                    // The templates are pictured at their own size.
+                    Some(found) => {
+                        let found = if settings.presets[n] == "*" { built_in(n, 100) } else { found };
+                        thumb(a, &found, &tile_name(settings, n))?;
+                    }
                     None => {
                         painter.round(at(a), 8.0 * s, WHITE, 0.05)?;
                         painter.text("\u{E710}", at([a[0], a[1] + 10.0, a[2], 22.0]), &painter.icons(12.0 * s)?, true, WHITE, 0.8)?;
                         painter.text("Save this", at([a[0], a[1] + a[3] - 24.0, a[2], 16.0]), &small, true, WHITE, 0.6)?;
                     }
                 },
+                Control::Restore => chip(a, "Restore templates", false)?,
                 Control::Forget(_) => {} // drawn after its tile, below
                 Control::Item(i) => chip(a, NAMES[i], settings.stats_items & (1 << i) != 0)?,
                 Control::LightPreview => iconed(a, "\u{E706}", "Bright scene", self.light, 1.0)?,

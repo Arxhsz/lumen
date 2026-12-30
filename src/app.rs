@@ -43,6 +43,9 @@ const FPS: [u32; 3] = [15, 30, 60];
 const RATES: [u32; 5] = [0, 4, 8, 16, 32];
 const CODECS: [(&str, bool); 2] = [("H.264", false), ("HEVC", true)];
 const SEGMENT: f32 = 48.0;
+const PAGE_UP: u32 = 0x21;
+const PAGE_DOWN: u32 = 0x22;
+const DELETE_KEY: u32 = 0x2E;
 /// How many links fit under the two sharing rows.
 const LINKS: usize = 8;
 /// Settings tabs, left to right: which page each shows, and its name.
@@ -204,7 +207,6 @@ enum Action {
     CancelEdit,
     AutoKill,
     Stats,             // the performance panel
-    StatsItem(u32),    // one of the things it shows
     StatsGames,
     StatsPin,
     Microphone,        // the next one along
@@ -559,7 +561,6 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::ClipScreen(0) => "Records whichever screen you are using",
         Action::ClipScreen(_) => "Screens are numbered left to right",
         Action::Stats => "Shows or hides the panel",
-        Action::StatsItem(_) => "Show this or not",
         Action::StatsGames => "Only while a game is in front",
         Action::Customize => "Move, resize and colour it by hand",
         Action::EditSave(1) => "The original stays as it was",
@@ -1244,14 +1245,13 @@ impl State {
         } else if self.tab == 5 {
             // The editor looks after its own buttons.
             if self.designing.is_none() {
-                for (line, action) in [(0, Action::Stats), (3, Action::StatsGames)] {
+                for (line, action) in [(0, Action::Stats), (2, Action::StatsGames)] {
                     areas.push((action, rect(WIDTH - 80.0, row_at(line) + 15.0, 42.0, 22.0)));
                 }
-                areas.extend(crate::stats::ITEMS.iter().zip(Self::segments(1, 5)).map(|(&(bit, _), a)| (Action::StatsItem(bit), a)));
-                areas.push((Action::Customize, rect(WIDTH - 152.0, row_at(2) + 10.0, 114.0, 32.0)));
-                areas.push((Action::StatsPin, rect(WIDTH - 132.0, row_at(4) + 10.0, 94.0, 32.0)));
+                areas.push((Action::Customize, rect(WIDTH - 152.0, row_at(1) + 10.0, 114.0, 32.0)));
+                areas.push((Action::StatsPin, rect(WIDTH - 132.0, row_at(3) + 10.0, 94.0, 32.0)));
                 if self.access == Some(crate::allow::Access::Off) && self.allowing.is_none() {
-                    areas.push((Action::AllowFps, rect(WIDTH - 132.0, row_at(5) + 10.0, 94.0, 32.0)));
+                    areas.push((Action::AllowFps, rect(WIDTH - 132.0, row_at(4) + 10.0, 94.0, 32.0)));
                 }
             }
         } else if self.tab == 2 {
@@ -1740,7 +1740,7 @@ impl State {
             };
             if self.selecting {
                 let n = self.chosen.len();
-                let label = if self.sure.is_some() { format!("Delete {n}? Yes") } else { format!("Delete {n}") };
+                let label = if self.sure.is_some() { "Confirm".to_string() } else { format!("Delete {n}") };
                 button(WIDTH - 160.0, 140.0, &label, Action::DeleteSelected, self.sure.is_some())?;
                 button(WIDTH - 252.0, 84.0, "Select all", Action::SelectAll, false)?;
                 button(WIDTH - 328.0, 68.0, "Cancel", Action::Select, false)?;
@@ -1818,35 +1818,25 @@ impl State {
                 editor.borrow_mut().paint(painter, &self.settings, s)?;
             } else if self.tab == 5 {
                 row(0, "Performance overlay", "FPS and graphs on screen. Never in your recordings")?;
-                row(1, "Show", "Click to add or take away")?;
-                row(2, "Look", "Drag its parts around, resize them, pick colours")?;
-                row(3, "Only in games", "Off: shows and counts FPS for any window")?;
+                row(1, "Look", "Choose what it shows, move it, resize it, colour it")?;
+                row(2, "Only in games", "Off: shows and counts FPS for any window")?;
                 let pinned = self.pinned;
-                row(4, "Position", if pinned { "Pinned. Move it to drag it somewhere else" } else { "Drag it where you like, then pin it" })?;
+                row(3, "Position", if pinned { "Pinned. Move it to drag it somewhere else" } else { "Drag it where you like, then pin it" })?;
                 toggle(0, Action::Stats, self.anim[20])?;
-                let chips: Vec<_> = Self::segments(1, 5).collect();
-                let (first, y) = (chips[0].left, chips[0].top + rise);
-                painter.fill(r(first - 2.0, y - 2.0, 5.0 * SEGMENT + 4.0, 32.0), 16.0 * s, WHITE, 0.07 * shown)?;
-                for (&(bit, label), area) in crate::stats::ITEMS.iter().zip(&chips) {
-                    let on = self.settings.stats_items & bit != 0;
-                    let chip = r(area.left + 1.0, y, SEGMENT - 2.0, 28.0);
-                    painter.fill(chip, 14.0 * s, WHITE, if on { shown } else { 0.14 * glow(Action::StatsItem(bit)) * shown })?;
-                    painter.text(label, chip, &small, true, if on { 0x000000 } else { WHITE }, if on { shown } else { 0.65 * shown })?;
-                }
-                let customize = r(WIDTH - 152.0, row_at(2) + 10.0 + rise, 114.0, 32.0);
+                let customize = r(WIDTH - 152.0, row_at(1) + 10.0 + rise, 114.0, 32.0);
                 painter.fill(customize, 16.0 * s, WHITE, (0.9 + 0.1 * glow(Action::Customize)) * shown)?;
                 painter.text("Customize", customize, &body, true, 0x000000, shown)?;
-                toggle(3, Action::StatsGames, self.anim[22])?;
-                button(4, if pinned { "Move it" } else { "Pin it" }, Action::StatsPin)?;
+                toggle(2, Action::StatsGames, self.anim[22])?;
+                button(3, if pinned { "Move it" } else { "Pin it" }, Action::StatsPin)?;
                 use crate::allow::Access;
-                row(5, "True frame rate", match (self.allowing.is_some(), self.access) {
+                row(4, "True frame rate", match (self.allowing.is_some(), self.access) {
                     (true, _) => "Waiting for Windows to ask you",
                     (_, Some(Access::On)) => "On: each game's own FPS, even above your screen's rate",
                     (_, Some(Access::AfterSignIn)) => "Allowed. Sign out of Windows and back in to finish",
                     _ => "Limited to your screen's rate. Allowing asks for an admin, once",
                 })?;
                 if self.access == Some(Access::Off) && self.allowing.is_none() {
-                    button(5, "Allow", Action::AllowFps)?;
+                    button(4, "Allow", Action::AllowFps)?;
                 }
             } else if self.tab == 2 {
                 row(0, "Start when I sign in", "Keeps the screenshot keys ready")?;
@@ -2415,12 +2405,6 @@ impl State {
                     crate::start(Some("--stats"));
                 }
             }
-            Action::StatsItem(bit) => {
-                self.settings.stats_items ^= bit;
-                if self.settings.stats_items & bit != 0 {
-                    self.settings.stats_look.place_new(bit.trailing_zeros() as usize, self.settings.stats_items);
-                }
-            }
             Action::StatsGames => self.settings.stats_in_games = !self.settings.stats_in_games,
             // Windows default, then each microphone in turn.
             Action::Microphone => {
@@ -2533,7 +2517,7 @@ impl State {
         if matches!(action, Action::Fps(_) | Action::Rate(_) | Action::Codec(_) | Action::Sound(_) | Action::Countdown | Action::OpenWindow
             | Action::ClipSeconds(_) | Action::ClipAuto(_) | Action::UiSoundsOn | Action::QuietOn | Action::RemoveKey(_) | Action::AutoKill
             | Action::ClearOpen | Action::SearchOn | Action::ObjectsOn | Action::SoundsOn | Action::Size(..)
-            | Action::StatsItem(_) | Action::StatsGames | Action::EditSave(_) | Action::Microphone | Action::ClipScreen(_)) {
+            | Action::StatsGames | Action::EditSave(_) | Action::Microphone | Action::ClipScreen(_)) {
             let _ = self.settings.save();
         }
         if matches!(action, Action::Countdown | Action::OpenWindow | Action::UiSoundsOn | Action::QuietOn | Action::AutoKill
@@ -2598,6 +2582,41 @@ impl State {
                 self.chosen = chosen;
                 self.sure = None;
                 self.armed = None;
+            }
+        }
+    }
+
+    /// One of the pages with files on it, with nothing over it.
+    fn listing(&self) -> bool {
+        self.page < 3 && !self.offer && self.wiping.is_none() && self.splash.is_none() && self.viewer.is_none() && self.editing.is_none()
+    }
+
+    /// The Delete key: the selection if there is one, else the file under the
+    /// mouse, else it starts selecting. Returns the files to delete.
+    fn delete_key(&mut self) -> Option<Vec<String>> {
+        if self.selecting {
+            if self.sure.take().is_some() {
+                return Some(self.chosen.iter().cloned().collect());
+            }
+            self.sure = (!self.chosen.is_empty()).then(Instant::now);
+            return None;
+        }
+        let under = match self.hover {
+            Some(Action::Open(i) | Action::Reveal(i) | Action::Delete(i) | Action::Share(i) | Action::Rename(i) | Action::Trim(i)) => Some(i),
+            _ => None,
+        };
+        match under {
+            Some(i) if self.armed.is_some_and(|(n, _)| n == i) => {
+                self.armed = None;
+                self.items.get(i).map(|item| vec![item.path.clone()])
+            }
+            Some(i) => {
+                self.armed = Some((i, Instant::now()));
+                None
+            }
+            None => {
+                self.selecting = true;
+                None
             }
         }
     }
@@ -2673,6 +2692,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_MOUSEWHEEL => {
                 let turns = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                 state.target = (state.target - turns * 110.0).clamp(0.0, state.most_scroll());
+                state.hover_on(None);
             }
             WM_LBUTTONDOWN if state.editing.is_none() && state.hit(lparam) == Some(Action::Search) => {
                 state.sync_search();
@@ -2942,6 +2962,25 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
                 _ => return None,
             },
+            WM_KEYDOWN if state.listing() && matches!(wparam.0 as u32, PAGE_UP | PAGE_DOWN) => {
+                let page = HEIGHT - TOP - 8.0;
+                let step = if wparam.0 as u32 == PAGE_UP { -page } else { page };
+                state.target = (state.target + step).clamp(0.0, state.most_scroll());
+                state.hover_on(None); // what was under the mouse has moved on
+                redraw(window);
+            }
+            // Once asks, twice deletes. A held key counts once.
+            WM_KEYDOWN if state.listing() && wparam.0 as u32 == DELETE_KEY => {
+                if lparam.0 & (1 << 30) == 0 {
+                    remove = state.delete_key();
+                    redraw(window);
+                }
+            }
+            // Esc drops a selection before it closes anything.
+            WM_KEYDOWN if state.listing() && state.selecting && wparam.0 == VK_ESCAPE.0 as usize => {
+                state.click(window, Action::Select);
+                redraw(window);
+            }
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => close = true,
             _ => return None,
         }

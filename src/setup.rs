@@ -62,7 +62,7 @@ const PAGES: [(&[u8], &str, [&str; 3]); 8] = [
     (include_bytes!("../tutorial/overlay.png"), "FPS over your game", [
         "Settings, then Overlay, and switch it on",
         "Drag the panel where you want it, then pin it",
-        "Show FPS, frame time, CPU, GPU or memory",
+        "Customize picks what it shows",
     ]),
     (include_bytes!("../tutorial/customize.png"), "Make it yours", [
         "Press Customize, then drag and resize the numbers",
