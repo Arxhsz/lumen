@@ -292,6 +292,7 @@ struct State {
     full: bool,             // it covers the whole screen
     seeking: bool,
     turning: bool, // the microphone's volume is being dragged
+    updating: Option<Instant>, // when Update was pressed
     size: (f32, f32),   // of the window, in unscaled units
     watched: Instant,   // when the folder was last looked at
     listed: Vec<(String, u64)>, // what was in it then
@@ -956,10 +957,16 @@ impl State {
         ]
     }
 
+    /// Update was pressed and has not failed. The first seconds cover the
+    /// time it takes the downloader to start.
+    fn update_under_way(&self) -> bool {
+        self.updating.is_some_and(|at| at.elapsed().as_secs() < 5) || crate::update::installing()
+    }
+
     /// New, gone or changed files show up without leaving the page.
     fn watch(&mut self) -> bool {
         // The background check may have found a new version since the window opened.
-        if self.update.is_none() && self.editing.is_none() && self.wiping.is_none() {
+        if self.update.is_none() && self.editing.is_none() && self.wiping.is_none() && !self.update_under_way() {
             if let Some(version) = crate::update::waiting() {
                 (self.update, self.offer) = (Some(version), true);
                 return true;
@@ -2379,8 +2386,12 @@ impl State {
                 self.offer = false;
                 self.looked = "Downloading...";
                 self.update = None;
-                crate::start(Some("--update-now"));
+                if !self.update_under_way() {
+                    self.updating = Some(Instant::now());
+                    crate::start(Some("--update-now"));
+                }
             }
+            Action::CheckUpdate if self.update_under_way() => {}
             // With one waiting, the button asks to install it.
             Action::CheckUpdate if self.update.is_some() => self.offer = true,
             Action::CheckUpdate => {
@@ -3324,6 +3335,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             full: false,
             seeking: false,
             turning: false,
+            updating: None,
             size: (WIDTH, HEIGHT),
             watched: Instant::now(),
             listed: Vec::new(),
@@ -3344,8 +3356,8 @@ pub fn show(page: Option<usize>) -> Result<()> {
             asking: false,
             no_model: false,
             account: None,
-            update: crate::update::waiting(),
-            offer: crate::update::waiting().is_some(),
+            update: crate::update::waiting().filter(|_| !crate::update::installing()),
+            offer: crate::update::waiting().is_some() && !crate::update::installing(),
             wiping: None,
             news: None,
             looking: None,

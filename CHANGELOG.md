@@ -1,5 +1,8 @@
 # What's new
 
+## 1.9.2
+- Pressing Update more than once no longer starts it again
+
 ## 1.9.1
 - A volume slider for your microphone, under Settings, Clipping
 - It goes from silent to twice as loud, for clips and videos

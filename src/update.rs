@@ -118,20 +118,34 @@ pub fn busy() -> bool {
     crate::record::running() || crate::trim::is_open() || exists(w!("LumenVideoEdit")) || exists(w!("LumenSharing"))
 }
 
+/// Held from the start of a download until the installer has taken over.
+const INSTALLING: PCWSTR = w!("LumenInstalling");
+
+/// True while one is on its way, so it is not asked for twice.
+pub fn installing() -> bool {
+    exists(INSTALLING)
+}
+
 /// Downloads and starts the installer, which closes this Lumen, puts the new
 /// one in place and starts it again (with its window, if `reopen`).
 fn install(version: &str, reopen: bool) -> Result<()> {
+    let Some(_only) = crate::Single::new(INSTALLING) else { return Ok(()) };
     let home = crate::setup::install_folder()?;
     if !std::env::current_exe().map_err(failed)?.starts_with(&home) {
         return Err(failed("This copy of Lumen is not the installed one."));
     }
     let installer = fetch(RELEASES, "=https", version, &home.join("update"))?;
     Command::new(installer).arg("--update").args(reopen.then_some("app")).spawn().map_err(failed)?;
+    // The installer ends this process. Until then, no second download.
+    std::thread::sleep(Duration::from_secs(60));
     Ok(())
 }
 
 /// The person pressed Update.
 pub fn now() {
+    if installing() {
+        return;
+    }
     let done = look().and_then(|found| match found {
         Some(version) => {
             let note = crate::hud::notice(&format!("Downloading Lumen {version}"), "It restarts by itself");
