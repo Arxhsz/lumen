@@ -55,7 +55,7 @@ Turn on **Always-on clipping** under *Settings > Clipping*. Lumen keeps the last
 - Clicking the logo in the top right corner does the same as the key.
 - **Let me choose:** a window opens at once to keep from 5 seconds to 3 minutes.
 - **Save right away:** your chosen length is saved at once.
-- **Auto clip kills (beta, off by default):** reads kill messages on screen in popular shooters and a few other games. It only looks at the picture and never touches the game, so it misses kills that show no matching text. Add games and phrases under *Kill words and games*.
+- **Auto clip kills (beta, off by default):** reads kill messages on screen in about 70 games. Lines saying someone else got the kill, or that you died, do not count. It only looks at the picture and never touches the game, so it misses kills that show no matching text. Add games and phrases under *Kill words and games*.
 - Lumen's own chimes are left out of what you record. A microphone can still pick them up from speakers.
 - Click the corner logo to save a clip, or drag it wherever you like.
 - A faint logo in the corner glints, together with the one in the app, while clipping is really recording. If it stops glinting, clipping has stopped. The corner logo never appears in your recordings.
@@ -108,7 +108,7 @@ The installer offers Install, Update or Reinstall, a start-at-sign-in switch, an
 
 Lumen reads the screen in games Windows knows about (and the ones listed) and saves a 30 second clip when a kill message appears. It cannot see kills that are shown only as icons.
 
-- **Shared list:** [`database/kills.txt`](database/kills.txt) is downloaded every hour.
+- **Shared list:** [`database/kills.json`](database/kills.json), with a section for each game, is downloaded every hour. [`database/kills.txt`](database/kills.txt) is the plain copy older versions read.
 - **Learning:** when you save a clip yourself and a new kill message was on screen three separate times, it is added to your words. Change them under *Settings, Clipping, Kill words*.
 - **Sharing:** *Share* next to Kill words opens a GitHub issue with only the learned phrases and game names, for you to send or close. Approved ones join the shared list.
 - Screen text is read on your PC and thrown away. Nothing from your screen is uploaded.
@@ -133,6 +133,10 @@ By default clipping follows the window you are using. *Settings, Clipping, Scree
 ## Microphone
 
 *Settings, Clipping, Microphone* picks which one videos and clips record: click to step through them. The bar moves when you talk, and turns red if it is muted. A clip saved while it is muted tells you.
+
+## What's new
+
+After an update Lumen shows what changed. Every version is listed in [CHANGELOG.md](CHANGELOG.md), and in the app under *Settings, General, What's new*.
 
 ## Performance overlay
 

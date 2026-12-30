@@ -1,7 +1,212 @@
-# Lumen's kill words. Lumen downloads this file every hour, so adding a line here
-# reaches everyone. "^" means a line has to begin with the phrase.
-# game=program.exe watches another game. not=phrase ignores lines that say it.
-
+# Made from kills.json for Lumen 1.8 and older. Edit kills.json instead.
+not=eliminated by
+not=killed by
+not=knocked out by
+not=knocked down by
+not=downed by
+not=fragged by
+not=slain by
+not=defeated by
+not=finished by
+not=eliminado por
+not=matado por
+not=eliminiert von
+not=you were
+not=you was
+not=you died
+not=you have been
+not=you've been
+not=got killed
+not=got eliminated
+not=was killed
+not=was eliminated
+not=was knocked
+not=was downed
+not=was slain
+not=eliminated you
+not=killed you
+not=knocked you
+not=downed you
+not=fragged you
+not=sniped you
+not=finished you
+not=yourself
+not=your teammate
+not=your ally
+not=your squad
+not=your team
+not=teammate
+not=killed your
+not=eliminated your
+not=has killed
+not=has slain
+not=has eliminated
+not=spectating
+not=killcam
+not=kill cam
+not=death recap
+not=finished in
+not=challenge
+not=you are dead
+not=you are down
+not=you are knocked
+not=you bled out
+not=you got downed
+not=you got knocked
+not=you have died
+not=you are spectating
+not=now spectating
+not=watching
+not=respawn in
+not=respawning
+not=was fragged
+not=was finished
+not=was destroyed
+not=was obliterated
+not=was executed
+not=was sniped
+not=got downed
+not=got knocked
+not=has been
+not=have been
+not=have killed you
+not=has knocked
+not=has downed
+not=has destroyed
+not=defeated you
+not=slew you
+not=slayed you
+not=executed you
+not=destroyed you
+not=melted you
+not=clapped you
+not=deleted you
+not=ended you
+not=wrecked you
+not=crushed you
+not=smashed you
+not=got you
+not=took you out
+not=took you down
+not=you destroyed your
+not=downed your
+not=teammate killed
+not=ally killed
+not=assist
+not=finished the
+not=ended in
+not=destroyed by
+not=sniped by
+not=executed by
+not=obliterated by
+not=headshot by
+not=ha eliminado
+not=ha matado
+not=wurdest
+not=how to
+not=objective
+not=mission
+not=kills to
+not=kill to unlock
+not=to unlock
+game=robloxplayerbeta.exe
+game=fortniteclient-win64-shipping.exe
+game=valorant-win64-shipping.exe
+game=cs2.exe
+game=csgo.exe
+game=r5apex.exe
+game=r5apex_dx12.exe
+game=cod.exe
+game=modernwarfare.exe
+game=blackopscoldwar.exe
+game=blackops4.exe
+game=overwatch.exe
+game=marvel-win64-shipping.exe
+game=rainbowsix.exe
+game=rainbowsix_vulkan.exe
+game=tslgame.exe
+game=discovery.exe
+game=destiny2.exe
+game=bf6.exe
+game=bf2042.exe
+game=bfv.exe
+game=bf1.exe
+game=bf4.exe
+game=bf3.exe
+game=starwarsbattlefrontii.exe
+game=haloinfinite.exe
+game=mcc-win64-shipping.exe
+game=portalwars-win64-shipping.exe
+game=xdefiant.exe
+game=titanfall.exe
+game=titanfall2.exe
+game=tf_win64.exe
+game=tf2.exe
+game=left4dead2.exe
+game=insurgency.exe
+game=insurgencyclient-win64-shipping.exe
+game=squadgame.exe
+game=hll-win64-shipping.exe
+game=enlisted.exe
+game=planetside2_x64.exe
+game=paladins.exe
+game=escapefromtarkov.exe
+game=huntgame.exe
+game=rustclient.exe
+game=dayz_x64.exe
+game=arma3_x64.exe
+game=arma3.exe
+game=scum.exe
+game=arkascended.exe
+game=shootergame.exe
+game=7daystodie.exe
+game=deadbydaylight-win64-shipping.exe
+game=payday2_win32_release.exe
+game=payday3client-win64-shipping.exe
+game=borderlands2.exe
+game=borderlands3.exe
+game=borderlands4.exe
+game=doomx64.exe
+game=doometernalx64vk.exe
+game=quakechampions.exe
+game=ultrakill.exe
+game=deltaforceclient-win64-shipping.exe
+game=pioneergame.exe
+game=fragpunk.exe
+game=readyornot-win64-shipping.exe
+game=helldivers2.exe
+game=warframe.x64.exe
+game=vermintide2.exe
+game=darktide.exe
+game=league of legends.exe
+game=dota2.exe
+game=smite.exe
+game=deadlock.exe
+game=project8.exe
+game=heroesofthestorm_x64.exe
+game=predecessorclient-win64-shipping.exe
+game=brawlhalla.exe
+game=rocketleague.exe
+game=gta5.exe
+game=gta5_enhanced.exe
+game=fivem.exe
+game=rdr2.exe
+game=javaw.exe
+game=minecraft.windows.exe
+game=terraria.exe
+game=aces.exe
+game=worldoftanks.exe
+game=worldofwarships64.exe
+game=wow.exe
+game=wowclassic.exe
+game=diablo iv.exe
+game=eldenring.exe
+game=nightreign.exe
+game=forhonor.exe
+game=chivalry2-win64-shipping.exe
+game=mordhau-win64-shipping.exe
+game=narakabladepoint.exe
+game=sotgame.exe
 ^eliminated
 ^killed
 ^knocked down
@@ -19,7 +224,6 @@ you knocked
 you downed
 you fragged
 you defeated
-you finished
 you slew
 you slayed
 you sniped
@@ -162,96 +366,106 @@ du hast eliminiert
 ^headshot bonus
 ^kill bonus
 ^elimination bonus
-^kill assist bonus
 ^enemy team eliminated
-
-# Being the one who got got, or watching someone else, is not a kill.
-not=eliminated by
-not=killed by
-not=knocked out by
-not=knocked down by
-not=downed by
-not=fragged by
-not=slain by
-not=defeated by
-not=finished by
-not=eliminado por
-not=matado por
-not=eliminiert von
-not=you were
-not=you was
-not=you died
-not=you have been
-not=you've been
-not=got killed
-not=got eliminated
-not=was killed
-not=was eliminated
-not=was knocked
-not=was downed
-not=was slain
-not=eliminated you
-not=killed you
-not=knocked you
-not=downed you
-not=fragged you
-not=sniped you
-not=finished you
-not=yourself
-not=your teammate
-not=your ally
-not=your squad
-not=your team
-not=teammate
-not=killed your
-not=eliminated your
-not=has killed
-not=has slain
-not=has eliminated
-not=spectating
-not=killcam
-not=kill cam
-not=death recap
-not=finished in
-not=challenge
-
-game=robloxplayerbeta.exe
-game=fortniteclient-win64-shipping.exe
-game=valorant-win64-shipping.exe
-game=cs2.exe
-game=r5apex.exe
-game=r5apex_dx12.exe
-game=cod.exe
-game=overwatch.exe
-game=marvel-win64-shipping.exe
-game=rainbowsix.exe
-game=tslgame.exe
-game=discovery.exe
-game=destiny2.exe
-game=bf6.exe
-game=javaw.exe
-game=league of legends.exe
-game=modernwarfare.exe
-game=blackopscoldwar.exe
-game=titanfall2.exe
-game=haloinfinite.exe
-game=portalwars-win64-shipping.exe
-game=xdefiant.exe
-game=deadlock.exe
-game=project8.exe
-game=dota2.exe
-game=escapefromtarkov.exe
-game=dayz_x64.exe
-game=rustclient.exe
-game=huntgame.exe
-game=squadgame.exe
-game=insurgencyclient-win64-shipping.exe
-game=bf2042.exe
-game=bfv.exe
-game=bf1.exe
-game=hll-win64-shipping.exe
-game=enlisted.exe
-game=warframe.x64.exe
-game=paladins.exe
-game=smite.exe
-game=minecraft.windows.exe
+you deleted
+you wrecked
+you destroyed
+you demolished
+you dismantled
+you ended
+you shredded
+you blasted
+you gunned
+you zapped
+you splattered
+you stomped
+you flattened
+you incinerated
+you torched
+you eviscerated
+you decapitated
+you just killed
+you just eliminated
+you finished off
+you gunned down
+you shot down
+you cut down
+you blew up
+you ran over
+you knocked out
+you knocked down
+you solo killed
+you got a headshot
+you got an elimination
+you got a takedown
+you scored an elimination
+you earned a kill
+you banished a player
+you have knocked
+you have downed
+you have destroyed
+you've knocked
+you've downed
+you've destroyed
+^enemy knocked out
+^enemy defeated
+^enemy obliterated
+^enemy executed
+^hostile knocked out
+^hostile defeated
+^hostile obliterated
+^hostile executed
+^target down
+^target downed
+^target killed
+^target slain
+^target knocked
+^target knocked out
+^target fragged
+^target taken down
+^target defeated
+^target obliterated
+^target executed
+^opponent down
+^opponent downed
+^opponent slain
+^opponent neutralized
+^opponent knocked
+^opponent knocked out
+^opponent terminated
+^opponent fragged
+^opponent taken down
+^opponent obliterated
+^opponent executed
+^fury kill
+^frenzy kill
+^super kill
+^mass kill
+^quad takedown
+^quad elimination
+^double headshot
+^sniper kill
+^long range kill
+^payback kill
+^slide kill
+^grenade kill
+^vehicle kill
+^turret kill
+^explosive kill
+^backstab kill
+^one shot kill
+^no scope kill
+^savior kill
+^survivor kill
+^killing blow
+^rampage kill
+^killtastrophe
+^headshot confirmed
+^takedown bonus
+derribaste a
+has derribado a
+tu as tue
+voce matou
+voce eliminou
+hai ucciso
+hai eliminato

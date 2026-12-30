@@ -425,7 +425,7 @@ fn reader(kills: std::sync::mpsc::Sender<()>) -> SyncSender<(Shot, String)> {
             };
             if SAVED.swap(false, Ordering::Relaxed) {
                 let screens: Vec<&str> = recent.iter().filter(|r| r.0.elapsed() < Duration::from_secs(20)).map(|r| r.1.as_str()).collect();
-                let sure = kills::learn(&game, list.candidates(&screens));
+                let sure = kills::learn(&game, list.candidates(&screens, &game));
                 recent.clear();
                 if let Some(phrase) = sure.first() {
                     log(&format!("learned kill words: {sure:?}"));
@@ -443,7 +443,7 @@ fn reader(kills: std::sync::mpsc::Sender<()>) -> SyncSender<(Shot, String)> {
                 (list, read) = (kills::list(), stamp);
             }
             let (text, lettering) = kills::read(&picture);
-            let now = list.kills(&text, &lettering);
+            let now = list.kills(&text, &lettering, &game);
             if let Some(phrase) = now.iter().find(|p| !before.contains(p)) {
                 log(&format!("kill read on screen: {phrase}"));
                 let _ = kills.send(());

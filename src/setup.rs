@@ -420,6 +420,8 @@ pub fn update(reopen: bool) -> Result<()> {
     }
     if reopen {
         let _ = Command::new(&program).arg("--app").spawn();
+    } else if done.is_ok() {
+        let _ = Command::new(&program).arg("--updated").spawn();
     }
     let _ = std::fs::remove_file(install_folder()?.join("update.txt"));
     done
@@ -448,7 +450,7 @@ fn uninstall() -> Result<()> {
         let _ = std::fs::remove_file(folder.join("shares.txt"));
     }
     let _ = std::fs::remove_file(folder.join("listener.log"));
-    for name in ["CREDITS.txt", "version.txt", "record.log", "search-index.txt", "object-index.txt", "links.txt", "update.txt", "welcomed", "logo-place.txt", "stats-place.txt", "learned.txt", "database.txt", "database.checked", "logo.ico", "settings.txt.new", "names.txt.new", "words.txt.new", "shares.txt.new"] {
+    for name in ["CREDITS.txt", "version.txt", "record.log", "search-index.txt", "object-index.txt", "links.txt", "update.txt", "seen.txt", "welcomed", "logo-place.txt", "stats-place.txt", "learned.txt", "database.txt", "database.json", "database.checked", "logo.ico", "settings.txt.new", "names.txt.new", "words.txt.new", "shares.txt.new"] {
         let _ = std::fs::remove_file(folder.join(name));
     }
     let _ = std::fs::remove_dir_all(folder.join("source"));

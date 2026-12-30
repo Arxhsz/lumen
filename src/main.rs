@@ -7,6 +7,7 @@
 //!   lumen --listen   stay in the background for the screenshot keys
 #![windows_subsystem = "windows"]
 
+mod news;
 mod allow;
 mod app;
 mod badge;
@@ -384,6 +385,12 @@ fn main() {
         }
         // Run by a downloaded installer: no screens, just the new version.
         Some("--update") => setup::update(std::env::args().nth(2).is_some()),
+        // After an update that ran while nobody was looking.
+        Some("--updated") => {
+            let title = format!("Updated to Lumen {}", update::CURRENT);
+            hud::notice(&title, "Click to see what's new")?.linger(std::time::Duration::from_secs(10));
+            Ok(())
+        }
         // Plays the chimes, so recordings can leave this one process out.
         Some("--chimes") => {
             if let Err(error) = chime::serve(std::env::args().nth(2).and_then(|n| n.parse().ok())) {

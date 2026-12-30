@@ -227,6 +227,8 @@ enum Action {
     ObjectsOn,
     SoundsOn,
     Tutorial,
+    News,
+    CloseNews,
     Credits,
     GitHub,
     UiSoundsOn,
@@ -310,6 +312,7 @@ struct State {
     update: Option<String>, // a newer version that is out
     offer: bool,            // asking whether to install it
     wiping: Option<wipe::Plan>, // asking before erasing
+    news: Option<f32>,          // the change list, scrolled this far
     looking: Option<std::sync::mpsc::Receiver<std::result::Result<Option<String>, ()>>>,
     looked: &'static str, // what pressing Check found
     signing: Option<Receiver<crate::share::Account>>,
@@ -581,6 +584,8 @@ fn tip(action: Action, page: usize, selecting: bool) -> Option<&'static str> {
         Action::ObjectsOn => "Search by things in pictures",
         Action::SoundsOn => "Lumen's own sounds",
         Action::Tutorial => "Show the tutorial",
+        Action::News => "Every change, newest first",
+        Action::CloseNews => "Close",
         Action::Credits => "Open the credits",
         Action::GitHub => "For sharing videos",
         Action::UiSoundsOn => "Copy, delete and switch sounds",
@@ -874,6 +879,27 @@ impl State {
         let count = keys.max(self.binding.map_or(0, |slot| slot + 1));
         let right = Self::add_key().left - 6.0;
         (0..count).map(|i| rect(right - (count - i) as f32 * 118.0 + 6.0, row_at(3) + 10.0, 112.0, 32.0)).collect()
+    }
+
+    fn news_card() -> D2D_RECT_F {
+        rect(150.0, 56.0, WIDTH - 300.0, HEIGHT - 80.0)
+    }
+
+    fn news_list() -> D2D_RECT_F {
+        let card = Self::news_card();
+        rect(card.left + 28.0, card.top + 56.0, card.right - card.left - 56.0, card.bottom - card.top - 122.0)
+    }
+
+    fn news_done() -> D2D_RECT_F {
+        let card = Self::news_card();
+        rect(card.right - 148.0, card.bottom - 52.0, 120.0, 36.0)
+    }
+
+    /// Moves the change list, stopping at its ends.
+    fn scroll_news(&mut self, by: f32) {
+        let list = Self::news_list();
+        let most = (crate::news::height() - (list.bottom - list.top)).max(0.0);
+        self.news = self.news.map(|at| (at + by).clamp(0.0, most));
     }
 
     fn open_pill() -> D2D_RECT_F {
@@ -1194,6 +1220,13 @@ impl State {
                 (Action::UpdateNow, now),
             ];
         }
+        if self.news.is_some() {
+            return vec![
+                (Action::Close, rect(WIDTH - 46.0, 0.0, 46.0, 40.0)),
+                (Action::Minimise, rect(WIDTH - 92.0, 0.0, 46.0, 40.0)),
+                (Action::CloseNews, Self::news_done()),
+            ];
+        }
         if self.editing.is_some() {
             let [_, name, cancel, nickname, file] = Self::editor();
             return vec![
@@ -1259,6 +1292,7 @@ impl State {
                 areas.push((action, rect(WIDTH - 80.0, row_at(line) + 15.0, 42.0, 22.0)));
             }
             areas.push((Action::CheckUpdate, rect(WIDTH - 226.0, row_at(7) + 10.0, 94.0, 32.0)));
+            areas.push((Action::News, rect(WIDTH - 362.0, row_at(8) + 10.0, 120.0, 32.0)));
             areas.push((Action::Tutorial, rect(WIDTH - 232.0, row_at(8) + 10.0, 94.0, 32.0)));
             areas.push((Action::Credits, rect(WIDTH - 132.0, row_at(8) + 10.0, 94.0, 32.0)));
             for (x, what) in [(232.0, Wipe::Reset), (132.0, Wipe::Media)] {
@@ -1864,7 +1898,10 @@ impl State {
                 toggle(5, Action::UiSoundsOn, self.anim[14])?;
                 toggle(6, Action::QuietOn, self.anim[15])?;
                 toggle(7, Action::AutoUpdate, self.anim[16])?;
-                row(8, "Help", "See how everything works, and who made the examples")?;
+                row(8, "Help", "How it works, and what changed")?;
+                let b = r(WIDTH - 362.0, row_at(8) + 10.0 + rise, 120.0, 32.0);
+                painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(Action::News)) * shown)?;
+                painter.text("What's new", b, &body, true, WHITE, shown)?;
                 for (x, label, action) in [(232.0, "Tutorial", Action::Tutorial), (132.0, "Credits", Action::Credits)] {
                     let b = r(WIDTH - x, row_at(8) + 10.0 + rise, 94.0, 32.0);
                     painter.fill(b, 16.0 * s, WHITE, (0.08 + 0.1 * glow(action)) * shown)?;
@@ -2154,6 +2191,46 @@ impl State {
             painter.fill(r(x, 0.0, 46.0, 40.0), 0.0, rgb, alpha)?;
             painter.text(glyph, r(x, 0.0, 46.0, 40.0), &painter.icons(10.0 * s)?, true, WHITE, 1.0)?;
         }
+        if let Some(scroll) = self.news.filter(|_| !self.offer && self.wiping.is_none()) {
+            let card = Self::news_card();
+            let list = Self::news_list();
+            // Everything but the window's own buttons, so the logo is not cut in half.
+            painter.fill(r(0.0, 0.0, WIDTH - 92.0, 40.0), 0.0, 0x000000, 0.62)?;
+            painter.fill(r(0.0, 40.0, WIDTH, HEIGHT - 40.0), 0.0, 0x000000, 0.62)?;
+            painter.fill(at(rect(card.left - 1.0, card.top - 1.0, card.right - card.left + 2.0, card.bottom - card.top + 2.0)), 17.0 * s, WHITE, 0.12)?;
+            painter.fill(at(card), 16.0 * s, 0x141414, 1.0)?;
+            painter.text("What's new", r(card.left + 28.0, card.top + 18.0, 300.0, 30.0), &heading, false, WHITE, 1.0)?;
+            painter.clip(at(list));
+            let width = list.right - list.left;
+            let mut y = list.top - scroll;
+            let name = painter.font(15.0 * s, true)?;
+            for line in crate::news::lines() {
+                let height = if line.version { crate::news::VERSION_HEIGHT } else { crate::news::CHANGE_HEIGHT };
+                if y + height > list.top && y < list.bottom {
+                    if line.version {
+                        painter.text(line.text, r(list.left, y + 10.0, width, 24.0), &name, false, WHITE, 1.0)?;
+                        if line.text == crate::update::CURRENT {
+                            painter.text("this version", r(list.left + 56.0, y + 11.0, 120.0, 24.0), &small, false, WHITE, 0.45)?;
+                        }
+                    } else {
+                        painter.fill(r(list.left + 4.0, y + 9.0, 4.0, 4.0), s, WHITE, 0.45)?;
+                        painter.text(line.text, r(list.left + 18.0, y, width - 18.0, height), &body, false, WHITE, 0.8)?;
+                    }
+                }
+                y += height;
+            }
+            painter.unclip();
+            // Where you are in the list.
+            let (seen, all) = (list.bottom - list.top, crate::news::height());
+            if all > seen {
+                let thumb = seen * seen / all;
+                painter.fill(r(card.right - 14.0, list.top + (seen - thumb) * scroll / (all - seen), 4.0, thumb), 2.0 * s, WHITE, 0.25)?;
+            }
+            let done = Self::news_done();
+            painter.fill(at(done), 18.0 * s, WHITE, 1.0 - 0.14 * glow(Action::CloseNews))?;
+            painter.text("Done", at(done), &body, true, 0x000000, 1.0)?;
+        }
+
         if let Some(since) = self.splash {
             let time = since.elapsed().as_secs_f32();
             // Fades away at the end, showing the app already filled in.
@@ -2180,7 +2257,7 @@ impl State {
     /// The overlay editor, if it is up and the mouse is over its part of the window.
     fn designing_at(&self, lparam: LPARAM) -> bool {
         let (x, y) = self.pointer(lparam);
-        let up = self.page == 3 && self.tab == 5 && !self.offer && self.wiping.is_none() && self.splash.is_none();
+        let up = self.page == 3 && self.tab == 5 && !self.offer && self.wiping.is_none() && self.news.is_none() && self.splash.is_none();
         up && self.designing.is_some() && x >= SIDE - 4.0 && y >= 96.0
     }
 
@@ -2269,6 +2346,8 @@ impl State {
             }
             Action::SoundsOn => self.settings.sounds = !self.settings.sounds,
             Action::Tutorial => crate::start(Some("--tutorial")),
+            Action::News => self.news = Some(0.0),
+            Action::CloseNews => self.news = None,
             Action::UpdateLater => self.offer = false,
             Action::UpdateNow => {
                 self.offer = false;
@@ -2549,7 +2628,7 @@ impl State {
             self.bubble.held = Some(Held { from: (x, y), grip, moved: false, at: Instant::now() });
             return true;
         }
-        if self.splash.is_some() || self.offer || self.wiping.is_some() || self.editing.is_some() || self.page >= 3 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
+        if self.splash.is_some() || self.offer || self.wiping.is_some() || self.news.is_some() || self.editing.is_some() || self.page >= 3 || self.items.is_empty() || x < SIDE - 12.0 || y < TOP - 4.0 {
             return false;
         }
         let at = (x, y + self.scroll);
@@ -2588,7 +2667,7 @@ impl State {
 
     /// One of the pages with files on it, with nothing over it.
     fn listing(&self) -> bool {
-        self.page < 3 && !self.offer && self.wiping.is_none() && self.splash.is_none() && self.viewer.is_none() && self.editing.is_none()
+        self.page < 3 && !self.offer && self.wiping.is_none() && self.news.is_none() && self.splash.is_none() && self.viewer.is_none() && self.editing.is_none()
     }
 
     /// The Delete key: the selection if there is one, else the file under the
@@ -2687,6 +2766,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_ACTIVATE if wparam.0 & 0xFFFF != 0 => {
                 state.reload();
+                redraw(window);
+            }
+            WM_MOUSEWHEEL if state.news.is_some() => {
+                let turns = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                state.scroll_news(-turns * 66.0);
                 redraw(window);
             }
             WM_MOUSEWHEEL => {
@@ -2854,6 +2938,19 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     redraw(window);
                 }
             }
+            // Over the change list the keys only move or close it.
+            WM_KEYDOWN if state.news.is_some() && !state.offer => {
+                match wparam.0 as u32 {
+                    0x1B | 0x0D => state.news = None,
+                    PAGE_UP => state.scroll_news(-300.0),
+                    PAGE_DOWN => state.scroll_news(300.0),
+                    0x26 => state.scroll_news(-44.0),
+                    0x28 => state.scroll_news(44.0),
+                    _ => {}
+                }
+                redraw(window);
+            }
+            WM_CHAR if state.news.is_some() => {}
             // While asking about a wipe, Esc cancels and other keys do nothing.
             WM_KEYDOWN if state.wiping.is_some() => {
                 if wparam.0 == VK_ESCAPE.0 as usize {
@@ -3186,7 +3283,7 @@ pub fn show(page: Option<usize>) -> Result<()> {
             lengths: HashMap::new(),
             query: String::new(),
             typing: false,
-            splash: first_start(),
+            splash: None,
             search: Field::new(""),
             marking: false,
             typed: Instant::now() - std::time::Duration::from_secs(9),
@@ -3203,12 +3300,15 @@ pub fn show(page: Option<usize>) -> Result<()> {
             update: crate::update::waiting(),
             offer: crate::update::waiting().is_some(),
             wiping: None,
+            news: None,
             looking: None,
             looked: "",
             signing: None,
             opening: false,
         };
         state.page = page.unwrap_or(0);
+        state.splash = first_start();
+        state.news = crate::news::unseen(state.splash.is_some()).then_some(0.0);
         state.marker = state.page as f32;
         state.reload();
         state.anim = state.goals();

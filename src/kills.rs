@@ -10,8 +10,8 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::System::Registry::*;
 
 /// The list this version was built with; the downloaded one adds to it.
-const BUILT_IN: &str = include_str!("../database/kills.txt");
-const SHARED: &str = "https://raw.githubusercontent.com/Arxhsz/lumen/main/database/kills.txt";
+const BUILT_IN: &str = include_str!("../database/kills.json");
+const SHARED: &str = "https://raw.githubusercontent.com/Arxhsz/lumen/main/database/kills.json";
 /// Written for a new install, for your own additions.
 pub const YOURS: &str = "# Your own kill words, one per line, on top of Lumen's list.\r\n\
 # \"^\" means a line has to begin with the phrase.\r\n\
@@ -30,19 +30,25 @@ const DEEDS: [&str; 11] = [
 ];
 /// A learned phrase counts once it has been there for this many saved clips.
 const SURE: u32 = 3;
+/// A line starting like this means the screen is telling you that you died.
+const DIED: [&str; 16] = [
+    "you died", "you were ", "you are dead", "you have died", "you bled out", "you have been", "you've been", "respawn in", "respawning",
+    "killed by", "eliminated by", "knocked out by", "knocked by", "downed by", "defeated by", "slain by",
+];
 
 #[derive(Default)]
 pub struct List {
     words: Vec<String>,
     not: Vec<String>,
-    games: HashSet<String>,
+    /// Each game's program, with the words only that game uses.
+    games: HashMap<String, Vec<String>>,
 }
 
 impl List {
     fn add(&mut self, text: &str) {
         for line in text.lines().map(|l| l.trim().to_lowercase()) {
             if let Some(game) = line.strip_prefix("game=") {
-                self.games.insert(game.trim().to_string());
+                self.games.entry(game.trim().to_string()).or_default();
             } else if let Some(phrase) = line.strip_prefix("not=") {
                 self.not.push(phrase.trim().to_string());
             } else if !line.is_empty() && !line.starts_with('#') {
@@ -51,15 +57,36 @@ impl List {
         }
     }
 
+    /// Adds the shared list: words for every game, lines to ignore, and a
+    /// section per game. It may come from the internet, so only short ordinary
+    /// phrases and program names are taken. False if it is not that list.
+    fn add_json(&mut self, text: &str) -> bool {
+        let Some(root) = parse(text) else { return false };
+        let phrases = |of: &Json, name: &str| -> Vec<String> {
+            of.list(name).filter_map(Json::text).map(str::to_lowercase).filter(|w| plain(w.strip_prefix('^').unwrap_or(w))).collect()
+        };
+        self.words.extend(phrases(&root, "words"));
+        self.not.extend(phrases(&root, "ignore"));
+        for game in root.list("games") {
+            let own = phrases(game, "words");
+            for exe in game.list("exe").filter_map(Json::text).map(str::to_lowercase).filter(|e| program(e)) {
+                self.games.entry(exe).or_default().extend(own.iter().cloned());
+            }
+        }
+        true
+    }
+
     pub fn is_game(&self, program: &str) -> bool {
-        self.games.contains(program) && !NOT_GAMES.contains(&program)
+        self.games.contains_key(program) && !NOT_GAMES.contains(&program)
     }
 
     /// The phrase the line announces a kill with, if it does.
-    fn says(&self, line: &str) -> Option<&str> {
-        self.words.iter().map(String::as_str).find(|w| match w.strip_prefix('^') {
+    fn says(&self, line: &str, game: &str) -> Option<&str> {
+        let own = self.games.get(game).into_iter().flatten();
+        self.words.iter().chain(own).map(String::as_str).find(|w| match w.strip_prefix('^') {
             // Whether or not a name follows: games often set it apart.
-            Some(first) => line.strip_prefix(first).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)),
+            // A phrase ending in "+" is followed by the points.
+            Some(first) => line.strip_prefix(first).is_some_and(|rest| first.ends_with('+') || !rest.starts_with(char::is_alphanumeric)),
             None => line.contains(w),
         })
     }
@@ -73,16 +100,27 @@ impl List {
     /// `lettering` is the second look at the white text only, where coloured
     /// names are missing: "Sam eliminated Alex" shows there as "eliminated", so
     /// its matches are dropped if the full read has the word after a name.
-    pub fn kills(&self, whole: &str, lettering: &str) -> Vec<String> {
+    pub fn kills(&self, whole: &str, lettering: &str, game: &str) -> Vec<String> {
         let lines = |text: &str| text.lines().map(|l| l.trim().to_lowercase()).collect::<Vec<_>>();
         let (whole, lettering) = (lines(whole), lines(lettering));
+        // While watching someone else, their banners look like yours.
+        if whole.iter().chain(&lettering).any(|l| {
+            l.starts_with("spectating") || l.starts_with("now spectating") || l.starts_with("you are spectating") || l.contains("killcam") || l.contains("kill cam")
+        }) {
+            return Vec::new();
+        }
+        // On your own death screen a bare "eliminated" is about you.
+        let died = whole.iter().chain(&lettering).any(|l| DIED.iter().any(|d| l.starts_with(d)));
         let mut found = Vec::new();
         for (read, second) in [(&whole, false), (&lettering, true)] {
             for (i, line) in read.iter().enumerate() {
                 // "Eliminated" and "by someone" can be read as two lines.
                 let by = read.get(i + 1).filter(|next| next.split_whitespace().next() == Some("by"));
                 let all = by.map_or_else(|| line.clone(), |by| format!("{line} {by}"));
-                let Some(phrase) = self.says(line).filter(|_| !self.is_own_death(&all)) else { continue };
+                let Some(phrase) = self.says(line, game).filter(|_| !self.is_own_death(&all)) else { continue };
+                if died && !phrase.starts_with("you") && !phrase.starts_with('+') {
+                    continue;
+                }
                 let word = phrase.trim_start_matches('^');
                 let someone_elses = second && phrase.starts_with('^') && whole.iter().any(|l| l.find(word).is_some_and(|at| l[..at].chars().filter(|c| c.is_alphabetic()).count() >= 2));
                 if !someone_elses {
@@ -98,12 +136,12 @@ impl List {
     /// Phrases that look like kill messages but are not in the list yet, from
     /// the screens read just before you saved a clip. Text that was on screen
     /// most of that time is scenery, not an announcement.
-    pub fn candidates(&self, screens: &[&str]) -> HashSet<String> {
+    pub fn candidates(&self, screens: &[&str], game: &str) -> HashSet<String> {
         let mut seen: HashMap<String, usize> = HashMap::new();
         for screen in screens {
             let mut here = HashSet::new();
             for line in screen.lines().map(|l| l.trim().to_lowercase()) {
-                if self.says(&line).is_some() || self.is_own_death(&line) {
+                if self.says(&line, game).is_some() || self.is_own_death(&line) {
                     continue;
                 }
                 let words: Vec<&str> = line.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).collect();
@@ -161,16 +199,18 @@ fn text(name: &str) -> String {
 /// Built in, downloaded, yours, and the games Windows has seen you play.
 pub fn list() -> List {
     let mut list = List::default();
-    list.add(BUILT_IN);
-    list.add(&text("database.txt"));
+    list.add_json(BUILT_IN);
+    list.add_json(&text("database.json"));
     list.add(&text("words.txt"));
-    list.games.extend(windows_games());
+    for game in windows_games() {
+        list.games.entry(game).or_default();
+    }
     list
 }
 
 /// Changes when either file that can change while clipping does.
 pub fn stamp() -> [Option<SystemTime>; 2] {
-    ["words.txt", "database.txt"].map(|n| std::fs::metadata(file(n)?).ok()?.modified().ok())
+    ["words.txt", "database.json"].map(|n| std::fs::metadata(file(n)?).ok()?.modified().ok())
 }
 
 /// The programs Windows' Game Bar knows as games.
@@ -204,42 +244,126 @@ fn windows_games() -> Vec<String> {
     games
 }
 
-/// Keeps only ordinary short phrases and program names from a downloaded list:
-/// it comes from the internet.
-fn clean(downloaded: &str) -> String {
-    let plain = |s: &str| (6..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b" +-'!".contains(&b));
-    let mut out = String::new();
-    for line in downloaded.lines().take(600).map(|l| l.trim().to_lowercase()) {
-        let fine = if let Some(game) = line.strip_prefix("game=") {
-            game.len() <= 64 && game.ends_with(".exe") && !game.contains(['\\', '/']) && !NOT_GAMES.contains(&game)
-        } else if let Some(phrase) = line.strip_prefix("not=") {
-            plain(phrase)
-        } else {
-            plain(line.strip_prefix('^').unwrap_or(&line))
-        };
-        if fine {
-            out += &line;
-            out.push('\n');
+/// An ordinary short phrase.
+fn plain(phrase: &str) -> bool {
+    (6..=40).contains(&phrase.len()) && phrase.bytes().all(|b| b.is_ascii_alphanumeric() || b" +-'!".contains(&b))
+}
+
+/// A program's file name, and not one that is never a game.
+fn program(name: &str) -> bool {
+    name.len() <= 64 && name.ends_with(".exe") && !name.contains(['\\', '/']) && !NOT_GAMES.contains(&name)
+}
+
+/// As much of JSON as the list uses: objects, arrays and plain strings.
+enum Json {
+    Text(String),
+    Many(Vec<Json>),
+    Named(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Json::Text(text) => Some(text),
+            _ => None,
         }
     }
-    out
+
+    /// The items of the array called `name`, or none.
+    fn list(&self, name: &str) -> impl Iterator<Item = &Json> {
+        let found = match self {
+            Json::Named(pairs) => pairs.iter().find(|p| p.0 == name),
+            _ => None,
+        };
+        match found {
+            Some((_, Json::Many(items))) => items.iter(),
+            _ => [].iter(),
+        }
+    }
+}
+
+fn parse(text: &str) -> Option<Json> {
+    let mut rest = text.trim_start_matches('\u{feff}').chars().peekable();
+    let value = value(&mut rest, 0)?;
+    rest.all(char::is_whitespace).then_some(value)
+}
+
+type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+/// The next character that is not a space.
+fn mark(rest: &mut Chars) -> Option<char> {
+    rest.find(|c| !c.is_whitespace())
+}
+
+/// Whether `end` comes next, taking it if so.
+fn closes(rest: &mut Chars, end: char) -> bool {
+    while rest.next_if(|c| c.is_whitespace()).is_some() {}
+    rest.next_if_eq(&end).is_some()
+}
+
+fn string(rest: &mut Chars) -> Option<String> {
+    let mut out = String::new();
+    loop {
+        match rest.next()? {
+            '"' => return Some(out),
+            '\\' => out.push(rest.next().filter(|c| "\"\\/".contains(*c))?),
+            c => out.push(c),
+        }
+    }
+}
+
+fn value(rest: &mut Chars, depth: u8) -> Option<Json> {
+    if depth > 8 {
+        return None;
+    }
+    match mark(rest)? {
+        '"' => Some(Json::Text(string(rest)?)),
+        '[' => {
+            let mut items = Vec::new();
+            while !closes(rest, ']') {
+                if !items.is_empty() && mark(rest)? != ',' {
+                    return None;
+                }
+                items.push(value(rest, depth + 1)?);
+            }
+            Some(Json::Many(items))
+        }
+        '{' => {
+            let mut pairs = Vec::new();
+            while !closes(rest, '}') {
+                if !pairs.is_empty() && mark(rest)? != ',' {
+                    return None;
+                }
+                if mark(rest)? != '"' {
+                    return None;
+                }
+                let name = string(rest)?;
+                if mark(rest)? != ':' {
+                    return None;
+                }
+                pairs.push((name, value(rest, depth + 1)?));
+            }
+            Some(Json::Named(pairs))
+        }
+        _ => None,
+    }
 }
 
 /// Downloads the shared list, at most once an hour. Keeps the old copy if it
 /// cannot.
 pub fn fetch() {
-    let (Some(checked), Some(kept)) = (file("database.checked"), file("database.txt")) else { return };
+    let (Some(checked), Some(kept)) = (file("database.checked"), file("database.json")) else { return };
     let recent = std::fs::metadata(&checked).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a < Duration::from_secs(3600)));
     if recent {
         return;
     }
     let _ = kept.parent().map(std::fs::create_dir_all);
     let _ = std::fs::write(checked, "");
-    let Ok(downloaded) = crate::update::curl("=https", &["--max-filesize", "65536", SHARED]) else { return };
-    let new = clean(&downloaded);
-    if !new.is_empty() && new != text("database.txt") {
+    let Ok(downloaded) = crate::update::curl("=https", &["--max-filesize", "524288", SHARED]) else { return };
+    // A broken or half download is not kept.
+    if parse(&downloaded).is_some() && downloaded != text("database.json") {
         let half = kept.with_extension("new");
-        if std::fs::write(&half, new).is_ok() {
+        if std::fs::write(&half, downloaded).is_ok() {
             let _ = std::fs::rename(half, kept);
         }
     }
@@ -302,7 +426,7 @@ mod tests {
 
     fn built_in() -> List {
         let mut list = List::default();
-        list.add(BUILT_IN);
+        assert!(list.add_json(BUILT_IN));
         list
     }
 
@@ -310,32 +434,64 @@ mod tests {
     fn kills() {
         let list = built_in();
         for yes in ["ELIMINATED\nsomeone", "ELIMINATED someone", "You knocked out Sam", "+100 Elimination", "DOUBLE KILL", "ENEMY DOWN", "Killing Spree!"] {
-            assert!(!list.kills(yes, "").is_empty(), "{yes}");
+            assert!(!list.kills(yes, "", "").is_empty(), "{yes}");
         }
         for no in ["ELIMINATED BY someone", "ELIMINATED\nby someone", "You were eliminated", "Eliminations 17", "Kill The Player Who Killed You", "players eliminated", "ELIMINATED\nBY",
             "Sam was eliminated", "KILLED BY Sam", "Sam eliminated you", "You eliminated yourself", "Sam has slain an enemy", "Your teammate killed Sam", "Spectating: double kill", "FINAL KILLCAM",
             "Sam got a double kill", "Sam is on a killing spree", "Sam: enemy down", "Melee kills 12", "Get 10 headshot kills"] {
-            assert!(list.kills(no, "").is_empty(), "{no}");
+            assert!(list.kills(no, "", "").is_empty(), "{no}");
         }
     }
 
     #[test]
     fn second_read() {
         let mut list = built_in();
-        assert_eq!(list.kills("hud", "ELIMINATED"), ["^eliminated"]);
-        assert!(list.kills("Sam eliminated Alex", "eliminated").is_empty());
-        assert!(list.kills("ELIMINATED BY Sam", "ELIMINATED\nBY").is_empty());
+        assert_eq!(list.kills("hud", "ELIMINATED", ""), ["^eliminated"]);
+        assert!(list.kills("Sam eliminated Alex", "eliminated", "").is_empty());
+        assert!(list.kills("ELIMINATED BY Sam", "ELIMINATED\nBY", "").is_empty());
         list.add("^defeated");
-        assert!(list.kills("Defeated by Sam", "").is_empty());
+        assert!(list.kills("Defeated by Sam", "", "").is_empty());
     }
 
     #[test]
-    fn the_shared_list_is_all_usable() {
-        let lines = BUILT_IN.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).count();
-        assert_eq!(clean(BUILT_IN).lines().count(), lines);
-        // Copies already installed read this many lines and bytes of it.
-        assert!(BUILT_IN.lines().count() <= 600 && BUILT_IN.len() < 65_536);
-        assert_eq!(clean("a\ngame=..\\x.exe\ngame=chrome.exe\n<script>alert</script>"), "");
+    fn your_death_is_not_your_kill() {
+        let list = built_in();
+        for no in ["YOU DIED\nELIMINATED", "Killed by Sam\nDouble Kill", "You were eliminated\nENEMY DOWN", "Sam destroyed you", "Sam took you out", "Kill assist +100 kill assist", "Eliminate 5 players to unlock"] {
+            assert!(list.kills(no, "", "").is_empty(), "{no}");
+        }
+        for no in ["Spectating Sam\nELIMINATED Alex", "Spectating Sam\n+100 kill", "KILLCAM\nDOUBLE KILL", "Respawn in 5\nELIMINATED"] {
+            assert!(list.kills(no, "", "").is_empty(), "{no}");
+        }
+        assert!(!list.kills("Kill +100", "", "robloxplayerbeta.exe").is_empty());
+        // Yours still counts if you die in the same moment.
+        assert!(!list.kills("You killed Sam\nYou died", "", "").is_empty());
+    }
+
+    #[test]
+    fn a_games_words_stay_in_that_game() {
+        let list = built_in();
+        assert!(list.is_game("aces.exe") && !list.is_game("chrome.exe"));
+        assert!(!list.kills("Target destroyed", "", "aces.exe").is_empty());
+        assert!(list.kills("Target destroyed by Sam", "", "aces.exe").is_empty());
+        assert!(list.kills("Demolition", "", "aces.exe").is_empty());
+        assert!(!list.kills("Demolition", "", "rocketleague.exe").is_empty());
+    }
+
+    #[test]
+    fn the_shared_lists_are_all_usable() {
+        // Nothing in the JSON is thrown away as odd.
+        let root = parse(BUILT_IN).unwrap();
+        let mut all: Vec<&Json> = root.list("words").chain(root.list("ignore")).collect();
+        all.extend(root.list("games").flat_map(|g| g.list("words")));
+        assert!(all.iter().all(|w| w.text().is_some_and(|w| plain(w.strip_prefix('^').unwrap_or(w)))));
+        assert!(root.list("games").flat_map(|g| g.list("exe")).all(|e| e.text().is_some_and(program)));
+        // Copies already installed read this many lines and bytes of the text.
+        let old = include_str!("../database/kills.txt");
+        assert!(old.lines().count() <= 600 && old.len() < 65_536);
+        let mut list = List::default();
+        assert!(!list.add_json("<html>") && !list.add_json("{\"words\": [\"you killed\""));
+        assert!(list.add_json("{\"words\": [\"a\", \"<script>\"], \"games\": [{\"exe\": [\"chrome.exe\", \"..\\\\x.exe\"]}]}"));
+        assert!(list.words.is_empty() && list.games.is_empty());
     }
 
     #[test]
@@ -343,10 +499,10 @@ mod tests {
         let mut list = List::default();
         list.add("^eliminated");
         let screens = ["hud", "DEFEATED Sam", "You obliterated Alex", "hud", "hud", "hud"];
-        let mut found: Vec<_> = list.candidates(&screens).into_iter().collect();
+        let mut found: Vec<_> = list.candidates(&screens, "").into_iter().collect();
         found.sort();
         assert_eq!(found, ["^defeated", "you obliterated"]);
         // Always on screen: scenery, not an announcement.
-        assert!(list.candidates(&["defeated"; 6]).is_empty());
+        assert!(list.candidates(&["defeated"; 6], "").is_empty());
     }
 }
